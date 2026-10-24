@@ -113,3 +113,27 @@ def test_artifacts_are_content_addressed_and_redacted(tmp_path: Path) -> None:
     assert (tmp_path / "a" / h1[:2] / h1).exists()
     h2 = arts.put_text("token ghp_" + "x" * 36)
     assert "ghp_" not in arts.get_text(h2)
+
+
+def test_record_check(tmp_path: Path) -> None:
+    store = RecordStore(tmp_path / "r.sqlite")
+    check_id = store.record_check(
+        run_id="r1",
+        claim_id="*",
+        tier="decompose",
+        method="decomposer",
+        model="claude-opus-5-5",
+        model_version="p1",
+        latency_ms=1200,
+        cost_usd=0.01,
+        result="fallback: key sk-ant-api03-" + "q" * 40,
+    )
+    [row] = store.checks_for_run("r1")
+    assert row["check_id"] == check_id
+    assert (row["tier"], row["model"], row["latency_ms"], row["cost_usd"]) == (
+        "decompose",
+        "claude-opus-5-5",
+        1200,
+        0.01,
+    )
+    assert "sk-ant" not in row["result"]  # redacted before write

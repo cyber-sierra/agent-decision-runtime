@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 import sqlite3
 import threading
+import uuid
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -228,6 +229,42 @@ class RecordStore:
             " VALUES (?, ?, ?, ?, ?)",
             (artifact_hash, run_id, kind, source_event_id, _now()),
         )
+
+    def record_check(
+        self,
+        *,
+        run_id: str,
+        claim_id: str,
+        tier: str,
+        method: str,
+        result: str,
+        model: str | None = None,
+        model_version: str | None = None,
+        latency_ms: int | None = None,
+        cost_usd: float = 0.0,
+    ) -> str:
+        check_id = uuid.uuid4().hex
+        self._exec(
+            "INSERT INTO checks (check_id, run_id, claim_id, tier, method, model, model_version,"
+            " latency_ms, cost_usd, result, recorded_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                check_id,
+                run_id,
+                claim_id,
+                tier,
+                method,
+                model,
+                model_version,
+                latency_ms,
+                cost_usd,
+                self._redact(result),
+                _now(),
+            ),
+        )
+        return check_id
+
+    def checks_for_run(self, run_id: str) -> list[dict[str, Any]]:
+        return self._all("SELECT * FROM checks WHERE run_id = ? ORDER BY rowid", (run_id,))
 
     def record_claim(self, claim: Claim) -> None:
         """Append the claim's current state as its next history row."""
