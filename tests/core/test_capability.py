@@ -40,11 +40,11 @@ def test_downgrade_matrix(level: str, decision: str) -> None:
     assert out.downgraded_from == (None if expected == decision else decision)
 
 
-def test_observe_drops_feedback_and_keeps_would_have_blocked() -> None:
+def test_observe_records_would_have_blocked_with_its_feedback() -> None:
     out = downgrade(Verdict(decision="block", feedback="fb", record_id="r"), "observe")
     assert out.decision == "allow"
     assert out.downgraded_from == "block"
-    assert out.feedback is None
+    assert out.feedback == "fb"  # kept for the record; allow delivers nothing
 
 
 def test_advise_keeps_feedback() -> None:

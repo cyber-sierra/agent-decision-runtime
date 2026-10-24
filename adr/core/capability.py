@@ -40,11 +40,11 @@ def downgrade(verdict: Verdict, level: Capability) -> Verdict:
     delivered = _DECISION_FOR_LEVEL[level][verdict.decision]
     if delivered == verdict.decision:
         return verdict
+    # Feedback is kept even in observe mode: adapters deliver nothing for allow,
+    # and the record shows what ADR would have said.
     return verdict.model_copy(
         update={
             "decision": delivered,
             "downgraded_from": verdict.downgraded_from or verdict.decision,
-            # Observe never reaches the agent, so there is nothing to tell it.
-            "feedback": None if level == "observe" else verdict.feedback,
         }
     )
