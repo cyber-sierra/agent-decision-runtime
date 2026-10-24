@@ -21,6 +21,9 @@ class RunState(BaseModel):
     cost_spent_usd: float = 0.0
     blocks_total: int = 0
     consecutive_blocks: dict[str, int] = Field(default_factory=dict)  # by claim id
+    # The ledger position when each claim was last blocked, to spot a repeat block
+    # with no new evidence.
+    last_block_seq: dict[str, int] = Field(default_factory=dict)
 
     @property
     def budget_exhausted(self) -> bool:
