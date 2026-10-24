@@ -1,0 +1,115 @@
+from __future__ import annotations
+
+from pathlib import Path
+
+from adr.core.claims import Claim
+from adr.core.events import DecisionEvent
+from adr.core.session import RunState
+from adr.core.verdict import Verdict
+from adr.record.artifacts import ArtifactStore
+from adr.record.store import MIGRATIONS, RecordStore
+
+EXPECTED_TABLES = {
+    "runs",
+    "events",
+    "unchecked",
+    "claims",
+    "claim_edges",
+    "evidence",
+    "checks",
+    "objections",
+    "verdicts",
+    "policy_versions",
+}
+
+
+def _run() -> RunState:
+    return RunState(run_id="r1", harness="claude_code", adapter_version="0", capability="advise")
+
+
+def _event(**kw: object) -> DecisionEvent:
+    return DecisionEvent.model_validate(
+        {
+            "run_id": "r1",
+            "harness": "claude_code",
+            "adapter_version": "0",
+            "checkpoint": "pre_completion",
+            "capability": "gate",
+            "deadline_ms": 60000,
+            **kw,
+        }
+    )
+
+
+def test_schema_and_migrations_are_idempotent(tmp_path: Path) -> None:
+    path = tmp_path / "r.sqlite"
+    store = RecordStore(path)
+    tables = {r["name"] for r in store._all("SELECT name FROM sqlite_master WHERE type='table'")}
+    assert tables >= EXPECTED_TABLES
+    assert store.schema_version == len(MIGRATIONS)
+    store.close()
+    store = RecordStore(path)  # reopening must not re-run migrations
+    assert store.schema_version == len(MIGRATIONS)
+    store.close()
+
+
+def test_event_and_verdict(tmp_path: Path) -> None:
+    store = RecordStore(tmp_path / "r.sqlite")
+    store.ensure_run(_run())
+    store.ensure_run(_run())  # idempotent
+    ev = _event(agent_message="done")
+    assert store.record_event(ev) is True
+    assert store.record_event(ev) is False
+    assert store.has_event(ev.event_id)
+    store.record_verdict(ev, Verdict(decision="advise", feedback="fb", record_id="rec1"), ["cap"])
+    assert len(store.list_runs()) == 1
+    [row] = store.verdicts_for_run("r1")
+    assert (row["decision"], row["event_id"], row["guardrail_hits_json"]) == (
+        "advise",
+        ev.event_id,
+        '["cap"]',
+    )
+
+
+def test_redaction_before_write(tmp_path: Path) -> None:
+    store = RecordStore(tmp_path / "r.sqlite")
+    secret = "sk-ant-api03-" + "z" * 40
+    ev = _event(agent_message=f"used key {secret}")
+    store.record_event(ev)
+    store.record_verdict(ev, Verdict(decision="advise", feedback=secret, record_id="r"))
+    dump = "\n".join(str(r) for r in store.events_for_run("r1") + store.verdicts_for_run("r1"))
+    assert secret not in dump
+
+
+def test_claim_history_is_append_only(tmp_path: Path) -> None:
+    store = RecordStore(tmp_path / "r.sqlite")
+    claim = Claim(
+        id="c2",
+        run_id="r1",
+        parents=["c1"],
+        text="t",
+        kind="outcome",
+        source="request",
+        required=True,
+        risk="high",
+        template_key="k",
+    )
+    store.record_claim(claim)
+    store.record_claim(claim.model_copy(update={"status": "supported"}))
+    history = store._all("SELECT seq, status FROM claims WHERE claim_id='c2' ORDER BY seq")
+    assert [(h["seq"], h["status"]) for h in history] == [(0, "open"), (1, "supported")]
+    [latest] = store.latest_claims("r1")
+    assert latest["status"] == "supported"
+    assert store._all("SELECT parent_id, child_id FROM claim_edges") == [
+        {"parent_id": "c1", "child_id": "c2"}
+    ]
+
+
+def test_artifacts_are_content_addressed_and_redacted(tmp_path: Path) -> None:
+    arts = ArtifactStore(tmp_path / "a")
+    h1 = arts.put_text("1 passed")
+    assert arts.put_text("1 passed") == h1
+    assert arts.get_text(h1) == "1 passed"
+    assert (tmp_path / "a" / h1[:2] / h1).exists()
+    h2 = arts.put_text("token ghp_" + "x" * 36)
+    assert "ghp_" not in arts.get_text(h2)
