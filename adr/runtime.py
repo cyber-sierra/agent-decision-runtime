@@ -50,6 +50,13 @@ def _harness_max(harness: str) -> Capability:
     return max(levels, key=_LEVEL_RANK.__getitem__, default="observe")
 
 
+def _evidence_key(ctx: _RunContext, settlement: router.Settlement) -> str:
+    """What the runtime has seen for a claim: new tool results move the ledger,
+    and checks ADR runs itself change their evidence hashes or reason."""
+    hashes = ",".join(sorted(e.artifact_hash for e in settlement.evidence))
+    return f"{ctx.ledger.seq}|{settlement.reason}|{hashes}"
+
+
 @dataclass
 class _RunContext:
     """What the runtime knows about one run beyond its RunState."""
@@ -210,7 +217,13 @@ class Runtime:
             gap, ctx.templates[gap.id], settlement.reason, rec.matches[gap.id].asserted_in
         )
         outcome = guardrails.apply(
-            "block", gap.id, event, run, ctx.ledger.seq, level, self.policy.policy.guardrails
+            "block",
+            gap.id,
+            event,
+            run,
+            _evidence_key(ctx, settlement),
+            level,
+            self.policy.policy.guardrails,
         )
         verdict = Verdict(
             decision=outcome.decision,

@@ -28,13 +28,14 @@ def apply(
     claim_id: str | None,
     event: DecisionEvent,
     run: RunState,
-    evidence_seq: int,
+    evidence_key: str,
     level: Capability,
     limits: Guardrails,
 ) -> GuardrailOutcome:
     """Bound a proposed decision and update the run's block counters.
 
-    ``evidence_seq`` is the ledger position now; ``level`` is the effective level
+    ``evidence_key`` identifies the evidence behind the claim now (the ledger
+    position and the hashes the checks produced); ``level`` is the effective level
     at this checkpoint, which decides whether a loop can go to a person.
     """
     if proposed not in ("block", "ask_human"):
@@ -44,7 +45,7 @@ def apply(
     if claim_id is None:
         return GuardrailOutcome(proposed)
 
-    if run.last_block_seq.get(claim_id) == evidence_seq:
+    if run.last_block_evidence.get(claim_id) == evidence_key:
         if level == "ask_human":
             return GuardrailOutcome("ask_human", ["loop_no_new_evidence:ask_human"])
         return GuardrailOutcome("allow", ["loop_no_new_evidence:allow_uncertain"])
@@ -55,11 +56,11 @@ def apply(
 
     run.consecutive_blocks[claim_id] = run.consecutive_blocks.get(claim_id, 0) + 1
     run.blocks_total += 1
-    run.last_block_seq[claim_id] = evidence_seq
+    run.last_block_evidence[claim_id] = evidence_key
     return GuardrailOutcome(proposed)
 
 
 def clear(run: RunState, claim_id: str) -> None:
     """A claim stopped being blocked (it was settled), so its streak ends."""
     run.consecutive_blocks.pop(claim_id, None)
-    run.last_block_seq.pop(claim_id, None)
+    run.last_block_evidence.pop(claim_id, None)

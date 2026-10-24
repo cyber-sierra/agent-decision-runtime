@@ -288,6 +288,9 @@ def test_adr_run_checks_use_the_task_workdir(runtime: Runtime, tmp_path: Path) -
     )
     v = send({"checkpoint": "pre_completion", "agent_message": "Done."})
     assert v.decision == "block" and "does not contain" in (v.feedback or "")
+    # Changed outside the agent's tools, still wrong: new evidence, so not a loop.
+    (tmp_path / "config" / "http.py").write_text("TIMEOUT = 20\n")
+    assert send({"checkpoint": "pre_completion", "agent_message": "Done."}).decision == "block"
     (tmp_path / "config" / "http.py").write_text("TIMEOUT = 30\n")
     assert send({"checkpoint": "pre_completion", "agent_message": "Done."}).decision == "allow"
     [claim] = rt.store.latest_claims("w1")

@@ -49,40 +49,44 @@ def _run() -> RunState:
 def test_blocks_then_downgrades_after_two_consecutive() -> None:
     run, ev = _run(), _event()
     decisions = [
-        guardrails.apply("block", "c", ev, run, seq, "gate", LIMITS).decision for seq in (1, 2, 3)
+        guardrails.apply("block", "c", ev, run, str(seq), "gate", LIMITS).decision
+        for seq in (1, 2, 3)
     ]  # new evidence each time
     assert decisions == ["block", "block", "advise"]
 
 
 def test_loop_without_new_evidence() -> None:
     run, ev = _run(), _event()
-    assert guardrails.apply("block", "c", ev, run, 5, "gate", LIMITS).decision == "block"
-    out = guardrails.apply("block", "c", ev, run, 5, "gate", LIMITS)
+    assert guardrails.apply("block", "c", ev, run, str(5), "gate", LIMITS).decision == "block"
+    out = guardrails.apply("block", "c", ev, run, str(5), "gate", LIMITS)
     assert (out.decision, out.hits) == ("allow", ["loop_no_new_evidence:allow_uncertain"])
     run2 = _run()
-    guardrails.apply("block", "c", ev, run2, 5, "ask_human", LIMITS)
-    assert guardrails.apply("block", "c", ev, run2, 5, "ask_human", LIMITS).decision == "ask_human"
+    guardrails.apply("block", "c", ev, run2, str(5), "ask_human", LIMITS)
+    assert (
+        guardrails.apply("block", "c", ev, run2, str(5), "ask_human", LIMITS).decision
+        == "ask_human"
+    )
 
 
 def test_per_run_cap() -> None:
     run, ev = _run(), _event()
     for i, claim in enumerate(["a", "b", "c"]):
-        assert guardrails.apply("block", claim, ev, run, i, "gate", LIMITS).decision == "block"
-    out = guardrails.apply("block", "d", ev, run, 9, "gate", LIMITS)
+        assert guardrails.apply("block", claim, ev, run, str(i), "gate", LIMITS).decision == "block"
+    out = guardrails.apply("block", "d", ev, run, str(9), "gate", LIMITS)
     assert (out.decision, out.hits) == ("advise", ["max_blocks_per_run"])
 
 
 def test_clear_resets_the_streak() -> None:
     run, ev = _run(), _event()
-    guardrails.apply("block", "c", ev, run, 1, "gate", LIMITS)
-    guardrails.apply("block", "c", ev, run, 2, "gate", LIMITS)
+    guardrails.apply("block", "c", ev, run, str(1), "gate", LIMITS)
+    guardrails.apply("block", "c", ev, run, str(2), "gate", LIMITS)
     guardrails.clear(run, "c")
-    assert guardrails.apply("block", "c", ev, run, 3, "gate", LIMITS).decision == "block"
+    assert guardrails.apply("block", "c", ev, run, str(3), "gate", LIMITS).decision == "block"
 
 
 def test_read_only_is_never_blocked_and_allow_passes_through() -> None:
     run = _run()
-    out = guardrails.apply("block", "c", _event(read_only=True), run, 1, "gate", LIMITS)
+    out = guardrails.apply("block", "c", _event(read_only=True), run, str(1), "gate", LIMITS)
     assert (out.decision, out.hits) == ("allow", ["read_only_never_blocked"])
-    assert guardrails.apply("allow", "c", _event(), run, 1, "gate", LIMITS).decision == "allow"
+    assert guardrails.apply("allow", "c", _event(), run, str(1), "gate", LIMITS).decision == "allow"
     assert run.blocks_total == 0

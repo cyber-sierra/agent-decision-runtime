@@ -17,6 +17,7 @@ uncertain, never refuted.
 from __future__ import annotations
 
 import fnmatch
+import hashlib
 import re
 import subprocess
 from collections.abc import Callable
@@ -181,7 +182,9 @@ def _file_contains(p: FileContainsParams, ctx: CheckContext) -> RuleResult:
     except re.error as exc:
         return RuleResult("uncertain", f"The check's pattern is invalid: {exc}.")
     with target.open("rb") as f:
-        text = f.read(_MAX_READ_BYTES).decode(errors="replace")
+        data = f.read(_MAX_READ_BYTES)
+    text = data.decode(errors="replace")
+    file_hash = hashlib.sha256(data).hexdigest()[:16]
     match = pattern.search(text)
     found = match is not None
     snippet = match.group(0) if match else ""
@@ -193,7 +196,8 @@ def _file_contains(p: FileContainsParams, ctx: CheckContext) -> RuleResult:
         [
             _file_ref(
                 ctx,
-                f"{p.path}: /{p.pattern}/ " + (f"matched: {snippet}" if found else "no match"),
+                f"{p.path} (sha256 {file_hash}): /{p.pattern}/ "
+                + (f"matched: {snippet}" if found else "no match"),
                 "supports" if ok else "refutes",
                 f"{what} the pattern",
             )
