@@ -1,0 +1,84 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "adr"
+version = "0.0.1"
+description = "Agent Decision Runtime: checks agent claims against evidence beside an agent harness"
+readme = "README.md"
+license = "Apache-2.0"
+requires-python = ">=3.12"
+dependencies = [
+    "pydantic>=2.7",
+    "starlette>=0.37",
+    "uvicorn>=0.30",
+    "pyyaml>=6",
+]
+
+[project.optional-dependencies]
+otel = ["opentelemetry-sdk>=1.25"]
+dev = ["pytest>=8", "ruff>=0.5", "mypy>=1.10", "import-linter>=2.0", "types-PyYAML"]
+
+[project.scripts]
+adr = "adr.cli:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["adr"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+extend-exclude = ["docs"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "SIM"]
+
+[tool.mypy]
+python_version = "3.12"
+strict = true
+plugins = ["pydantic.mypy"]
+packages = ["adr"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+[tool.importlinter]
+root_package = "adr"
+
+[[tool.importlinter.contracts]]
+name = "Adapters import only adr.core"
+type = "forbidden"
+source_modules = ["adr.adapters"]
+forbidden_modules = [
+    "adr.gate",
+    "adr.claims",
+    "adr.verify",
+    "adr.critic",
+    "adr.intervene",
+    "adr.record",
+    "adr.policy",
+    "adr.eval",
+    "adr.runtime",
+    "adr.daemon",
+    "adr.cli",
+]
+
+[[tool.importlinter.contracts]]
+name = "Core depends on nothing else in adr"
+type = "forbidden"
+source_modules = ["adr.core"]
+forbidden_modules = [
+    "adr.adapters",
+    "adr.gate",
+    "adr.claims",
+    "adr.verify",
+    "adr.critic",
+    "adr.intervene",
+    "adr.record",
+    "adr.policy",
+    "adr.eval",
+    "adr.runtime",
+    "adr.daemon",
+    "adr.cli",
+]
