@@ -72,3 +72,15 @@ def test_slots_are_accepted_in_templates() -> None:
         {"kind": "test_passes_after_change", "params": {"test": {"slot": "reproducing_test"}}}
     ]
     Policy.model_validate(raw)
+
+
+def test_decomposer_bounds() -> None:
+    limits = load_policy().policy.decomposer
+    assert (limits.max_claims, limits.max_depth, limits.max_children) == (8, 3, 8)
+    assert limits.enabled and limits.allow_required
+    raw = _raw()
+    del raw["decomposer"]
+    assert Policy.model_validate(raw).decomposer == limits  # the section is optional
+    raw["decomposer"] = {"max_claims": 2, "surprise": True}
+    with pytest.raises(ValidationError):
+        Policy.model_validate(raw)

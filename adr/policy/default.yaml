@@ -1,8 +1,8 @@
 # ADR default policy. Hand-written rules for M1; the learning loop proposes later
 # versions as diffs against this file. Check kinds are listed in
 # adr/verify/catalog.py.
-version: "2"
-parent: "1"  # v2: templates list catalog checks with parameters
+version: "3"
+parent: "2"  # v3: bounds for the LLM decomposer
 
 task_types:
   default: feature
@@ -78,3 +78,12 @@ reconcile:
     - "unable to run"
     - "untested"
     - "not tested"
+
+decomposer:
+  enabled: true  # runs only when a model is configured (ADR_DECOMPOSER_MODEL)
+  max_claims: 8
+  max_depth: 3
+  max_children: 8
+  allow_required: true
+  max_tokens: 4000
+  timeout_s: 8.0

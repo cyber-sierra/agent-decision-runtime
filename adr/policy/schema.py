@@ -68,6 +68,20 @@ class Reconcile(_Model):
     uncertainty_phrases: list[str] = Field(default_factory=list)
 
 
+class DecomposerPolicy(_Model):
+    """Bounds on the LLM decomposer. It adds request-specific claims beside the
+    template claims; it can never remove or weaken them."""
+
+    enabled: bool = True  # still needs a model configured to run
+    max_claims: int = 8
+    max_depth: int = 3
+    max_children: int = 8
+    # False: decomposer claims are advisory and never block completion.
+    allow_required: bool = True
+    max_tokens: int = 4000
+    timeout_s: float = 8.0
+
+
 class Policy(_Model):
     version: str
     parent: str | None = None
@@ -75,6 +89,7 @@ class Policy(_Model):
     required_claims: dict[str, list[ClaimTemplate]]
     guardrails: Guardrails = Field(default_factory=Guardrails)
     reconcile: Reconcile = Field(default_factory=Reconcile)
+    decomposer: DecomposerPolicy = Field(default_factory=DecomposerPolicy)
 
     @model_validator(mode="after")
     def _task_types_have_claims(self) -> Policy:
