@@ -29,7 +29,7 @@ def test_replay_writes_a_complete_run(path: Path, runtime: Runtime) -> None:
     assert len(store.events_for_run(run_id)) == len(steps)
     assert len(store.verdicts_for_run(run_id)) == len(steps)
     # Observe mode never reaches the agent.
-    assert all(s.verdict.decision == "allow" and s.verdict.feedback is None for s in steps)
+    assert all(s.verdict.decision == "allow" for s in steps)
     # Every tool output landed in the artifact store, not in the event row.
     outputs = [r for r in recorded if (r.get("result") or {}).get("output")]
     assert len(store.evidence_for_run(run_id)) == len(outputs)

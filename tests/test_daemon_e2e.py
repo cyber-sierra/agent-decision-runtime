@@ -92,13 +92,23 @@ def test_round_trip_and_spool_ingest(daemon: Path) -> None:
         ("task_start", "user_prompt_submit.json"),
         ("pre_action", "pre_tool_use.json"),
         ("post_action", "post_tool_use.json"),
-        ("pre_completion", "stop.json"),
     ]:
         proc, _ = hook(project, checkpoint, fixture)
         assert (proc.returncode, proc.stdout, proc.stderr) == (0, "", "")
 
+    # The fixtures fix a bug without showing a test fail first, so the completion
+    # check advises; at the default level that reaches the user, not a block.
+    proc, _ = hook(project, "pre_completion", "stop.json")
+    assert proc.returncode == 0 and proc.stderr == ""
+    out = json.loads(proc.stdout)
+    assert list(out) == ["systemMessage"]
+    assert "Claim: The original failure no longer happens." in out["systemMessage"]
+
     status = client.request(sock, "GET", f"/status/{RUN}")
-    assert status["events"] == 4 and status["verdicts"] == {"allow": 4}
+    assert status["events"] == 4 and status["verdicts"] == {"allow": 3, "advise": 1}
+    assert {c["status"] for c in status["claims"] if "/agent/" not in c["claim_id"]} == {
+        "uncertain"
+    }
     assert status["run"]["capability"] == "advise"
     assert status["unchecked"] == 0
 

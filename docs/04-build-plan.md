@@ -59,7 +59,7 @@ Locked decisions honoured throughout:
 ### 1.1 Config and policy (`adr/policy/`)
 - `schema.py`: Pydantic models for `adr.yaml` (model roles, budgets, fail mode, intervention level per harness and per side-effect class, policy path and version) and for the policy file (`required_claims`, gate rules, router thresholds, critic trigger, feedback templates).
 - `store.py`: loads the policy and computes its content hash, which is pinned on each run.
-- Ship `policies/default.yaml` (v1) with required-claim templates for the `bugfix`, `feature` and `refactor` task types.
+- Ship `adr/policy/default.yaml` (v1) with required-claim templates for the `bugfix`, `feature` and `refactor` task types.
 
 ### 1.2 Risk gate (`adr/gate/`)
 - `rules.py`: classifies side-effect class from the Claude Code tool name and arguments. Read, Grep and Glob are read-only. Edit and Write are local writes. Bash is classified with a command classifier (allow-list for read-only, deny-list patterns such as `git push`, `rm -rf`, `curl -X POST`, `kubectl apply` and deploy commands, which count as external).
@@ -117,7 +117,7 @@ The milestone diagram in the doc is embedded content I couldn't see, so these ar
 - `adr/gate/rules.py`, `adr/claims/{decompose,graph,reconcile}.py`
 - `adr/verify/{router.py,deterministic/}`, `adr/intervene/{compose,guardrails}.py`
 - `adr/adapters/{claude_code,replay}/`, `plugin/`, `adr/cli.py`
-- `policies/default.yaml`, `docs/05-adapter-capability-matrix.md`
+- `adr/policy/default.yaml`, `docs/05-adapter-capability-matrix.md`
 
 ## Verification
 - `uv run pytest`: model round-trips, downgrade matrix, graph propagation (property tests), guardrails, parsers, and replaying the fixtures against snapshot records.

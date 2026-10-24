@@ -8,8 +8,13 @@ ask-a-human. Every verdict lands in a local decision record.
 - Design: [docs/03-system-design.md](docs/03-system-design.md)
 - Build plan: [docs/04-build-plan.md](docs/04-build-plan.md)
 
-**Status: M0.** Contracts, decision record, daemon, fail-open hook and replay
-adapter. The pipeline currently allows every event and records it.
+**Status: M1, offline slice.** On top of M0 (contracts, decision record, daemon,
+fail-open hook, replay adapter): required claims from the policy's templates, an
+evidence ledger parsed from test output (pytest, jest, go test), deterministic
+claim checks, and a completion check with Claim / Gap / Do feedback and bounded
+blocking. Pre-action checks (the risk gate), the LLM decomposer and the Claude
+Code plugin packaging come next. The default policy is
+[adr/policy/default.yaml](adr/policy/default.yaml).
 
 ## Quick start
 

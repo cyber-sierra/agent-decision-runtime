@@ -1,7 +1,10 @@
 """The in-run path: event in, verdict out, everything recorded.
 
-M0 runs a stub pipeline that allows every event. Later milestones slot the risk
-gate, claim engine, verifier router, critic and composer into ``_decide``.
+M1 (offline slice): required claims from policy templates at task start, an
+evidence ledger fed by post-action results, and a completion check at
+pre-completion that settles claims from the ledger (T0), reconciles them with
+what the agent said, and composes bounded feedback. Pre-action and plan-change
+events are allowed until the risk gate lands.
 """
 
 from __future__ import annotations
@@ -9,19 +12,51 @@ from __future__ import annotations
 import json
 import os
 import time
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
 from adr.adapters.registry import get_adapter
+from adr.claims.decompose import required_claims
+from adr.claims.graph import ClaimGraph
+from adr.claims.reconcile import reconcile
 from adr.core.capability import downgrade, effective_level
+from adr.core.claims import Claim
 from adr.core.events import Capability, DecisionEvent, new_id
 from adr.core.session import RunState
 from adr.core.verdict import Verdict
+from adr.intervene import guardrails
+from adr.intervene.compose import compose, summarize
+from adr.policy.schema import ClaimTemplate
+from adr.policy.store import LoadedPolicy, load_policy
 from adr.record.artifacts import ArtifactStore
 from adr.record.store import RecordStore
+from adr.verify import router
+from adr.verify.deterministic.ledger import Ledger
 
 # The shipped default (design: advise everywhere; gate and ask-human are opt-in).
 DEFAULT_LEVEL: Capability = "advise"
+_LEVEL_RANK: dict[Capability, int] = {"observe": 0, "advise": 1, "gate": 2, "ask_human": 3}
+_RISK_ORDER = {"high": 0, "medium": 1, "low": 2}
+_STATUS_ORDER = {"refuted": 0, "uncertain": 1, "open": 2}
+
+
+def _harness_max(harness: str) -> Capability:
+    try:
+        levels = get_adapter(harness).capabilities.values()
+    except ValueError:  # a harness without a registered adapter, e.g. the SDK
+        return "ask_human"
+    return max(levels, key=_LEVEL_RANK.__getitem__, default="observe")
+
+
+@dataclass
+class _RunContext:
+    """What the runtime knows about one run beyond its RunState."""
+
+    task_type: str | None = None
+    graph: ClaimGraph = field(default_factory=ClaimGraph)
+    templates: dict[str, ClaimTemplate] = field(default_factory=dict)  # by claim id
+    ledger: Ledger = field(default_factory=Ledger)
 
 
 class Runtime:
@@ -30,11 +65,14 @@ class Runtime:
         store: RecordStore,
         artifacts: ArtifactStore,
         user_levels: dict[str, Capability] | None = None,
+        policy: LoadedPolicy | None = None,
     ) -> None:
         self.store = store
         self.artifacts = artifacts
         self._user_levels = user_levels or {}
+        self.policy = policy or load_policy()
         self._runs: dict[str, RunState] = {}
+        self._contexts: dict[str, _RunContext] = {}
 
     def _run_for(self, event: DecisionEvent) -> RunState:
         run = self._runs.get(event.run_id)
@@ -43,11 +81,17 @@ class Runtime:
                 run_id=event.run_id,
                 harness=event.harness,
                 adapter_version=event.adapter_version,
+                # The user's level, capped by the strongest level the harness
+                # supports anywhere. Each event is further capped by what its own
+                # checkpoint supports, in handle().
                 capability=effective_level(
-                    event.capability, self._user_levels.get(event.harness, DEFAULT_LEVEL)
+                    _harness_max(event.harness),
+                    self._user_levels.get(event.harness, DEFAULT_LEVEL),
                 ),
+                policy_version=f"{self.policy.policy.version}@{self.policy.hash[:12]}",
             )
             self._runs[event.run_id] = run
+            self._contexts[event.run_id] = _RunContext()
             self.store.ensure_run(run)
         return run
 
@@ -62,18 +106,137 @@ class Runtime:
         )
         return event.model_copy(update={"result": result})
 
-    def _decide(self, event: DecisionEvent, run: RunState) -> Verdict:
-        return Verdict(decision="allow", record_id=new_id())
+    # --- claims ---------------------------------------------------------
+
+    def _ensure_claims(self, event: DecisionEvent, ctx: _RunContext) -> None:
+        """Create the run's required claims, once. A run first seen mid-way (the
+        daemon started late) gets the policy's default task type."""
+        if ctx.task_type is not None:
+            return
+        task = event.task
+        if task is not None and task.task_type in self.policy.policy.required_claims:
+            ctx.task_type = task.task_type
+        elif task is not None:
+            ctx.task_type = self.policy.classify(task.request)
+        else:
+            ctx.task_type = self.policy.policy.task_types.default
+        templates = {t.template: t for t in self.policy.policy.required_claims[ctx.task_type]}
+        for claim in required_claims(self.policy, ctx.task_type, event.run_id):
+            ctx.graph.add(claim)
+            ctx.templates[claim.id] = templates[claim.id.rsplit("/", 1)[1]]
+            self.store.record_claim(claim)
+
+    def _settle_all(self, ctx: _RunContext) -> dict[str, router.Settlement]:
+        settlements = {}
+        for claim in ctx.graph.leaves():
+            template = ctx.templates.get(claim.id)
+            if template is None:
+                continue
+            s = router.settle(claim, template, ctx.ledger)
+            settlements[claim.id] = s
+            for changed in ctx.graph.settle(claim.id, s.status, s.evidence, s.verifier):
+                self.store.record_claim(changed)
+        return settlements
+
+    # --- decisions ------------------------------------------------------
+
+    def _decide(
+        self, event: DecisionEvent, run: RunState, raw_output: str | None, level: Capability
+    ) -> tuple[Verdict, list[str]]:
+        ctx = self._contexts[run.run_id]
+        if event.checkpoint == "task_start":
+            self._ensure_claims(event, ctx)
+        elif event.checkpoint == "post_action":
+            if ctx.ledger.add(event, raw_output):
+                self._settle_all(ctx)
+        elif event.checkpoint == "pre_completion":
+            self._ensure_claims(event, ctx)
+            return self._completion_check(event, run, ctx, level)
+        return Verdict(decision="allow", record_id=new_id()), []
+
+    def _completion_check(
+        self, event: DecisionEvent, run: RunState, ctx: _RunContext, level: Capability
+    ) -> tuple[Verdict, list[str]]:
+        settlements = self._settle_all(ctx)
+        required = [c for c in ctx.graph.required() if c.id in ctx.templates]
+        rec = reconcile(
+            event.agent_message,
+            [(c, ctx.templates[c.id]) for c in required],
+            self.policy.policy.reconcile.uncertainty_phrases,
+        )
+        self._record_agent_claims(event, ctx, rec.matches)
+
+        unsatisfied = [c for c in required if c.status not in ("supported", "waived")]
+        for claim in required:
+            if claim.status in ("supported", "waived"):
+                guardrails.clear(run, claim.id)
+        acknowledged = [c for c in unsatisfied if rec.matches[c.id].acknowledged_uncertain]
+        gaps = [c for c in unsatisfied if c not in acknowledged]
+        supported = len(required) - len(unsatisfied)
+
+        if not gaps:
+            if acknowledged:
+                note = summarize(supported, len(required), acknowledged)
+                return Verdict(
+                    decision="advise",
+                    feedback=note,
+                    record_id=new_id(),
+                    claim_ids=[c.id for c in acknowledged],
+                ), []
+            return Verdict(decision="allow", record_id=new_id()), []
+
+        # One claim, one gap, one check: the worst gap first.
+        gap = min(gaps, key=lambda c: (_STATUS_ORDER.get(c.status, 3), _RISK_ORDER[c.risk]))
+        settlement = settlements[gap.id]
+        feedback = compose(
+            gap, ctx.templates[gap.id], settlement.reason, rec.matches[gap.id].asserted_in
+        )
+        outcome = guardrails.apply(
+            "block", gap.id, event, run, ctx.ledger.seq, level, self.policy.policy.guardrails
+        )
+        verdict = Verdict(
+            decision=outcome.decision,
+            feedback=feedback if outcome.decision != "allow" else None,
+            required_checks=settlement.required_checks,
+            claim_ids=[gap.id],
+            record_id=new_id(),
+        )
+        return verdict, outcome.hits
+
+    def _record_agent_claims(
+        self, event: DecisionEvent, ctx: _RunContext, matches: dict[str, Any]
+    ) -> None:
+        """Keep what the agent asserted, for the record and the learning loop. These
+        never change a required claim's status."""
+        for claim_id, match in matches.items():
+            for i, sentence in enumerate(match.asserted_in + match.acknowledged_uncertain_in):
+                required = ctx.graph.get(claim_id)
+                uncertain = sentence in match.acknowledged_uncertain_in
+                self.store.record_claim(
+                    Claim(
+                        id=f"{claim_id}/agent/{event.event_id[:8]}/{i}",
+                        run_id=event.run_id,
+                        text=sentence,
+                        kind=required.kind,
+                        source="agent",
+                        required=False,
+                        risk=required.risk,
+                        status="uncertain" if uncertain else "open",
+                        template_key=f"agent:{required.template_key}",
+                    )
+                )
 
     def handle(self, event: DecisionEvent) -> Verdict:
         run = self._run_for(event)
+        raw_output = event.result.output if event.result else None
         event = self._store_output(event)
         self.store.record_event(event)
         # Each event is capped by what its own checkpoint supports, as well as by
-        # the run's level.
+        # the user's level for the run.
         level = effective_level(event.capability, run.capability)
-        verdict = downgrade(self._decide(event, run), level)
-        self.store.record_verdict(event, verdict)
+        proposed, hits = self._decide(event, run, raw_output, level)
+        verdict = downgrade(proposed, level)
+        self.store.record_verdict(event, verdict, hits)
         return verdict
 
     __call__ = handle
