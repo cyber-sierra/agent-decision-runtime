@@ -1,0 +1,56 @@
+"""Claim graph data model, shared by the core, the replay adapter and the record."""
+
+from __future__ import annotations
+
+from typing import Literal
+
+from pydantic import BaseModel, ConfigDict, Field
+
+from adr.core.verdict import CheckSpec
+
+ClaimKind = Literal[
+    "outcome",
+    "preserved_behavior",
+    "state",
+    "evidence_validity",
+    "assumption",
+    "scope",
+]
+ClaimStatus = Literal["open", "supported", "refuted", "uncertain", "waived"]
+
+
+class EvidenceRef(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    artifact_hash: str
+    kind: str  # e.g. "command_output", "diff", "file_hash", "api_response"
+    stance: Literal["supports", "refutes"]
+    note: str | None = None
+
+
+class VerifierInfo(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    method: str  # "ledger" | "deterministic" | "decision_model" | "judge" | "human" | "policy"
+    model: str | None = None
+    version: str | None = None
+
+
+class Claim(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    id: str
+    run_id: str
+    parents: list[str] = Field(default_factory=list)
+    text: str
+    kind: ClaimKind
+    source: Literal["request", "agent", "critic", "policy"]
+    required: bool
+    risk: Literal["low", "medium", "high"]
+    combine: Literal["all", "any"] = "all"
+    check_plan: list[CheckSpec] = Field(default_factory=list)  # ordered cheapest first
+    evidence: list[EvidenceRef] = Field(default_factory=list)
+    status: ClaimStatus = "open"
+    confidence: float | None = None
+    resolved_by: VerifierInfo | None = None
+    template_key: str
