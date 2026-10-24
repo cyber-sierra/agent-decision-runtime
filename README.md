@@ -13,8 +13,10 @@ fail-open hook, replay adapter): required claims from the policy's templates, an
 evidence ledger parsed from test output (pytest, jest, go test), a catalog of
 typed deterministic checks with slots (adr/verify/catalog.py) including
 read-only checks ADR runs itself, and a completion check with Claim / Gap / Do
-feedback and bounded blocking. Pre-action checks (the risk gate), the LLM decomposer and the Claude
-Code plugin packaging come next. The default policy is
+feedback and bounded blocking. An optional LLM decomposer adds
+request-specific claims at task start, choosing checks only from the catalog;
+pre-action checks (the risk gate) and the Claude Code plugin packaging come
+next. The default policy is
 [adr/policy/default.yaml](adr/policy/default.yaml).
 
 ## Quick start
@@ -27,6 +29,14 @@ echo '{"session_id":"s1","tool_name":"Read","tool_input":{"file_path":"x"}}' \
 .venv/bin/adr status s1
 .venv/bin/adr replay tests/fixtures/trajectories/*.jsonl
 .venv/bin/adr stop
+```
+
+The decomposer is off unless a model is configured (until `/adr setup` exists):
+
+```bash
+pip install -e '.[anthropic]'
+export ADR_DECOMPOSER_MODEL=anthropic:claude-opus-5-5   # credentials: the SDK's usual sources
+export ADR_DECOMPOSER_EFFORT=low                        # optional; default low
 ```
 
 ADR fails open: if the daemon is down or slow, `adr hook` answers allow and the

@@ -18,6 +18,7 @@ from typing import Any
 
 from adr.adapters.registry import get_adapter
 from adr.claims.decompose import required_claims
+from adr.claims.decomposer import PROMPT_VERSION, Decomposer
 from adr.claims.graph import ClaimGraph
 from adr.claims.reconcile import reconcile
 from adr.core.capability import downgrade, effective_level
@@ -34,6 +35,7 @@ from adr.record.store import RecordStore
 from adr.verify import router
 from adr.verify.catalog import CheckContext
 from adr.verify.deterministic.ledger import Ledger
+from adr.verify.gateway import StructuredModel
 
 # The shipped default (design: advise everywhere; gate and ask-human are opt-in).
 DEFAULT_LEVEL: Capability = "advise"
@@ -48,6 +50,21 @@ def _harness_max(harness: str) -> Capability:
     except ValueError:  # a harness without a registered adapter, e.g. the SDK
         return "ask_human"
     return max(levels, key=_LEVEL_RANK.__getitem__, default="observe")
+
+
+def _gap_order(claim: Claim) -> tuple[int, int]:
+    return (_STATUS_ORDER.get(claim.status, 3), _RISK_ORDER[claim.risk])
+
+
+def _leaf_gap(graph: ClaimGraph, claim: Claim) -> Claim:
+    """An unsatisfied inner claim gets its status from its children; feedback goes
+    to its worst unsatisfied required leaf."""
+    kids = [
+        k
+        for k in graph.children(claim.id)
+        if k.required and k.status not in ("supported", "waived")
+    ]
+    return _leaf_gap(graph, min(kids, key=_gap_order)) if kids else claim
 
 
 def _evidence_key(ctx: _RunContext, settlement: router.Settlement) -> str:
@@ -75,11 +92,18 @@ class Runtime:
         artifacts: ArtifactStore,
         user_levels: dict[str, Capability] | None = None,
         policy: LoadedPolicy | None = None,
+        decomposer_model: StructuredModel | None = None,
     ) -> None:
         self.store = store
         self.artifacts = artifacts
         self._user_levels = user_levels or {}
         self.policy = policy or load_policy()
+        limits = self.policy.policy.decomposer
+        self.decomposer = (
+            Decomposer(decomposer_model, limits)
+            if decomposer_model is not None and limits.enabled
+            else None
+        )
         self._runs: dict[str, RunState] = {}
         self._contexts: dict[str, _RunContext] = {}
 
@@ -125,6 +149,7 @@ class Runtime:
             ctx.workdir = Path(task.workdir)
         if ctx.task_type is not None:
             return
+        run = self._runs[event.run_id]
         if task is not None and task.task_type in self.policy.policy.required_claims:
             ctx.task_type = task.task_type
         elif task is not None:
@@ -136,6 +161,46 @@ class Runtime:
             ctx.graph.add(claim)
             ctx.templates[claim.id] = templates[claim.id.rsplit("/", 1)[1]]
             self.store.record_claim(claim)
+        if self.decomposer is not None and task is not None:
+            self._decompose(event, run, ctx, task.request, [t.text for t in templates.values()])
+
+    def _decompose(
+        self,
+        event: DecisionEvent,
+        run: RunState,
+        ctx: _RunContext,
+        request: str,
+        template_texts: list[str],
+    ) -> None:
+        """Add the decomposer's request-specific claims. Any failure leaves the run
+        with its template claims, and the record says why."""
+        assert self.decomposer is not None and ctx.task_type is not None
+        result = self.decomposer.decompose(
+            event.run_id, request, ctx.task_type, template_texts, ctx.workdir
+        )
+        for claim in result.claims:
+            ctx.graph.add(claim)
+            ctx.templates[claim.id] = result.templates[claim.id]
+            self.store.record_claim(claim)
+        run.cost_spent_usd += result.cost_usd or 0.0
+        outcome = (
+            f"fallback: {result.fallback_reason}"
+            if result.fallback_reason
+            else f"added {len(result.claims)} claims"
+        )
+        if result.dropped:
+            outcome += "; dropped: " + "; ".join(result.dropped)
+        self.store.record_check(
+            run_id=event.run_id,
+            claim_id="*",
+            tier="decompose",
+            method="decomposer",
+            model=result.model,
+            model_version=PROMPT_VERSION,
+            latency_ms=result.latency_ms,
+            cost_usd=result.cost_usd or 0.0,
+            result=outcome,
+        )
 
     def _settle_all(
         self, event: DecisionEvent, ctx: _RunContext, ledger_only: bool = False
@@ -210,8 +275,9 @@ class Runtime:
                 ), []
             return Verdict(decision="allow", record_id=new_id()), []
 
-        # One claim, one gap, one check: the worst gap first.
-        gap = min(gaps, key=lambda c: (_STATUS_ORDER.get(c.status, 3), _RISK_ORDER[c.risk]))
+        # One claim, one gap, one check: the worst gap first, down to the leaf whose
+        # check the agent can act on.
+        gap = _leaf_gap(ctx.graph, min(gaps, key=_gap_order))
         settlement = settlements[gap.id]
         feedback = compose(
             gap, ctx.templates[gap.id], settlement.reason, rec.matches[gap.id].asserted_in

@@ -24,12 +24,19 @@ from adr.core.events import DecisionEvent
 from adr.record.artifacts import ArtifactStore
 from adr.record.store import RecordStore
 from adr.runtime import Runtime
+from adr.verify.gateway import model_from_env
 
 
 def open_runtime(project: Path) -> Runtime:
+    try:
+        decomposer_model = model_from_env("decomposer")
+    except ValueError as exc:
+        print(f"adr: decomposer disabled: {exc}", file=sys.stderr)
+        decomposer_model = None
     return Runtime(
         RecordStore(paths.db_path(project)),
         ArtifactStore(paths.artifacts_dir(project)),
+        decomposer_model=decomposer_model,
     )
 
 
