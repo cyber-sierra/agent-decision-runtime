@@ -1,0 +1,56 @@
+from __future__ import annotations
+
+from pathlib import Path
+
+import pytest
+import yaml
+from pydantic import ValidationError
+
+from adr.policy.schema import Policy
+from adr.policy.store import DEFAULT_POLICY_PATH, load_policy
+
+
+def test_default_policy_loads_and_is_pinned_by_hash() -> None:
+    a, b = load_policy(), load_policy()
+    assert a.hash == b.hash and len(a.hash) == 64
+    assert set(a.policy.required_claims) == {"bugfix", "feature", "refactor"}
+
+
+@pytest.mark.parametrize(
+    ("request_text", "task_type"),
+    [
+        ("Files sometimes fail to finish uploading. Fix it.", "bugfix"),
+        ("parse_date crashes on ISO strings", "bugfix"),
+        ("Refactor the upload module", "refactor"),
+        ("Please clean up the config loader", "refactor"),
+        ("Add a --dry-run flag", "feature"),
+        ("Prefix the log lines", "feature"),  # "fix" inside "Prefix" is not a match
+    ],
+)
+def test_classify(request_text: str, task_type: str) -> None:
+    assert load_policy().classify(request_text) == task_type
+
+
+def _raw() -> dict:  # type: ignore[type-arg]
+    return yaml.safe_load(DEFAULT_POLICY_PATH.read_text())  # type: ignore[no-any-return]
+
+
+def test_task_type_without_claims_is_rejected() -> None:
+    raw = _raw()
+    del raw["required_claims"]["refactor"]
+    with pytest.raises(ValidationError, match="without required_claims"):
+        Policy.model_validate(raw)
+
+
+def test_duplicate_templates_are_rejected() -> None:
+    raw = _raw()
+    raw["required_claims"]["bugfix"].append(raw["required_claims"]["bugfix"][0])
+    with pytest.raises(ValidationError, match="duplicate template"):
+        Policy.model_validate(raw)
+
+
+def test_unknown_rule_is_rejected(tmp_path: Path) -> None:
+    raw = _raw()
+    raw["required_claims"]["bugfix"][0]["rule"] = "trust_the_agent"
+    with pytest.raises(ValidationError):
+        Policy.model_validate(raw)

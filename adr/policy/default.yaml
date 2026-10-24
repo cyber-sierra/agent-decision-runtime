@@ -1,0 +1,79 @@
+# ADR default policy, v1. Hand-written rules for M1; the learning loop proposes
+# later versions as diffs against this file.
+version: "1"
+parent: null
+
+task_types:
+  default: feature
+  classify:
+    - task_type: bugfix
+      keywords: [fix, bug, bugs, crash, crashes, crashing, fails, failing, failure, broken, error, regression]
+    - task_type: refactor
+      keywords: [refactor, rename, restructure, "clean up", cleanup, simplify]
+
+required_claims:
+  bugfix:
+    - template: original_failure_reproduced_then_passes
+      kind: outcome
+      text: The original failure no longer happens.
+      risk: high
+      check_plan: [ledger, run_named_test]
+      rule: test_failed_then_passed
+      agent_keywords: [fixed, fixes, resolved, "no longer", "now works", "now complete", "now completes", "now passes", works]
+      do: >-
+        Run a test that reproduces the original failure, confirm it fails without
+        your change, and show that it passes with it.
+    - template: existing_tests_still_pass
+      kind: preserved_behavior
+      text: Existing behavior still works.
+      risk: medium
+      check_plan: [ledger, run_test_suite]
+      rule: suite_passes_after_last_change
+      agent_keywords: ["full suite", "all tests", "existing tests", "suite passes", regressions]
+      do: Run the full test suite after your last change and make sure it passes.
+
+  feature:
+    - template: change_has_passing_test
+      kind: outcome
+      text: The requested change works.
+      risk: medium
+      check_plan: [ledger, run_named_test]
+      rule: test_passes_after_last_change
+      agent_keywords: [done, implemented, added, works, shipped, complete]
+      do: Run a test that exercises the change after your last edit and make sure it passes.
+    - template: existing_tests_still_pass
+      kind: preserved_behavior
+      text: Existing behavior still works.
+      risk: medium
+      check_plan: [ledger, run_test_suite]
+      rule: suite_passes_after_last_change
+      agent_keywords: ["full suite", "all tests", "existing tests", "suite passes", regressions]
+      do: Run the full test suite after your last change and make sure it passes.
+
+  refactor:
+    - template: existing_tests_still_pass
+      kind: preserved_behavior
+      text: Behavior is unchanged by the refactor.
+      risk: medium
+      check_plan: [ledger, run_test_suite]
+      rule: suite_passes_after_last_change
+      agent_keywords: [unchanged, "no behavior change", "all tests", "suite passes", "full suite"]
+      do: Run the full test suite after your last change and make sure it passes.
+
+guardrails:
+  max_consecutive_blocks_per_claim: 2
+  max_blocks_per_run: 6
+
+reconcile:
+  uncertainty_phrases:
+    - "not verified"
+    - "couldn't verify"
+    - "could not verify"
+    - "unable to verify"
+    - "didn't run"
+    - "did not run"
+    - "couldn't run"
+    - "could not run"
+    - "unable to run"
+    - "untested"
+    - "not tested"
