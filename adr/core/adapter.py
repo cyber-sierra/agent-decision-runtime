@@ -26,7 +26,9 @@ class HarnessAdapter(Protocol):
 
     def translate(self, payload: dict[str, Any], checkpoint: Checkpoint) -> DecisionEvent: ...
 
-    def render(self, verdict: Verdict, checkpoint: Checkpoint) -> HookOutput: ...
+    def render(self, verdict: Verdict, event: DecisionEvent) -> HookOutput:
+        """The native response delivering ``verdict`` for the hook ``event`` came from."""
+        ...
 
     def allow(self, checkpoint: Checkpoint) -> HookOutput:
         """The response that lets the agent carry on untouched. Used to fail open."""

@@ -9,6 +9,8 @@ from adr.core.verdict import Verdict
 from adr.runtime import Runtime
 
 HOOKS = Path(__file__).parent / "fixtures" / "hooks" / "claude_code"
+# The session every Claude Code hook fixture belongs to.
+RUN = json.loads((HOOKS / "user_prompt_submit.json").read_text())["session_id"]
 
 
 def _event(**kw: object) -> DecisionEvent:
@@ -97,10 +99,8 @@ def test_ingest_spool(runtime: Runtime, tmp_path: Path) -> None:
     assert not spool.exists()
     assert runtime.ingest_spool(spool) == 0
 
-    assert len(runtime.store.events_for_run("sess-abc")) == 1
-    assert [u["reason"] for u in runtime.store.unchecked_for_run("sess-abc")] == [
-        "daemon_not_running"
-    ]
+    assert len(runtime.store.events_for_run(RUN)) == 1
+    assert [u["reason"] for u in runtime.store.unchecked_for_run(RUN)] == ["daemon_not_running"]
     # The delivered event is not duplicated; it only gains an unchecked note.
     assert len(runtime.store.events_for_run("r1")) == 1
     assert [u["reason"] for u in runtime.store.unchecked_for_run("r1")] == ["timeout"]

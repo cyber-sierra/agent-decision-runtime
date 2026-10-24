@@ -85,7 +85,7 @@ Locked decisions honoured throughout:
 ### 1.6 Claude Code adapter and plugin (`adr/adapters/claude_code/` + `plugin/`)
 - Translate each hook payload into a `DecisionEvent`, and each `Verdict` back into Claude Code's native hook JSON (deny reason, `additionalContext`, Stop `block` with reason).
 - Plugin manifest:
-  - Hooks: SessionStart (starts the daemon and checks that `adr` is installed), UserPromptSubmit, PreToolUse, PostToolUse, Stop.
+  - Hooks: SessionStart (starts the daemon and checks that `adr` is installed), UserPromptSubmit, PreToolUse, PostToolUse and PostToolUseFailure (a failed tool fires only the latter), Stop.
   - Commands: `/adr status`, `/adr why`, `/adr level`, `/adr report`.
   - `/adr setup` is a minimal version in M1: it collects the decomposer model and the intervention level. Full System 1 and System 2 setup comes in M2.
 - A one-line user status such as "ADR: 2 of 4 required claims supported" where the hook allows it.

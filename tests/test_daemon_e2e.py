@@ -16,6 +16,8 @@ import pytest
 from adr.core import client, paths
 
 HOOKS = Path(__file__).parent / "fixtures" / "hooks" / "claude_code"
+# The session every Claude Code hook fixture belongs to.
+RUN = json.loads((HOOKS / "user_prompt_submit.json").read_text())["session_id"]
 
 
 def adr(*args: str, stdin: str = "", timeout: float = 20) -> subprocess.CompletedProcess[str]:
@@ -95,7 +97,7 @@ def test_round_trip_and_spool_ingest(daemon: Path) -> None:
         proc, _ = hook(project, checkpoint, fixture)
         assert (proc.returncode, proc.stdout, proc.stderr) == (0, "", "")
 
-    status = client.request(sock, "GET", "/status/sess-abc")
+    status = client.request(sock, "GET", f"/status/{RUN}")
     assert status["events"] == 4 and status["verdicts"] == {"allow": 4}
     assert status["run"]["capability"] == "advise"
     assert status["unchecked"] == 0
@@ -104,11 +106,11 @@ def test_round_trip_and_spool_ingest(daemon: Path) -> None:
     assert adr("stop", "--project", str(project)).returncode == 0
     hook(project, "pre_action", "pre_tool_use.json")
     assert adr("start", "--project", str(project)).returncode == 0
-    status = client.request(sock, "GET", "/status/sess-abc")
+    status = client.request(sock, "GET", f"/status/{RUN}")
     assert status["events"] == 5 and status["unchecked"] == 1
     assert not paths.spool_path(project).exists()
 
-    proc = adr("status", "sess-abc", "--project", str(project))
+    proc = adr("status", RUN, "--project", str(project))
     assert proc.returncode == 0 and '"unchecked": 1' in proc.stdout
 
 

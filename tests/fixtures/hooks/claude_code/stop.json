@@ -1,1 +1,12 @@
-{"session_id": "sess-abc", "transcript_path": "", "cwd": "/repo", "permission_mode": "default", "hook_event_name": "Stop", "stop_hook_active": false}
+{
+  "session_id": "00fcc4c8-2bb4-4d0e-a48c-c02142325dd7",
+  "transcript_path": "/home/dev/.claude/projects/-home-dev-upload-service/00fcc4c8-2bb4-4d0e-a48c-c02142325dd7.jsonl",
+  "cwd": "/home/dev/upload-service",
+  "prompt_id": "8706ffe0-18b5-482b-85d6-f93bffa9a216",
+  "permission_mode": "acceptEdits",
+  "hook_event_name": "Stop",
+  "stop_hook_active": false,
+  "last_assistant_message": "Fixed: uploads now wait for completion before returning. Tests pass.",
+  "background_tasks": [],
+  "session_crons": []
+}

@@ -1,0 +1,7 @@
+{
+  "session_id": "00fcc4c8-2bb4-4d0e-a48c-c02142325dd7",
+  "transcript_path": "/home/dev/.claude/projects/-home-dev-upload-service/00fcc4c8-2bb4-4d0e-a48c-c02142325dd7.jsonl",
+  "cwd": "/home/dev/upload-service",
+  "hook_event_name": "SessionStart",
+  "source": "startup"
+}

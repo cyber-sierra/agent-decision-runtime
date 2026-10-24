@@ -93,7 +93,7 @@ def cmd_hook(args: argparse.Namespace) -> int:
         response = client.request(
             sock, "POST", "/event", event_dict, timeout_s=event.deadline_ms / 1000
         )
-        out = adapter.render(Verdict.model_validate(response), event.checkpoint)
+        out = adapter.render(Verdict.model_validate(response), event)
     except Exception as exc:  # noqa: BLE001 - principle 1: never brick the agent
         reason = f"{type(exc).__name__}: {exc}"
         _spool(

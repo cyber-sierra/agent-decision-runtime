@@ -73,4 +73,7 @@ class DecisionEvent(_Model):
     action: Action | None = None
     result: ActionResult | None = None
     agent_message: str | None = None
+    # The harness's own name for the hook that fired, such as "PostToolUseFailure",
+    # when one checkpoint maps to several native hooks. Adapters render with it.
+    native_event: str | None = None
     deadline_ms: int

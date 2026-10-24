@@ -1,1 +1,16 @@
-{"session_id": "sess-abc", "transcript_path": "", "cwd": "/repo", "permission_mode": "default", "hook_event_name": "PreToolUse", "tool_name": "Edit", "tool_input": {"file_path": "/repo/app/upload_handler.py", "old_string": "a", "new_string": "b"}}
+{
+  "session_id": "00fcc4c8-2bb4-4d0e-a48c-c02142325dd7",
+  "transcript_path": "/home/dev/.claude/projects/-home-dev-upload-service/00fcc4c8-2bb4-4d0e-a48c-c02142325dd7.jsonl",
+  "cwd": "/home/dev/upload-service",
+  "prompt_id": "8706ffe0-18b5-482b-85d6-f93bffa9a216",
+  "permission_mode": "acceptEdits",
+  "hook_event_name": "PreToolUse",
+  "tool_name": "Edit",
+  "tool_input": {
+    "file_path": "/home/dev/upload-service/app/upload_handler.py",
+    "old_string": "await upload.start()",
+    "new_string": "await upload.wait_until_complete()",
+    "replace_all": false
+  },
+  "tool_use_id": "toolu_01EditUploadHandler000001"
+}

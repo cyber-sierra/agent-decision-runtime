@@ -42,7 +42,7 @@ class ReplayAdapter:
         data.setdefault("deadline_ms", DEFAULT_DEADLINE_MS[checkpoint])
         return DecisionEvent.model_validate(data)
 
-    def render(self, verdict: Verdict, checkpoint: Checkpoint) -> HookOutput:
+    def render(self, verdict: Verdict, event: DecisionEvent) -> HookOutput:
         return HookOutput()
 
     def allow(self, checkpoint: Checkpoint) -> HookOutput:
