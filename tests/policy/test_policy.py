@@ -1,7 +1,5 @@
 from __future__ import annotations
 
-from pathlib import Path
-
 import pytest
 import yaml
 from pydantic import ValidationError
@@ -49,8 +47,28 @@ def test_duplicate_templates_are_rejected() -> None:
         Policy.model_validate(raw)
 
 
-def test_unknown_rule_is_rejected(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    ("check", "message"),
+    [
+        ({"kind": "trust_the_agent"}, "unknown check kind"),
+        ({"kind": "file_exists"}, "bad params"),
+        ({"kind": "file_exists", "params": {"path": "a", "mode": "x"}}, "bad params"),
+        (
+            {"kind": "test_passes_after_change", "params": {"test": {"slot": "nope"}}},
+            "unknown slot",
+        ),
+    ],
+)
+def test_checks_must_come_from_the_catalog(check: dict, message: str) -> None:  # type: ignore[type-arg]
     raw = _raw()
-    raw["required_claims"]["bugfix"][0]["rule"] = "trust_the_agent"
-    with pytest.raises(ValidationError):
+    raw["required_claims"]["bugfix"][0]["checks"] = [check]
+    with pytest.raises(ValidationError, match=message):
         Policy.model_validate(raw)
+
+
+def test_slots_are_accepted_in_templates() -> None:
+    raw = _raw()
+    raw["required_claims"]["bugfix"][0]["checks"] = [
+        {"kind": "test_passes_after_change", "params": {"test": {"slot": "reproducing_test"}}}
+    ]
+    Policy.model_validate(raw)

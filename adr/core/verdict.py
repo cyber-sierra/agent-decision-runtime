@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Literal
+from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -10,12 +10,16 @@ Decision = Literal["allow", "advise", "block", "ask_human"]
 
 
 class CheckSpec(BaseModel):
+    """One check from the check catalog (adr/verify/catalog.py), with its typed
+    parameters. A parameter value may be a slot, ``{"slot": "<name>"}``, filled in
+    from the run's evidence when the check is evaluated."""
+
     model_config = ConfigDict(extra="forbid")
 
-    kind: str  # e.g. "run_named_test", "file_exists", "http_probe"
-    description: str
-    command: str | None = None
-    target: str | None = None
+    kind: str  # a catalog check kind, e.g. "test_passes_after_change", "file_exists"
+    params: dict[str, Any] = Field(default_factory=dict)
+    description: str  # what the agent is asked to do if the check is handed to it
+    command: str | None = None  # a suggested command, when one is known
 
 
 class Verdict(BaseModel):

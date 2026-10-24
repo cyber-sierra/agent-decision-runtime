@@ -1,7 +1,8 @@
-# ADR default policy, v1. Hand-written rules for M1; the learning loop proposes
-# later versions as diffs against this file.
-version: "1"
-parent: null
+# ADR default policy. Hand-written rules for M1; the learning loop proposes later
+# versions as diffs against this file. Check kinds are listed in
+# adr/verify/catalog.py.
+version: "2"
+parent: "1"  # v2: templates list catalog checks with parameters
 
 task_types:
   default: feature
@@ -17,8 +18,8 @@ required_claims:
       kind: outcome
       text: The original failure no longer happens.
       risk: high
-      check_plan: [ledger, run_named_test]
-      rule: test_failed_then_passed
+      checks:
+        - kind: reproduced_then_passes
       agent_keywords: [fixed, fixes, resolved, "no longer", "now works", "now complete", "now completes", "now passes", works]
       do: >-
         Run a test that reproduces the original failure, confirm it fails without
@@ -27,8 +28,8 @@ required_claims:
       kind: preserved_behavior
       text: Existing behavior still works.
       risk: medium
-      check_plan: [ledger, run_test_suite]
-      rule: suite_passes_after_last_change
+      checks:
+        - kind: suite_passes_after_change
       agent_keywords: ["full suite", "all tests", "existing tests", "suite passes", regressions]
       do: Run the full test suite after your last change and make sure it passes.
 
@@ -37,16 +38,16 @@ required_claims:
       kind: outcome
       text: The requested change works.
       risk: medium
-      check_plan: [ledger, run_named_test]
-      rule: test_passes_after_last_change
+      checks:
+        - kind: test_passes_after_change
       agent_keywords: [done, implemented, added, works, shipped, complete]
       do: Run a test that exercises the change after your last edit and make sure it passes.
     - template: existing_tests_still_pass
       kind: preserved_behavior
       text: Existing behavior still works.
       risk: medium
-      check_plan: [ledger, run_test_suite]
-      rule: suite_passes_after_last_change
+      checks:
+        - kind: suite_passes_after_change
       agent_keywords: ["full suite", "all tests", "existing tests", "suite passes", regressions]
       do: Run the full test suite after your last change and make sure it passes.
 
@@ -55,8 +56,8 @@ required_claims:
       kind: preserved_behavior
       text: Behavior is unchanged by the refactor.
       risk: medium
-      check_plan: [ledger, run_test_suite]
-      rule: suite_passes_after_last_change
+      checks:
+        - kind: suite_passes_after_change
       agent_keywords: [unchanged, "no behavior change", "all tests", "suite passes", "full suite"]
       do: Run the full test suite after your last change and make sure it passes.
 

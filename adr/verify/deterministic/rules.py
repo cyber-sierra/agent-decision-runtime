@@ -6,7 +6,6 @@ a one-sentence reason that names the evidence, for the Gap line of feedback.
 
 from __future__ import annotations
 
-from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Literal
 
@@ -52,9 +51,19 @@ def _timelines(ledger: Ledger) -> dict[str, list[tuple[LedgerEntry, TestStatus]]
     return timelines
 
 
-def test_failed_then_passed(ledger: Ledger) -> RuleResult:
-    """Some test failed, a change followed, and the same test then passed."""
+def matches_test(name: str, test: str) -> bool:
+    """Whether a ledger test name refers to ``test``: exact, or by its last part
+    (``test_a`` matches ``tests/x.py::test_a`` and ``TestX/test_a``)."""
+    return name == test or name.endswith(("::" + test, "/" + test, "." + test))
+
+
+def test_failed_then_passed(ledger: Ledger, test: str | None = None) -> RuleResult:
+    """Some test (or the named one) failed, a change followed, and it then passed."""
     timelines = _timelines(ledger)
+    if test is not None:
+        timelines = {n: r for n, r in timelines.items() if matches_test(n, test)}
+        if not timelines:
+            return RuleResult("uncertain", f"{test} was not seen in any test run.")
     still_failing: list[str] = []
     no_change_between: list[str] = []
     fixed: list[tuple[str, LedgerEntry, LedgerEntry]] = []
@@ -143,9 +152,34 @@ def suite_passes_after_last_change(ledger: Ledger) -> RuleResult:
     )
 
 
-def test_passes_after_last_change(ledger: Ledger) -> RuleResult:
+def test_passes_after_last_change(ledger: Ledger, test: str | None = None) -> RuleResult:
+    """The latest test run after the last change passed; with ``test``, that test's
+    latest result after the last change."""
     last_change = ledger.last_change()
     runs = ledger.test_runs(last_change.seq if last_change else 0)
+    if test is not None:
+        results = [
+            (e, name, status)
+            for e in runs
+            for name, status in (e.test_run.cases.items() if e.test_run else [])
+            if matches_test(name, test)
+        ]
+        if not results:
+            return RuleResult("uncertain", f"{test} has not run since your last change.")
+        entry, name, status = results[-1]
+        if status == "passed":
+            return RuleResult(
+                "supported",
+                f"{name} passed after your last change.",
+                [_ref(entry, "supports", f"{name} passed after the last change")],
+            )
+        return RuleResult(
+            "refuted" if status == "failed" else "uncertain",
+            f"{name} {status} after your last change.",
+            [_ref(entry, "refutes", f"{name} {status} after the last change")]
+            if status == "failed"
+            else [],
+        )
     if not runs:
         return RuleResult("uncertain", "No test run was seen after your last change.")
     latest = runs[-1]
@@ -163,10 +197,3 @@ def test_passes_after_last_change(ledger: Ledger) -> RuleResult:
         + (f": {_names(run.failing())}." if run.failing() else "."),
         [_ref(latest, "refutes", "tests failed after the last change")],
     )
-
-
-RULES: dict[str, Callable[[Ledger], RuleResult]] = {
-    "test_failed_then_passed": test_failed_then_passed,
-    "suite_passes_after_last_change": suite_passes_after_last_change,
-    "test_passes_after_last_change": test_passes_after_last_change,
-}

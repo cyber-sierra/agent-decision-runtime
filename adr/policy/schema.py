@@ -6,23 +6,24 @@ never by editing code.
 
 from __future__ import annotations
 
-from typing import Literal
+from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from adr.core.claims import ClaimKind
-
-# Deterministic T0 rules a claim template can name. Each is implemented in
-# adr/verify/deterministic/rules.py.
-RuleName = Literal[
-    "test_failed_then_passed",
-    "suite_passes_after_last_change",
-    "test_passes_after_last_change",
-]
+from adr.core.verdict import CheckSpec
+from adr.verify.catalog import validate_spec
 
 
 class _Model(BaseModel):
     model_config = ConfigDict(extra="forbid")
+
+
+class CheckRef(_Model):
+    """A check from the catalog (adr/verify/catalog.py) with its parameters."""
+
+    kind: str
+    params: dict[str, Any] = Field(default_factory=dict)
 
 
 class ClaimTemplate(_Model):
@@ -31,13 +32,18 @@ class ClaimTemplate(_Model):
     text: str  # the claim as shown to the agent
     required: bool = True
     risk: Literal["low", "medium", "high"] = "medium"
-    # Ordered cheapest first: "ledger" (T0), then T1 check kinds such as
-    # "run_named_test" or "run_test_suite", then "judge" (T3, not built yet).
-    check_plan: list[str] = Field(default_factory=lambda: ["ledger"])
-    rule: RuleName  # how the ledger tier settles this claim
+    # Ordered cheapest first; the router stops at the first that settles the claim.
+    checks: list[CheckRef] = Field(min_length=1)
     # Words in the agent's final message that mean it is asserting this claim.
     agent_keywords: list[str] = Field(default_factory=list)
     do: str  # the one check the agent is asked to run when the claim has a gap
+
+    @field_validator("checks")
+    @classmethod
+    def _checks_in_catalog(cls, checks: list[CheckRef]) -> list[CheckRef]:
+        for check in checks:
+            validate_spec(CheckSpec(kind=check.kind, params=check.params, description=""))
+        return checks
 
 
 class TaskTypeRule(_Model):

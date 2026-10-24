@@ -23,7 +23,9 @@ def claim_id(run_id: str, template: ClaimTemplate) -> str:
 
 
 def check_specs(template: ClaimTemplate) -> list[CheckSpec]:
-    return [CheckSpec(kind=step, description=template.do) for step in template.check_plan]
+    return [
+        CheckSpec(kind=c.kind, params=c.params, description=template.do) for c in template.checks
+    ]
 
 
 def required_claims(policy: LoadedPolicy, task_type: str, run_id: str) -> list[Claim]:

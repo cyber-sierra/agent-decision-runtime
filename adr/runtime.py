@@ -32,6 +32,7 @@ from adr.policy.store import LoadedPolicy, load_policy
 from adr.record.artifacts import ArtifactStore
 from adr.record.store import RecordStore
 from adr.verify import router
+from adr.verify.catalog import CheckContext
 from adr.verify.deterministic.ledger import Ledger
 
 # The shipped default (design: advise everywhere; gate and ask-human are opt-in).
@@ -57,6 +58,7 @@ class _RunContext:
     graph: ClaimGraph = field(default_factory=ClaimGraph)
     templates: dict[str, ClaimTemplate] = field(default_factory=dict)  # by claim id
     ledger: Ledger = field(default_factory=Ledger)
+    workdir: Path | None = None
 
 
 class Runtime:
@@ -111,9 +113,11 @@ class Runtime:
     def _ensure_claims(self, event: DecisionEvent, ctx: _RunContext) -> None:
         """Create the run's required claims, once. A run first seen mid-way (the
         daemon started late) gets the policy's default task type."""
+        task = event.task
+        if task is not None and task.workdir and ctx.workdir is None:
+            ctx.workdir = Path(task.workdir)
         if ctx.task_type is not None:
             return
-        task = event.task
         if task is not None and task.task_type in self.policy.policy.required_claims:
             ctx.task_type = task.task_type
         elif task is not None:
@@ -126,14 +130,28 @@ class Runtime:
             ctx.templates[claim.id] = templates[claim.id.rsplit("/", 1)[1]]
             self.store.record_claim(claim)
 
-    def _settle_all(self, ctx: _RunContext) -> dict[str, router.Settlement]:
+    def _settle_all(
+        self, event: DecisionEvent, ctx: _RunContext, ledger_only: bool = False
+    ) -> dict[str, router.Settlement]:
+        def store_artifact(text: str) -> str:
+            digest = self.artifacts.put_text(text)
+            self.store.record_evidence(digest, event.run_id, "check_output", event.event_id)
+            return digest
+
+        check_ctx = CheckContext(
+            ledger=ctx.ledger,
+            workdir=ctx.workdir,
+            agent_message=event.agent_message,
+            store_artifact=store_artifact,
+        )
         settlements = {}
         for claim in ctx.graph.leaves():
-            template = ctx.templates.get(claim.id)
-            if template is None:
+            if not claim.check_plan:
                 continue
-            s = router.settle(claim, template, ctx.ledger)
+            s = router.settle(claim, check_ctx, ledger_only=ledger_only)
             settlements[claim.id] = s
+            if s.verifier.method == "none":  # every check was skipped; keep the status
+                continue
             for changed in ctx.graph.settle(claim.id, s.status, s.evidence, s.verifier):
                 self.store.record_claim(changed)
         return settlements
@@ -148,7 +166,7 @@ class Runtime:
             self._ensure_claims(event, ctx)
         elif event.checkpoint == "post_action":
             if ctx.ledger.add(event, raw_output):
-                self._settle_all(ctx)
+                self._settle_all(event, ctx, ledger_only=True)
         elif event.checkpoint == "pre_completion":
             self._ensure_claims(event, ctx)
             return self._completion_check(event, run, ctx, level)
@@ -157,7 +175,7 @@ class Runtime:
     def _completion_check(
         self, event: DecisionEvent, run: RunState, ctx: _RunContext, level: Capability
     ) -> tuple[Verdict, list[str]]:
-        settlements = self._settle_all(ctx)
+        settlements = self._settle_all(event, ctx)
         required = [c for c in ctx.graph.required() if c.id in ctx.templates]
         rec = reconcile(
             event.agent_message,

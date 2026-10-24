@@ -231,4 +231,66 @@ def test_run_pins_the_policy(runtime: Runtime) -> None:
     s = Session(runtime)
     s.stop("Done.")
     run = s.rt.store.get_run("s1")
-    assert run is not None and run["policy_version"] == f"1@{s.rt.policy.hash[:12]}"
+    assert (
+        run is not None
+        and run["policy_version"] == f"{s.rt.policy.policy.version}@{s.rt.policy.hash[:12]}"
+    )
+
+
+def test_adr_run_checks_use_the_task_workdir(runtime: Runtime, tmp_path: Path) -> None:
+    import hashlib
+
+    import yaml
+
+    from adr.policy.schema import Policy
+    from adr.policy.store import DEFAULT_POLICY_PATH, LoadedPolicy
+
+    raw = yaml.safe_load(DEFAULT_POLICY_PATH.read_text())
+    raw["required_claims"]["feature"] = [
+        {
+            "template": "timeout_set",
+            "kind": "state",
+            "text": "The timeout is 30s.",
+            "checks": [
+                {
+                    "kind": "file_contains",
+                    "params": {"path": "config/http.py", "pattern": r"TIMEOUT = 30\b"},
+                }
+            ],
+            "do": "Set TIMEOUT = 30 in config/http.py.",
+        }
+    ]
+    policy = LoadedPolicy(Policy.model_validate(raw), hashlib.sha256(b"t").hexdigest())
+    rt = Runtime(runtime.store, runtime.artifacts, {"claude_code": "gate"}, policy)
+    (tmp_path / "config").mkdir()
+    (tmp_path / "config" / "http.py").write_text("TIMEOUT = 10\n")
+
+    def send(step: dict[str, Any]) -> Verdict:
+        cp = step["checkpoint"]
+        return rt.handle(
+            DecisionEvent.model_validate(
+                {
+                    **step,
+                    "run_id": "w1",
+                    "harness": "claude_code",
+                    "adapter_version": "0",
+                    "capability": CAPS[cp],
+                    "deadline_ms": DEFAULT_DEADLINE_MS[cp],
+                }
+            )
+        )
+
+    send(
+        {
+            "checkpoint": "task_start",
+            "task": {"request": "Bump the timeout to 30s", "workdir": str(tmp_path)},
+        }
+    )
+    v = send({"checkpoint": "pre_completion", "agent_message": "Done."})
+    assert v.decision == "block" and "does not contain" in (v.feedback or "")
+    (tmp_path / "config" / "http.py").write_text("TIMEOUT = 30\n")
+    assert send({"checkpoint": "pre_completion", "agent_message": "Done."}).decision == "allow"
+    [claim] = rt.store.latest_claims("w1")
+    assert claim["status"] == "supported"  # allowed on evidence, not by a guardrail
+    # The check's output is evidence in the record.
+    assert any(e["kind"] == "check_output" for e in rt.store.evidence_for_run("w1"))
