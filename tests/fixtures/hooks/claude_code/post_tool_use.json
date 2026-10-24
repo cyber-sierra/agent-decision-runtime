@@ -1,0 +1,1 @@
+{"session_id": "sess-abc", "transcript_path": "", "cwd": "/repo", "permission_mode": "default", "hook_event_name": "PostToolUse", "tool_name": "Bash", "tool_input": {"command": "pytest -q", "description": "Run tests"}, "tool_response": {"stdout": "1 passed in 0.41s\n", "stderr": "", "interrupted": false}}
