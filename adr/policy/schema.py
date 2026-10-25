@@ -6,11 +6,13 @@ never by editing code.
 
 from __future__ import annotations
 
+import re
 from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from adr.core.claims import ClaimKind
+from adr.core.events import SideEffectClass
 from adr.core.verdict import CheckSpec
 from adr.verify.catalog import validate_spec
 
@@ -82,6 +84,72 @@ class DecomposerPolicy(_Model):
     timeout_s: float = 8.0
 
 
+def _compiles(patterns: list[str]) -> list[str]:
+    for p in patterns:
+        try:
+            re.compile(p)
+        except re.error as exc:
+            raise ValueError(f"bad regex {p!r}: {exc}") from exc
+    return patterns
+
+
+class GateTools(_Model):
+    """Side-effect class by tool name (fnmatch patterns). A tool matching more than
+    one list gets the most severe class; shell tools go to the command rules."""
+
+    read_only: list[str] = Field(default_factory=list)
+    local_write: list[str] = Field(default_factory=list)
+    external: list[str] = Field(default_factory=list)
+    shell: list[str] = Field(default_factory=list)
+    unknown: SideEffectClass = "external"
+
+
+class CommandRule(_Model):
+    match: str  # regex, matched from the start of one simple command
+    why: str  # what the command does, for feedback: "pushes to a remote"
+    reversible: bool = False
+
+    @field_validator("match")
+    @classmethod
+    def _regex(cls, match: str) -> str:
+        return _compiles([match])[0]
+
+
+class GateCommands(_Model):
+    """Side-effect class of a shell command, judged per simple command (split on
+    ;, &&, ||, | and newlines). The whole command takes its most severe part."""
+
+    # Regexes a simple command must match in full to count as read-only.
+    read_only: list[str] = Field(default_factory=list)
+    external: list[CommandRule] = Field(default_factory=list)
+    unknown: SideEffectClass = "local_write"  # builds, test runs, scripts
+    unparsable: SideEffectClass = "external"
+
+    @field_validator("read_only")
+    @classmethod
+    def _regexes(cls, patterns: list[str]) -> list[str]:
+        return _compiles(patterns)
+
+
+def _default_class_weight() -> dict[SideEffectClass, float]:
+    return {"read_only": 0.0, "local_write": 0.3, "external": 0.7}
+
+
+class GateRisk(_Model):
+    """Hand-written risk score; the gate checks an action when the score reaches
+    the threshold. Read-only actions are never checked whatever their score."""
+
+    class_weight: dict[SideEffectClass, float] = Field(default_factory=_default_class_weight)
+    irreversible_weight: float = 0.2
+    check_threshold: float = 0.6
+
+
+class GatePolicy(_Model):
+    tools: GateTools = Field(default_factory=GateTools)
+    commands: GateCommands = Field(default_factory=GateCommands)
+    risk: GateRisk = Field(default_factory=GateRisk)
+
+
 class Policy(_Model):
     version: str
     parent: str | None = None
@@ -90,6 +158,7 @@ class Policy(_Model):
     guardrails: Guardrails = Field(default_factory=Guardrails)
     reconcile: Reconcile = Field(default_factory=Reconcile)
     decomposer: DecomposerPolicy = Field(default_factory=DecomposerPolicy)
+    gate: GatePolicy = Field(default_factory=GatePolicy)
 
     @model_validator(mode="after")
     def _task_types_have_claims(self) -> Policy:

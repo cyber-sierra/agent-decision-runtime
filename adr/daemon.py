@@ -27,6 +27,19 @@ from adr.runtime import Runtime
 from adr.verify.gateway import model_from_env
 
 
+def _cost_cap() -> float | None:
+    """Per-run cost cap in USD. Setup will write this to config; until then the
+    environment is the switch, as for the decomposer model."""
+    raw = os.environ.get("ADR_COST_CAP_USD")
+    if not raw:
+        return None
+    try:
+        return float(raw)
+    except ValueError:
+        print(f"adr: ignoring ADR_COST_CAP_USD={raw!r}: not a number", file=sys.stderr)
+        return None
+
+
 def open_runtime(project: Path) -> Runtime:
     try:
         decomposer_model = model_from_env("decomposer")
@@ -37,6 +50,7 @@ def open_runtime(project: Path) -> Runtime:
         RecordStore(paths.db_path(project)),
         ArtifactStore(paths.artifacts_dir(project)),
         decomposer_model=decomposer_model,
+        cost_cap_usd=_cost_cap(),
     )
 
 
