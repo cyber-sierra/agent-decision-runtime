@@ -5,6 +5,8 @@ Rules (design, "Graph rules"):
   refuted required child refutes it; otherwise one uncertain child leaves it
   uncertain.
 - combine="any": any one supported child is enough.
+- A parent whose children are all optional is decided by those children; with
+  none required it would otherwise never leave "open".
 - waived needs a human or an explicit policy rule, and counts as satisfied.
 """
 
@@ -59,6 +61,13 @@ class ClaimGraph:
 
     def children(self, claim_id: str) -> list[Claim]:
         return [c for c in self._claims.values() if claim_id in c.parents]
+
+    def deciding_children(self, claim_id: str) -> list[Claim]:
+        """The children whose statuses decide a parent: the required ones, or all of
+        them when none is required."""
+        kids = self.children(claim_id)
+        required = [k for k in kids if k.required]
+        return required or kids
 
     def leaves(self) -> list[Claim]:
         return [c for c in self._claims.values() if not self.children(c.id)]
@@ -116,7 +125,7 @@ class ClaimGraph:
             parent = self._claims[pid]
             if parent.status == "waived":
                 continue
-            kids = [c.status for c in self.children(pid) if c.required]
+            kids = [c.status for c in self.deciding_children(pid)]
             status = combine_status(parent.combine, kids)
             if status != parent.status:
                 self._claims[pid] = parent.model_copy(

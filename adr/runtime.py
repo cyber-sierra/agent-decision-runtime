@@ -22,7 +22,7 @@ from adr.claims.decomposer import PROMPT_VERSION, Decomposer
 from adr.claims.graph import ClaimGraph
 from adr.claims.reconcile import reconcile
 from adr.core.capability import downgrade, effective_level
-from adr.core.claims import Claim
+from adr.core.claims import Claim, VerifierInfo
 from adr.core.events import Capability, DecisionEvent, new_id
 from adr.core.session import RunState
 from adr.core.verdict import Verdict
@@ -58,12 +58,8 @@ def _gap_order(claim: Claim) -> tuple[int, int]:
 
 def _leaf_gap(graph: ClaimGraph, claim: Claim) -> Claim:
     """An unsatisfied inner claim gets its status from its children; feedback goes
-    to its worst unsatisfied required leaf."""
-    kids = [
-        k
-        for k in graph.children(claim.id)
-        if k.required and k.status not in ("supported", "waived")
-    ]
+    to its worst unsatisfied deciding leaf."""
+    kids = [k for k in graph.deciding_children(claim.id) if k.status not in ("supported", "waived")]
     return _leaf_gap(graph, min(kids, key=_gap_order)) if kids else claim
 
 
@@ -278,10 +274,16 @@ class Runtime:
         # One claim, one gap, one check: the worst gap first, down to the leaf whose
         # check the agent can act on.
         gap = _leaf_gap(ctx.graph, min(gaps, key=_gap_order))
-        settlement = settlements[gap.id]
-        feedback = compose(
-            gap, ctx.templates[gap.id], settlement.reason, rec.matches[gap.id].asserted_in
+        # A leaf reached through an optional branch has no reconcile match.
+        match = rec.matches.get(gap.id)
+        asserted = match.asserted_in if match else []
+        # Every leaf with checks has a settlement. A gap without one (an inner claim
+        # whose children are all settled yet still unsatisfied) must not raise: the
+        # daemon would fail open and the stop would go unchecked.
+        settlement = settlements.get(gap.id) or router.Settlement(
+            "uncertain", "No check settles this claim yet.", [], VerifierInfo(method="none")
         )
+        feedback = compose(gap, ctx.templates[gap.id], settlement.reason, asserted)
         outcome = guardrails.apply(
             "block",
             gap.id,

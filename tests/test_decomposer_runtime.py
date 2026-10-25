@@ -211,3 +211,44 @@ def test_dropped_items_are_recorded(runtime: Runtime, tmp_path: Path) -> None:
 
 def test_no_model_means_no_decomposer(runtime: Runtime) -> None:
     assert Runtime(runtime.store, runtime.artifacts).decomposer is None
+
+
+def test_required_parent_with_only_optional_children(runtime: Runtime, tmp_path: Path) -> None:
+    """Regression: the completion check raised KeyError for this shape, so the daemon
+    returned an error and the stop went unchecked."""
+    model = FakeModel(
+        {
+            "claims": [
+                _claim("root", [], text="The upload module is in place."),
+                {
+                    **_claim("module", [("file_exists", {"path": "app/upload.py"})], parent="root"),
+                    "required": False,
+                },
+            ]
+        }
+    )
+    s = Session(runtime, model, tmp_path)
+    s.start()
+    s.bash(
+        "pytest tests/test_up.py::test_finishes -q",
+        "F\nFAILED tests/test_up.py::test_finishes - stuck\n1 failed in 0.1s",
+        1,
+    )
+    s.send(
+        {
+            "checkpoint": "post_action",
+            "action": {"tool": "Edit", "args": {}, "target_paths": ["elsewhere.py"]},
+            "result": {"exit_code": 0, "files_changed": ["elsewhere.py"]},
+        }
+    )
+    s.bash("pytest -q", "tests/test_up.py::test_finishes PASSED\n9 passed in 1.0s", 0)
+
+    v = s.stop()
+    assert v.decision == "block"
+    assert v.claim_ids == ["s/d/module"]  # feedback goes to the leaf that has a check
+    assert "app/upload.py does not exist." in (v.feedback or "")
+
+    s.edit("app/upload.py", "status = 'completed'\n")
+    s.bash("pytest -q", "tests/test_up.py::test_finishes PASSED\n9 passed in 1.0s", 0)
+    assert s.stop().decision == "allow"
+    assert _statuses(s.rt)["d/root"] == "supported"

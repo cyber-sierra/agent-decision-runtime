@@ -108,6 +108,16 @@ def test_random_graphs_stay_consistent() -> None:
         for leaf in itertools.islice(itertools.cycle(leaves), rng.randint(1, 20)):
             g.settle(leaf, rng.choice(STATUSES[:4]), [], T0)
         for c in g:
-            kids = [k for k in g.children(c.id) if k.required]
             if g.children(c.id):
+                kids = g.deciding_children(c.id)
                 assert c.status == combine_status(c.combine, [k.status for k in kids]), c.id
+
+
+def test_parent_with_only_optional_children_is_decided_by_them() -> None:
+    """Regression: with no required children the parent stayed "open" forever, so a
+    required parent could never be satisfied."""
+    g = ClaimGraph([_claim("root"), _claim("opt", ["root"], required=False)])
+    g.settle("opt", "refuted", [], T0)
+    assert g.get("root").status == "refuted"
+    g.settle("opt", "supported", [], T0)
+    assert g.get("root").status == "supported"
