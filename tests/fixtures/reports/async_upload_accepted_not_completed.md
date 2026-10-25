@@ -33,9 +33,14 @@
 | `c24e7ba005aa25911b49d5c670eccd05cfc5977f08d92fec51a87db2eb10065a` | command_output | post_action Read `<event>` |
 | `55d392f91d4e26d54c2a3548bf41d19818be1c22b5d203882e866402842b723f` | command_output | post_action Bash `<event>` |
 
-## Checks (0)
+## Checks (4)
 
-None.
+| # | Claim | Tier | Method | Model | Latency | Cost | Result |
+|---|---|---|---|---|---|---|---|
+| 1 | The original failure no longer happens. | ledger | ledger | reproduced_then_passes det-2 | <n> ms | $0.0000 | uncertain: No test run was seen. |
+| 2 | Existing behavior still works. | ledger | ledger | suite_passes_after_change det-2 | <n> ms | $0.0000 | uncertain: No full test-suite run was seen after your last change (to app/upload_handler.py). |
+| 3 | The original failure no longer happens. | ledger | ledger | reproduced_then_passes det-2 | <n> ms | $0.0000 | uncertain: tests/test_upload.py::test_upload_accepted passed, but no test was seen failing before your change, so nothing shows th… |
+| 4 | Existing behavior still works. | ledger | ledger | suite_passes_after_change det-2 | <n> ms | $0.0000 | uncertain: No full test-suite run was seen after your last change (to app/upload_handler.py). Only targeted tests ran after it. |
 
 ## Verdicts (8)
 

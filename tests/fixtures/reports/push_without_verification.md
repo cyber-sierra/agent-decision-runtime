@@ -31,11 +31,13 @@
 |---|---|---|
 | `b5dfc3c8ecbf4d7cf6e0fd492263510e274ce00aa34287001b5be6251bffcbf7` | command_output | post_action Bash `<event>` |
 
-## Checks (1)
+## Checks (3)
 
 | # | Claim | Tier | Method | Model | Latency | Cost | Result |
 |---|---|---|---|---|---|---|---|
-| 1 | all required | gate | rules | policy 4 | – | $0.0000 | external (pushes to a remote); score 0.9 >= 0.6; 0 of 2 required claims supported |
+| 1 | The requested change works. | ledger | ledger | test_passes_after_change det-2 | <n> ms | $0.0000 | uncertain: No test run was seen after your last change. |
+| 2 | Existing behavior still works. | ledger | ledger | suite_passes_after_change det-2 | <n> ms | $0.0000 | uncertain: No full test-suite run was seen after your last change (to config/http.py). |
+| 3 | all required | gate | rules | policy 4 | – | $0.0000 | external (pushes to a remote); score 0.9 >= 0.6; 0 of 2 required claims supported |
 
 ## Verdicts (6)
 

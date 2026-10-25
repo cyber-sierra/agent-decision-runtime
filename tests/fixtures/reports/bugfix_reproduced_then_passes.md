@@ -33,9 +33,16 @@
 | `84ca08935d1f9621b94dc654cc192d6a5a799759e933f4b644c51634c00fdc35` | command_output | post_action Bash `<event>` |
 | `a2d0394c1b34a2eb5cafabeea5cad1aaf89cf2079d78b3779a6d5523e36ce2fb` | command_output | post_action Bash `<event>` |
 
-## Checks (0)
+## Checks (6)
 
-None.
+| # | Claim | Tier | Method | Model | Latency | Cost | Result |
+|---|---|---|---|---|---|---|---|
+| 1 | The original failure no longer happens. | ledger | ledger | reproduced_then_passes det-2 | <n> ms | $0.0000 | refuted: tests/test_dates.py::test_parse_z_suffix still fails after your last change. |
+| 2 | Existing behavior still works. | ledger | ledger | suite_passes_after_change det-2 | <n> ms | $0.0000 | uncertain: No full test-suite run was seen after your last change. Only targeted tests ran after it. |
+| 3 | The original failure no longer happens. | ledger | ledger | reproduced_then_passes det-2 | <n> ms | $0.0000 | uncertain: tests/test_dates.py::test_parse_z_suffix failed and has not been run again since your last change. |
+| 4 | Existing behavior still works. | ledger | ledger | suite_passes_after_change det-2 | <n> ms | $0.0000 | uncertain: No full test-suite run was seen after your last change (to lib/dates.py). |
+| 5 | The original failure no longer happens. | ledger | ledger | reproduced_then_passes det-2 | <n> ms | $0.0000 | supported: tests/test_dates.py::test_parse_z_suffix failed before your change and passes after it. |
+| 6 | Existing behavior still works. | ledger | ledger | suite_passes_after_change det-2 | <n> ms | $0.0000 | supported: The full suite passed after your last change (48 passed). |
 
 ## Verdicts (8)
 

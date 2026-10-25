@@ -19,7 +19,9 @@ SNAPSHOTS = FIXTURES / "reports"
 
 
 def _normalize(report: str) -> str:
-    """Blank what changes between replays: run ids, event ids, times, the policy hash."""
+    """Blank what changes between replays: run ids, event ids, times, check
+    latencies, the policy hash."""
+    report = re.sub(r"\| \d+ ms \|", "| <n> ms |", report)
     report = re.sub(r"replay-[0-9a-f]{12}", "replay-<run>", report)
     report = re.sub(r"`[0-9a-f]{8}`", "`<event>`", report)
     report = re.sub(r"\d{4}-\d\d-\d\dT[\d:.]+\+00:00", "<time>", report)

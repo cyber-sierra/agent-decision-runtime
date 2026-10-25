@@ -138,7 +138,7 @@ def test_decomposer_claim_blocks_until_it_holds(runtime: Runtime, tmp_path: Path
         "existing_tests_still_pass": "supported",
         "d/status_completed": "supported",
     }
-    [check] = s.rt.store.checks_for_run("s")
+    [check] = [c for c in s.rt.store.checks_for_run("s") if c["tier"] == "decompose"]
     assert (check["tier"], check["method"], check["result"]) == (
         "decompose",
         "decomposer",
@@ -194,7 +194,7 @@ def test_model_failure_falls_back_to_templates(runtime: Runtime, tmp_path: Path)
         "original_failure_reproduced_then_passes",
         "existing_tests_still_pass",
     }
-    [check] = s.rt.store.checks_for_run("s")
+    [check] = [c for c in s.rt.store.checks_for_run("s") if c["tier"] == "decompose"]
     assert check["result"] == "fallback: timed out"
     s.prove_template_claims()
     assert s.stop().decision == "allow"
@@ -205,7 +205,7 @@ def test_dropped_items_are_recorded(runtime: Runtime, tmp_path: Path) -> None:
     bad = _claim("bad", [("rm_rf", {})])
     s = Session(runtime, FakeModel({"claims": [good, bad]}), tmp_path)
     s.start()
-    [check] = s.rt.store.checks_for_run("s")
+    [check] = [c for c in s.rt.store.checks_for_run("s") if c["tier"] == "decompose"]
     assert check["result"].startswith("added 1 claims; dropped: claim bad check 0:")
 
 
