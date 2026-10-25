@@ -169,6 +169,38 @@ def cmd_replay(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_report(args: argparse.Namespace) -> int:
+    from adr.record.report import RunNotFound, render_report
+    from adr.record.store import RecordStore
+
+    db = paths.db_path(Path(args.project).resolve())
+    if not db.exists():
+        print(f"adr: no decision record at {db}", file=sys.stderr)
+        return 1
+    store = RecordStore(db)
+    try:
+        run_id = args.run_id
+        if run_id is None:
+            runs = store.list_runs()
+            if not runs:
+                print("adr: the decision record has no runs", file=sys.stderr)
+                return 1
+            run_id = runs[-1]["run_id"]
+        try:
+            report = render_report(store, run_id)
+        except RunNotFound:
+            print(f"adr: no run {run_id!r} in {db}", file=sys.stderr)
+            return 1
+    finally:
+        store.close()
+    if args.output:
+        Path(args.output).write_text(report)
+        print(f"wrote {args.output}")
+    else:
+        sys.stdout.write(report)
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="adr", description="Agent Decision Runtime")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -208,6 +240,12 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("files", nargs="+")
     with_project(p)
     p.set_defaults(func=cmd_replay)
+
+    p = sub.add_parser("report", help="render one run from the decision record as Markdown")
+    p.add_argument("run_id", nargs="?", help="run to report (default: the latest run)")
+    p.add_argument("-o", "--output", help="write the report to this file instead of stdout")
+    with_project(p)
+    p.set_defaults(func=cmd_report)
     return parser
 
 

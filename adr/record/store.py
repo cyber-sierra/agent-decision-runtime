@@ -113,6 +113,10 @@ MIGRATIONS: tuple[str, ...] = (
         created_at TEXT NOT NULL
     );
     """,
+    # The cap a run was held to, so a report can show spend against it.
+    """
+    ALTER TABLE runs ADD COLUMN cost_cap_usd REAL;
+    """,
 )
 
 
@@ -160,7 +164,8 @@ class RecordStore:
     def ensure_run(self, run: RunState) -> None:
         self._exec(
             "INSERT OR IGNORE INTO runs (run_id, harness, adapter_version, capability,"
-            " policy_version, config_hash, started_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+            " policy_version, config_hash, cost_cap_usd, started_at)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
             (
                 run.run_id,
                 run.harness,
@@ -168,6 +173,7 @@ class RecordStore:
                 run.capability,
                 run.policy_version,
                 run.config_hash,
+                run.cost_cap_usd,
                 _now(),
             ),
         )
@@ -317,9 +323,11 @@ class RecordStore:
         return self._all("SELECT * FROM unchecked WHERE run_id = ? ORDER BY rowid", (run_id,))
 
     def latest_claims(self, run_id: str) -> list[dict[str, Any]]:
+        """Each claim's current row, in the order the claims first appeared."""
         return self._all(
-            "SELECT c.* FROM claims c JOIN (SELECT claim_id, MAX(seq) AS seq FROM claims"
-            " WHERE run_id = ? GROUP BY claim_id) l ON c.claim_id = l.claim_id AND c.seq = l.seq",
+            "SELECT c.* FROM claims c JOIN (SELECT claim_id, MAX(seq) AS seq, MIN(rowid) AS first"
+            " FROM claims WHERE run_id = ? GROUP BY claim_id) l"
+            " ON c.claim_id = l.claim_id AND c.seq = l.seq ORDER BY l.first",
             (run_id,),
         )
 
