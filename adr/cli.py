@@ -169,6 +169,198 @@ def cmd_replay(args: argparse.Namespace) -> int:
     return 0
 
 
+# --- commands behind the Claude Code plugin's slash commands ------------------
+# These read the decision record directly, so they work with the daemon down.
+# The plugin passes Claude Code's session id, which is the run id.
+
+
+def _open_record(project: Path) -> Any:
+    """The project's record, or None if nothing has been recorded yet."""
+    db = paths.db_path(project)
+    if not db.exists():
+        return None
+    from adr.record.store import RecordStore
+
+    return RecordStore(db)
+
+
+def _resolve_run(store: Any, run_id: str | None) -> tuple[str | None, str]:
+    """The run to show, and a message if there is none. With no id, the run that
+    started last. An unexpanded ``${...}`` placeholder counts as no id, for Claude
+    Code versions that don't substitute the session id."""
+    if run_id and not run_id.startswith("${"):
+        if store.get_run(run_id) is None:
+            return None, f"ADR has recorded nothing for session {run_id} yet."
+        return run_id, ""
+    runs = store.list_runs()
+    if not runs:
+        return None, "ADR has recorded no runs in this project yet."
+    return str(runs[-1]["run_id"]), ""
+
+
+def _claim_rows(store: Any, run_id: str) -> list[dict[str, Any]]:
+    """The run's required and decomposer claims (not the agent's own), latest
+    status first-seen order."""
+    rows = []
+    for row in store.latest_claims(run_id):
+        claim = json.loads(row["claim_json"])
+        if claim.get("source") == "agent":
+            continue
+        rows.append(claim)
+    return rows
+
+
+def cmd_claims(args: argparse.Namespace) -> int:
+    project = _project_from(args.project, {}).resolve()
+    store = _open_record(project)
+    if store is None:
+        print("ADR has recorded no runs in this project yet.")
+        return 0
+    try:
+        run_id, message = _resolve_run(store, args.run_id)
+        if run_id is None:
+            print(message)
+            return 0
+        run = store.get_run(run_id)
+        claims = _claim_rows(store, run_id)
+        required = [c for c in claims if c.get("required")]
+        settled = sum(c["status"] in ("supported", "waived") for c in required)
+        print(f"Run {run_id} (level: {run['capability']})")
+        if not claims:
+            print("No claims yet: they are made when the task starts.")
+            return 0
+        print(f"{settled} of {len(required)} required claims supported")
+        for c in claims:
+            tag = "" if c.get("required") else " (optional)"
+            print(f"- [{c['status']}] {c['text']}{tag}")
+        unchecked = len(store.unchecked_for_run(run_id))
+        if unchecked:
+            print(f"{unchecked} events were not checked (daemon down or slow).")
+    finally:
+        store.close()
+    return 0
+
+
+def cmd_why(args: argparse.Namespace) -> int:
+    project = _project_from(args.project, {}).resolve()
+    store = _open_record(project)
+    if store is None:
+        print("ADR has recorded no runs in this project yet.")
+        return 0
+    try:
+        run_id, message = _resolve_run(store, args.run_id)
+        if run_id is None:
+            print(message)
+            return 0
+        flagged = [
+            v
+            for v in store.verdicts_for_run(run_id)
+            if v["decision"] != "allow" or v["downgraded_from"]
+        ]
+        if not flagged:
+            print(f"Run {run_id}: ADR has not flagged anything; every check allowed.")
+            return 0
+        last = flagged[-1]
+        verdict = json.loads(last["verdict_json"])
+        decision = last["decision"]
+        if last["downgraded_from"]:
+            decision = f"{decision} (would have been {last['downgraded_from']} at a higher level)"
+        claims = {c["id"]: c for c in _claim_rows(store, run_id)}
+        print(f"Run {run_id}: last verdict was {decision}")
+        for claim_id in verdict.get("claim_ids", []):
+            claim = claims.get(claim_id)
+            text = f"{claim['text']} [{claim['status']}]" if claim else claim_id
+            print(f"Claim: {text}")
+        if last["feedback"]:
+            print(f"Feedback:\n{last['feedback']}")
+        hits = json.loads(last["guardrail_hits_json"] or "[]")
+        print("Guardrails: " + (", ".join(hits) if hits else "none hit"))
+    finally:
+        store.close()
+    return 0
+
+
+def _notify_daemon(project: Path) -> dict[str, Any] | None:
+    """Ask the daemon for its health, which makes it reload the config. None if it
+    isn't running; it reads the config when it starts."""
+    from adr.core import client
+
+    try:
+        health = client.request(paths.socket_path(project), "GET", "/health", timeout_s=2)
+    except client.DaemonUnavailable:
+        return None
+    return health if isinstance(health, dict) else None
+
+
+def cmd_level(args: argparse.Namespace) -> int:
+    from adr import config as cfg
+
+    project = _project_from(args.project, {}).resolve()
+    try:
+        current = cfg.read_file(project)
+    except ValueError as exc:
+        print(f"adr: {exc}", file=sys.stderr)
+        return 1
+    if args.level is None:
+        print(current.intervention.get(args.harness, "advise"))
+        return 0
+    levels = {**current.intervention, args.harness: args.level}
+    cfg.write_file(project, current.model_copy(update={"intervention": levels}))
+    health = _notify_daemon(project)
+    if health is None:
+        print(f"ADR level for {args.harness}: {args.level} (the daemon reads it when it starts)")
+    elif health.get("intervention", {}).get(args.harness) == args.level:
+        print(f"ADR level for {args.harness}: {args.level}, from the next event")
+    else:
+        print(
+            f"ADR level for {args.harness} written as {args.level}, but the running daemon"
+            " did not pick it up; restart it with `adr stop && adr start`.",
+            file=sys.stderr,
+        )
+        return 1
+    return 0
+
+
+def cmd_setup(args: argparse.Namespace) -> int:
+    from adr import config as cfg
+
+    project = _project_from(args.project, {}).resolve()
+    try:
+        current = cfg.read_file(project)
+    except ValueError as exc:
+        print(f"adr: {exc}; starting from an empty config", file=sys.stderr)
+        current = cfg.Config()
+    update: dict[str, Any] = {}
+    if args.level is not None:
+        update["intervention"] = {**current.intervention, args.harness: args.level}
+    if args.decomposer_model is not None:
+        if args.decomposer_model in ("", "off", "none"):
+            update["decomposer"] = None
+        else:
+            update["decomposer"] = {"model": args.decomposer_model, "effort": args.effort}
+    if args.cost_cap is not None:
+        update["cost_cap_usd"] = args.cost_cap if args.cost_cap > 0 else None
+    if not update:
+        print(
+            current.to_yaml().rstrip()
+            if current.model_dump(exclude_none=True, exclude_defaults=True)
+            else "(no config yet: all defaults; level advise, decomposer off)"
+        )
+        return 0
+    try:
+        config = cfg.Config.model_validate({**current.model_dump(), **update})
+    except ValueError as exc:
+        print(f"adr: {exc}", file=sys.stderr)
+        return 1
+    path = cfg.write_file(project, config)
+    print(f"wrote {path}:")
+    print(config.to_yaml().rstrip() or "(empty: all defaults)")
+    if _notify_daemon(project) is not None:
+        # The level reloads live; a new decomposer applies to new sessions.
+        print("The running daemon picked it up; a new decomposer applies to new sessions.")
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="adr", description="Agent Decision Runtime")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -203,6 +395,35 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("run_id", nargs="?")
     with_project(p)
     p.set_defaults(func=cmd_status)
+
+    levels = ["observe", "advise", "gate", "ask_human"]
+
+    p = sub.add_parser("claims", help="one run's claims and their status (default: latest run)")
+    p.add_argument("run_id", nargs="?")
+    with_project(p, default=None)
+    p.set_defaults(func=cmd_claims)
+
+    p = sub.add_parser("why", help="the last verdict that was not a plain allow, and why")
+    p.add_argument("run_id", nargs="?")
+    with_project(p, default=None)
+    p.set_defaults(func=cmd_why)
+
+    p = sub.add_parser("level", help="show or set the intervention level (reloads live)")
+    p.add_argument("level", nargs="?", choices=levels)
+    p.add_argument("--harness", default="claude_code")
+    with_project(p, default=None)
+    p.set_defaults(func=cmd_level)
+
+    p = sub.add_parser("setup", help="write the project config (.adr/adr.yaml)")
+    p.add_argument("--level", choices=levels)
+    p.add_argument("--harness", default="claude_code")
+    p.add_argument(
+        "--decomposer-model", help="anthropic:<model-id>, or off to disable the decomposer"
+    )
+    p.add_argument("--effort", default="low", help="decomposer effort (default: low)")
+    p.add_argument("--cost-cap", type=float, help="per-run cost cap in USD; 0 removes it")
+    with_project(p, default=None)
+    p.set_defaults(func=cmd_setup)
 
     p = sub.add_parser("replay", help="replay recorded trajectories (JSONL) at observe level")
     p.add_argument("files", nargs="+")
