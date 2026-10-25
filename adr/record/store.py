@@ -172,6 +172,11 @@ class RecordStore:
             ),
         )
 
+    def set_run_capability(self, run_id: str, capability: str) -> None:
+        """The user changed the level mid-run. The verdicts keep what each one was
+        delivered as; the run keeps the latest level."""
+        self._exec("UPDATE runs SET capability = ? WHERE run_id = ?", (capability, run_id))
+
     def finish_run(self, run_id: str, outcome: str, cost_usd: float) -> None:
         self._exec(
             "UPDATE runs SET outcome = ?, cost_usd = ? WHERE run_id = ?",
