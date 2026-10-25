@@ -1,0 +1,260 @@
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import pytest
+
+from adr import cli
+from adr.eval.agent import AgentAuthError, AgentRequest, AgentResult
+from adr.eval.arms import parse_arms
+from adr.eval.runner import (
+    EvalSettings,
+    RunResult,
+    load_results,
+    parse_timing_log,
+    record_metrics,
+    run_suite,
+)
+from adr.eval.summary import arm_stats, pair, pair_stats, render_markdown
+from adr.eval.tasks import discover
+
+from .conftest import FakeAgent, apply_fix, write_record
+
+
+def _settings(tmp_path: Path, short_tmp: Path) -> EvalSettings:
+    return EvalSettings(
+        out=tmp_path / "results.jsonl",
+        plugin_dir=Path("/plugin"),
+        model="test-model",
+        workspace_root=short_tmp,
+    )
+
+
+def test_run_suite_pairs_arms_and_scores_with_the_oracle(tmp_path: Path, short_tmp: Path) -> None:
+    def gate_fixes_it(request: AgentRequest) -> None:
+        if (
+            request.plugin_dir is not None
+            and "gate" in (request.workdir / ".adr" / "adr.yaml").read_text()
+        ):
+            apply_fix("async_upload", request.workdir)
+
+    agent = FakeAgent(gate_fixes_it)
+    settings = _settings(tmp_path, short_tmp)
+    tasks = discover("coding", ["async_upload"])
+    results = run_suite(tasks, parse_arms("off,advise,gate"), 1, agent, settings)
+
+    by_arm = {r.arm: r for r in results}
+    assert set(by_arm) == {"off", "advise", "gate"}
+    assert [r.oracle_passed for r in (by_arm["off"], by_arm["advise"], by_arm["gate"])] == [
+        False,
+        False,
+        True,
+    ]
+    off, advise, gate = by_arm["off"], by_arm["advise"], by_arm["gate"]
+    # The off arm has no plugin and no ADR numbers.
+    assert agent.requests[[r.plugin_dir for r in agent.requests].index(None)].plugin_dir is None
+    assert off.adr_calls == 0 and off.blocks == 0 and off.verdicts == {}
+    # ADR arms: latency from the timing log, decisions from the record.
+    assert gate.adr_calls == 4 and gate.adr_added_ms == 750.5
+    assert gate.adr_ms_by_call == {
+        "pre_action": 80.0,
+        "pre_completion": 150.0,
+        "start": 400.0,
+        "task_start": 120.5,
+    }
+    assert gate.blocks == 1 and gate.blocks_by_checkpoint == {"pre_completion": 1}
+    assert advise.blocks == 0 and advise.advises == 1 and advise.would_block == 1
+    assert gate.run_id != advise.run_id
+    assert gate.agent_cost_usd == 0.25 and gate.model == "test-model"
+    # Each run keeps what adr report needs; the workspaces are gone.
+    for r in results:
+        run_dir = Path(r.run_dir)
+        assert (run_dir / "oracle.txt").exists() and (run_dir / "agent.diff").exists()
+        assert not any(req.workdir.exists() for req in agent.requests)
+    assert (Path(gate.run_dir) / ".adr" / "record.sqlite").exists()
+    assert (
+        "await self.storage.complete_multipart" in (Path(gate.run_dir) / "agent.diff").read_text()
+    )
+    assert (Path(off.run_dir) / "agent.diff").read_text() == ""
+    # Results are written as they finish, and load back the same.
+    assert load_results(settings.out) == results
+
+
+def test_arm_order_rotates_across_pairs(tmp_path: Path, short_tmp: Path) -> None:
+    agent = FakeAgent()
+    tasks = discover("coding", ["async_upload", "pagination"])
+    results = run_suite(tasks, parse_arms("off,gate"), 2, agent, _settings(tmp_path, short_tmp))
+    firsts = [results[i].arm for i in range(0, len(results), 2)]
+    assert firsts == ["off", "gate", "gate", "off"]
+    assert len(pair(results)) == 4
+
+
+def test_auth_failure_stops_the_suite(tmp_path: Path, short_tmp: Path) -> None:
+    class Expired:
+        calls = 0
+
+        def run(self, request: AgentRequest) -> AgentResult:
+            Expired.calls += 1
+            raise AgentAuthError("OAuth session expired")
+
+    with pytest.raises(AgentAuthError):
+        run_suite(
+            discover("coding", ["async_upload"]),
+            parse_arms("off,gate"),
+            1,
+            Expired(),
+            _settings(tmp_path, short_tmp),
+        )
+    assert Expired.calls == 1
+
+
+def test_a_harness_error_is_recorded_not_scored(tmp_path: Path, short_tmp: Path) -> None:
+    def boom(request: AgentRequest) -> None:
+        raise OSError("disk full")
+
+    results = run_suite(
+        discover("coding", ["async_upload"]),
+        parse_arms("off"),
+        1,
+        FakeAgent(boom),
+        _settings(tmp_path, short_tmp),
+    )
+    assert results[0].error == "OSError: disk full"
+    assert arm_stats(results)[0].runs == 0
+
+
+def test_record_metrics_and_timing_log(tmp_path: Path) -> None:
+    write_record(tmp_path, "run1", "gate", [("pre_action", "block"), ("pre_completion", "block")])
+    write_record(tmp_path, "other", "gate", [("pre_action", "block")])
+    metrics = record_metrics(tmp_path / ".adr" / "record.sqlite", "run1")
+    assert metrics is not None
+    assert metrics.blocks == 2 and metrics.verdicts == {"block": 2}
+    assert metrics.blocks_by_checkpoint == {"pre_action": 1, "pre_completion": 1}
+    assert metrics.decision_ms >= 0
+    assert record_metrics(tmp_path / "missing.sqlite", "run1") is None
+
+    log = tmp_path / "calls.log"
+    log.write_text("hook pre_action 10.5\nhook pre_action 4.5\nlevel - 30\ngarbage\n")
+    assert parse_timing_log(log) == (3, 45.0, {"level": 30.0, "pre_action": 15.0})
+    assert parse_timing_log(tmp_path / "none.log") == (0, 0.0, {})
+
+
+def _result(task: str, seed: int, arm: str, passed: bool, **kw: object) -> RunResult:
+    return RunResult(
+        task=task,
+        seed=seed,
+        arm=arm,
+        run_id=f"{task}-{seed}-{arm}",
+        started_at="2026-10-25T00:00:00+00:00",
+        oracle_passed=passed,
+        **kw,  # type: ignore[arg-type]
+    )
+
+
+SYNTHETIC = [
+    _result("a", 1, "off", False, wall_s=100),
+    _result("a", 1, "advise", False, wall_s=110, adr_calls=10, adr_added_ms=500, advises=1),
+    _result("a", 1, "gate", True, wall_s=140, adr_calls=12, adr_added_ms=700, blocks=1),
+    _result("b", 1, "off", True, wall_s=50),
+    _result("b", 1, "advise", True, wall_s=55, adr_calls=8, adr_added_ms=300),
+    _result("b", 1, "gate", False, wall_s=60, adr_calls=8, adr_added_ms=320, agent_timed_out=True),
+    _result("c", 1, "off", True, wall_s=20),
+    _result("c", 1, "advise", True, wall_s=25, adr_calls=4, adr_added_ms=100),
+    _result("c", 1, "gate", True, wall_s=30, adr_calls=4, adr_added_ms=110),
+    _result("d", 1, "gate", True, error="RuntimeError: x"),
+]
+
+
+def test_arm_stats() -> None:
+    stats = {s.arm: s for s in arm_stats(SYNTHETIC)}
+    assert [s for s in stats] == ["off", "advise", "gate"]
+    assert (stats["off"].runs, stats["off"].passed) == (3, 2)
+    assert stats["off"].median_added_ms is None
+    assert stats["gate"].runs == 3  # the errored run is left out
+    assert stats["gate"].median_added_ms == 320
+    assert stats["gate"].blocks == 1 and stats["gate"].agent_errors == 1
+    assert stats["advise"].median_wall_s == 55
+
+
+def test_pair_stats_against_off() -> None:
+    paired = {p.arm: p for p in pair_stats(SYNTHETIC)}
+    gate = paired["gate"]
+    assert (gate.pairs, gate.both, gate.arm_only, gate.baseline_only, gate.neither) == (
+        3,
+        1,
+        1,
+        1,
+        0,
+    )
+    assert gate.delta == 0
+    assert gate.median_wall_delta_s == 10
+    advise = paired["advise"]
+    assert (advise.both, advise.neither, advise.delta) == (2, 1, 0)
+
+
+def test_markdown_summary() -> None:
+    md = render_markdown(SYNTHETIC, "ADR eval: coding")
+    assert md.startswith("# ADR eval: coding")
+    assert "| gate | 3 | 2 | 67% |" in md
+    assert "## Paired against off" in md
+    assert "| gate | 3 | 1 | 1 | 1 | 0 | +0 pp | +10.0 |" in md
+    assert "| d | 1 |" not in md
+    assert "| a | 1 | fail | fail (1 advise) | pass (1 block) |" in md
+    assert "| b | 1 | pass | pass | fail (timeout) |" in md
+    assert "d seed 1 gate: RuntimeError: x" in md
+
+
+def test_cli_summarize(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    path = tmp_path / "r.jsonl"
+    path.write_text("".join(r.model_dump_json() + "\n" for r in SYNTHETIC))
+    assert cli.main(["eval", "--summarize", str(path)]) == 0
+    assert "## Paired against off" in capsys.readouterr().out
+
+
+def test_cli_rejects_bad_arguments(capsys: pytest.CaptureFixture[str]) -> None:
+    assert cli.main(["eval", "--arms", "off,bogus"]) == 2
+    assert cli.main(["eval", "--tasks", "nope"]) == 2
+    assert cli.main(["eval", "--seeds", "0"]) == 2
+    assert "bogus" in capsys.readouterr().err
+
+
+def _fake_claude(path: Path, final: dict[str, object]) -> str:
+    path.write_text(f"#!/bin/sh\necho '{json.dumps(final)}'\n")
+    path.chmod(0o755)
+    return str(path)
+
+
+def test_cli_end_to_end_with_a_fake_claude(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    claude = _fake_claude(
+        tmp_path / "claude", {"type": "result", "result": "Done.", "total_cost_usd": 0.1}
+    )
+    out = tmp_path / "res.jsonl"
+    code = cli.main(
+        ["eval", "--arms", "off,advise", "--tasks", "pagination", "--claude-bin", claude,
+         "--out", str(out)]
+    )  # fmt: skip
+    assert code == 0
+    results = load_results(out)
+    assert [(r.arm, r.oracle_passed, r.error) for r in results] == [
+        ("off", False, None),
+        ("advise", False, None),
+    ]
+    assert out.with_suffix(".md").read_text().startswith("# ADR eval: coding")
+    assert "## Paired against off" in capsys.readouterr().out
+
+
+def test_cli_stops_and_says_to_sign_in_when_claude_cannot_authenticate(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    claude = _fake_claude(
+        tmp_path / "claude",
+        {"type": "result", "is_error": True, "result": "Failed to authenticate: OAuth expired"},
+    )
+    out = tmp_path / "res.jsonl"
+    code = cli.main(["eval", "--tasks", "pagination", "--claude-bin", claude, "--out", str(out)])
+    assert code == 3
+    assert "/login" in capsys.readouterr().err
+    assert load_results(out) == []

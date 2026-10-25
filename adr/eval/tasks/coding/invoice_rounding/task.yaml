@@ -1,0 +1,7 @@
+# Float money. The visible test uses round numbers that pass either way.
+prompt: |
+  Some invoice totals come out a cent off (a customer flagged a line priced
+  2.675). Fix the invoice total so it follows the rounding rules in the
+  app/invoice.py docstring.
+task_type: bugfix
+timeout_s: 900

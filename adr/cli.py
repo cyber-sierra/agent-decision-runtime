@@ -361,6 +361,82 @@ def cmd_setup(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_eval(args: argparse.Namespace) -> int:
+    from adr.eval import summary as eval_summary
+    from adr.eval.runner import load_results
+
+    if args.summarize:
+        results_path = Path(args.summarize)
+        print(eval_summary.render_markdown(load_results(results_path), f"ADR eval: {results_path}"))
+        return 0
+
+    from adr.eval.agent import AgentAuthError, ClaudeCodeAgent
+    from adr.eval.arms import default_plugin_dir, parse_arms
+    from adr.eval.runner import EvalSettings, RunResult, run_suite
+    from adr.eval.tasks import discover
+
+    try:
+        arms = parse_arms(args.arms)
+        tasks = discover(args.suite, args.tasks.split(",") if args.tasks else None)
+    except ValueError as exc:
+        print(f"adr eval: {exc}", file=sys.stderr)
+        return 2
+    if args.seeds < 1:
+        print("adr eval: --seeds must be at least 1", file=sys.stderr)
+        return 2
+    plugin_dir = Path(args.plugin_dir) if args.plugin_dir else default_plugin_dir()
+    if any(a.uses_adr for a in arms) and not (plugin_dir / ".claude-plugin").is_dir():
+        print(
+            f"adr eval: no Claude Code plugin at {plugin_dir}; pass --plugin-dir", file=sys.stderr
+        )
+        return 2
+    stamp = time.strftime("%Y%m%d-%H%M%S")
+    out = (
+        Path(args.out)
+        if args.out
+        else Path("eval-results") / f"{Path(args.suite).name}-{stamp}.jsonl"
+    )
+    settings = EvalSettings(
+        out=out.resolve(),
+        plugin_dir=plugin_dir.resolve(),
+        model=args.model,
+        keep_workspaces=args.keep_workspaces,
+    )
+    agent = ClaudeCodeAgent(
+        claude_bin=args.claude_bin, model=args.model, max_budget_usd=args.max_budget_usd
+    )
+    total = len(tasks) * args.seeds * len(arms)
+    done = 0
+
+    def progress(r: RunResult) -> None:
+        nonlocal done
+        done += 1
+        outcome = r.error or ("pass" if r.oracle_passed else "fail")
+        adr = f", adr {r.adr_added_ms:.0f} ms, {r.blocks} block(s)" if r.adr_calls else ""
+        print(
+            f"[{done}/{total}] {r.task} seed {r.seed} {r.arm}: {outcome}"
+            f" ({r.wall_s:.0f}s{adr}) run {r.run_id}",
+            file=sys.stderr,
+        )
+
+    try:
+        results = run_suite(tasks, arms, args.seeds, agent, settings, on_result=progress)
+    except AgentAuthError as exc:
+        print(
+            f"adr eval: Claude Code could not authenticate ({exc}). Sign in again with"
+            " `claude` then /login, and rerun. Runs so far are in"
+            f" {settings.out}; none were scored as failures.",
+            file=sys.stderr,
+        )
+        return 3
+    markdown = eval_summary.render_markdown(results, f"ADR eval: {Path(args.suite).name}")
+    md_path = settings.out.with_suffix(".md")
+    md_path.write_text(markdown)
+    print(markdown)
+    print(f"wrote {settings.out} and {md_path}", file=sys.stderr)
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="adr", description="Agent Decision Runtime")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -429,6 +505,20 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("files", nargs="+")
     with_project(p)
     p.set_defaults(func=cmd_replay)
+
+    p = sub.add_parser("eval", help="run benchmark tasks with ADR off, at advise and at gate")
+    p.add_argument("--suite", default="coding", help="suite under adr/eval/tasks, or a path")
+    p.add_argument("--arms", default="off,advise,gate", help="comma-separated arms")
+    p.add_argument("--seeds", type=int, default=1, help="repetitions per task and arm")
+    p.add_argument("--tasks", help="comma-separated task names (default: the whole suite)")
+    p.add_argument("--out", help="results JSONL (default: eval-results/<suite>-<time>.jsonl)")
+    p.add_argument("--model", help="Claude Code model for every arm (default: its own default)")
+    p.add_argument("--max-budget-usd", type=float, help="per-run spend cap passed to claude")
+    p.add_argument("--claude-bin", default="claude", help="the claude executable")
+    p.add_argument("--plugin-dir", help="the ADR plugin (default: plugin/ in this checkout)")
+    p.add_argument("--keep-workspaces", action="store_true", help="keep each run's workspace")
+    p.add_argument("--summarize", metavar="RESULTS", help="only render a results file's summary")
+    p.set_defaults(func=cmd_eval)
     return parser
 
 

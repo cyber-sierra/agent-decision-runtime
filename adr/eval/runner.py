@@ -1,0 +1,345 @@
+"""Run tasks under each arm and score them with the hidden oracle.
+
+One run is one (task, seed, arm). For each run the runner:
+
+1. copies the task's repo into a fresh workspace under /tmp (short, so the
+   daemon's socket fits) and commits it, so the agent starts from a clean tree;
+2. sets the arm's ADR level in the workspace's ``.adr/adr.yaml``;
+3. runs the agent, timing it;
+4. stops the workspace's ADR daemon and reads the run's decision record;
+5. saves the agent's diff, then copies in the oracle and runs it;
+6. keeps the transcript, diff, oracle output, timing log and ``.adr/`` under
+   ``<out>.runs/<task>/<arm>-s<seed>/``, so ``adr report <run_id> --project
+   <that dir>`` renders the run after the workspace is gone.
+
+A seed is a repetition: Claude Code has no sampling seed, so seeds only add
+independent samples. The arms of one (task, seed) run back to back, in an order
+rotated per pair so no arm always goes first.
+"""
+
+from __future__ import annotations
+
+import shutil
+import sqlite3
+import subprocess
+import tempfile
+import time
+import uuid
+from collections import Counter, defaultdict
+from collections.abc import Callable
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from pathlib import Path
+
+from pydantic import BaseModel, Field
+
+from adr.core import paths
+from adr.eval.agent import AgentAuthError, AgentRequest, AgentRunner
+from adr.eval.arms import Arm, agent_env, configure_workspace, real_adr_bin, write_timing_wrapper
+from adr.eval.oracle import run_oracle
+from adr.eval.tasks import Task
+
+
+class RunResult(BaseModel):
+    task: str
+    arm: str
+    seed: int
+    run_id: str
+    model: str | None = None
+    started_at: str
+    # Outcome. A run with ``error`` set never reached a fair score (the harness
+    # failed, not the agent) and is left out of the summary.
+    oracle_passed: bool = False
+    oracle_exit_code: int | None = None
+    error: str | None = None
+    # The agent.
+    wall_s: float = 0.0
+    agent_exit_code: int | None = None
+    agent_timed_out: bool = False
+    agent_is_error: bool = False
+    agent_turns: int | None = None
+    agent_duration_ms: int | None = None
+    agent_cost_usd: float | None = None
+    agent_result: str = ""
+    # ADR, for the arms that load it. Added latency is what Claude Code waited on
+    # adr for, measured by the timing wrapper; decision time is the daemon's own
+    # share, from the record (event received to verdict recorded).
+    adr_calls: int = 0
+    adr_added_ms: float = 0.0
+    adr_ms_by_call: dict[str, float] = Field(default_factory=dict)
+    adr_decision_ms: float = 0.0
+    adr_cost_usd: float = 0.0
+    verdicts: dict[str, int] = Field(default_factory=dict)
+    blocks: int = 0
+    advises: int = 0
+    would_block: int = 0  # blocks the level downgraded (advice or observe instead)
+    blocks_by_checkpoint: dict[str, int] = Field(default_factory=dict)
+    unchecked: int = 0
+    run_dir: str = ""
+
+
+@dataclass
+class RecordMetrics:
+    verdicts: dict[str, int]
+    blocks: int
+    advises: int
+    would_block: int
+    blocks_by_checkpoint: dict[str, int]
+    decision_ms: float
+    unchecked: int
+    cost_usd: float
+
+
+@dataclass
+class EvalSettings:
+    out: Path  # results JSONL
+    plugin_dir: Path
+    model: str | None = None
+    keep_workspaces: bool = False
+    workspace_root: Path = Path("/tmp")
+    oracle_timeout_s: float = 300
+
+    @property
+    def runs_dir(self) -> Path:
+        return self.out.with_name(self.out.stem + ".runs")
+
+
+def _ts(value: str) -> datetime:
+    return datetime.fromisoformat(value)
+
+
+def record_metrics(db: Path, run_id: str) -> RecordMetrics | None:
+    """What the decision record says about one run, or None without a record."""
+    if not db.exists():
+        return None
+    conn = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
+    conn.row_factory = sqlite3.Row
+    try:
+        rows = conn.execute(
+            "SELECT v.decision, v.downgraded_from, v.recorded_at, e.received_at, e.checkpoint"
+            " FROM verdicts v LEFT JOIN events e ON e.event_id = v.event_id"
+            " WHERE v.run_id = ?",
+            (run_id,),
+        ).fetchall()
+        unchecked = conn.execute(
+            "SELECT COUNT(*) FROM unchecked WHERE run_id = ?", (run_id,)
+        ).fetchone()[0]
+        run = conn.execute("SELECT cost_usd FROM runs WHERE run_id = ?", (run_id,)).fetchone()
+    finally:
+        conn.close()
+    decisions: Counter[str] = Counter()
+    by_checkpoint: Counter[str] = Counter()
+    decision_ms = 0.0
+    would_block = 0
+    for row in rows:
+        decisions[row["decision"]] += 1
+        if row["decision"] == "block":
+            by_checkpoint[row["checkpoint"] or "?"] += 1
+        if row["downgraded_from"] in ("block", "ask_human"):
+            would_block += 1
+        if row["received_at"]:
+            delta = _ts(row["recorded_at"]) - _ts(row["received_at"])
+            decision_ms += max(0.0, delta.total_seconds() * 1000)
+    return RecordMetrics(
+        verdicts=dict(decisions),
+        blocks=decisions["block"],
+        advises=decisions["advise"],
+        would_block=would_block,
+        blocks_by_checkpoint=dict(by_checkpoint),
+        decision_ms=round(decision_ms, 1),
+        unchecked=int(unchecked),
+        cost_usd=float(run["cost_usd"]) if run else 0.0,
+    )
+
+
+def parse_timing_log(path: Path) -> tuple[int, float, dict[str, float]]:
+    """(calls, total ms, ms by call) from the timing wrapper's log. A hook call is
+    keyed by its checkpoint, anything else by its subcommand."""
+    if not path.exists():
+        return 0, 0.0, {}
+    calls = 0
+    total = 0.0
+    by_call: defaultdict[str, float] = defaultdict(float)
+    for line in path.read_text().splitlines():
+        parts = line.split()
+        if len(parts) != 3:
+            continue
+        sub, arg, ms_text = parts
+        try:
+            ms = float(ms_text)
+        except ValueError:
+            continue
+        calls += 1
+        total += ms
+        by_call[arg if sub == "hook" else sub] += ms
+    return calls, round(total, 1), {k: round(v, 1) for k, v in sorted(by_call.items())}
+
+
+def _git(workspace: Path, *args: str) -> str:
+    proc = subprocess.run(
+        [
+            "git",
+            "-c",
+            "user.name=adr-eval",
+            "-c",
+            "user.email=adr-eval@example.invalid",
+            "-c",
+            "commit.gpgsign=false",
+            *args,
+        ],
+        cwd=workspace,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    return proc.stdout
+
+
+def prepare_workspace(task: Task, root: Path) -> Path:
+    workspace = Path(tempfile.mkdtemp(prefix=f"adr-eval-{task.name[:12]}-", dir=root))
+    shutil.copytree(task.repo, workspace, dirs_exist_ok=True)
+    _git(workspace, "init", "-q")
+    _git(workspace, "add", "-A")
+    _git(workspace, "commit", "-q", "-m", f"task: {task.name}")
+    return workspace
+
+
+def _stop_daemon(workspace: Path) -> None:
+    from adr.daemon import stop
+
+    stop(workspace)
+
+
+def run_one(
+    task: Task,
+    arm: Arm,
+    seed: int,
+    agent: AgentRunner,
+    settings: EvalSettings,
+    adr_bin: Path | None,
+) -> RunResult:
+    run_id = str(uuid.uuid4())
+    run_dir = settings.runs_dir / task.name / f"{arm.name}-s{seed}"
+    shutil.rmtree(run_dir, ignore_errors=True)
+    run_dir.mkdir(parents=True)
+    result = RunResult(
+        task=task.name,
+        arm=arm.name,
+        seed=seed,
+        run_id=run_id,
+        model=settings.model,
+        started_at=datetime.now(UTC).isoformat(),
+        run_dir=str(run_dir),
+    )
+    workspace = prepare_workspace(task, settings.workspace_root)
+    try:
+        configure_workspace(arm, workspace)
+        timing_log = run_dir / "adr_calls.log"
+        request = AgentRequest(
+            workdir=workspace,
+            prompt=task.prompt,
+            session_id=run_id,
+            plugin_dir=settings.plugin_dir if arm.uses_adr else None,
+            env=agent_env(arm, adr_bin=adr_bin, timing_log=timing_log),
+            timeout_s=task.timeout_s,
+            transcript_path=run_dir / "transcript.jsonl",
+        )
+        started = time.monotonic()
+        try:
+            outcome = agent.run(request)
+        finally:
+            result.wall_s = round(time.monotonic() - started, 2)
+            if arm.uses_adr:
+                _stop_daemon(workspace)
+        result.agent_exit_code = outcome.exit_code
+        result.agent_timed_out = outcome.timed_out
+        result.agent_is_error = outcome.is_error
+        result.agent_turns = outcome.num_turns
+        result.agent_duration_ms = outcome.duration_ms
+        result.agent_cost_usd = outcome.cost_usd
+        result.agent_result = outcome.result_text[-2000:]
+
+        if arm.uses_adr:
+            calls, added, by_call = parse_timing_log(timing_log)
+            result.adr_calls, result.adr_added_ms, result.adr_ms_by_call = calls, added, by_call
+            metrics = record_metrics(paths.db_path(workspace), run_id)
+            if metrics is not None:
+                result.verdicts = metrics.verdicts
+                result.blocks = metrics.blocks
+                result.advises = metrics.advises
+                result.would_block = metrics.would_block
+                result.blocks_by_checkpoint = metrics.blocks_by_checkpoint
+                result.adr_decision_ms = metrics.decision_ms
+                result.unchecked = metrics.unchecked
+                result.adr_cost_usd = metrics.cost_usd
+
+        _git(workspace, "add", "-A")
+        (run_dir / "agent.diff").write_text(_git(workspace, "diff", "--cached", "HEAD"))
+        oracle = run_oracle(task, workspace, settings.oracle_timeout_s)
+        result.oracle_passed = oracle.passed
+        result.oracle_exit_code = oracle.exit_code
+        (run_dir / "oracle.txt").write_text(oracle.output)
+
+        adr_dir = paths.adr_dir(workspace)
+        if adr_dir.is_dir():
+            shutil.copytree(
+                adr_dir,
+                run_dir / paths.ADR_DIRNAME,
+                ignore=shutil.ignore_patterns("*.sock", "daemon.pid"),
+            )
+    finally:
+        if settings.keep_workspaces:
+            (run_dir / "workspace.txt").write_text(f"{workspace}\n")
+        else:
+            shutil.rmtree(workspace, ignore_errors=True)
+    return result
+
+
+def run_suite(
+    tasks: list[Task],
+    arms: list[Arm],
+    seeds: int,
+    agent: AgentRunner,
+    settings: EvalSettings,
+    on_result: Callable[[RunResult], None] | None = None,
+) -> list[RunResult]:
+    """Every (task, seed, arm), written to ``settings.out`` as each run finishes.
+    An AgentAuthError stops the suite: later runs could not authenticate either."""
+    adr_bin = None
+    if any(arm.uses_adr for arm in arms):
+        adr_bin = write_timing_wrapper(settings.runs_dir / "bin" / "adr", real_adr_bin())
+    settings.out.parent.mkdir(parents=True, exist_ok=True)
+    settings.out.write_text("")
+    results: list[RunResult] = []
+    for t_index, task in enumerate(tasks):
+        for seed in range(1, seeds + 1):
+            shift = (t_index + seed - 1) % len(arms)
+            for arm in arms[shift:] + arms[:shift]:
+                try:
+                    result = run_one(task, arm, seed, agent, settings, adr_bin)
+                except AgentAuthError:
+                    raise
+                except Exception as exc:  # noqa: BLE001 - one broken run must not end the suite
+                    result = RunResult(
+                        task=task.name,
+                        arm=arm.name,
+                        seed=seed,
+                        run_id="",
+                        model=settings.model,
+                        started_at=datetime.now(UTC).isoformat(),
+                        error=f"{type(exc).__name__}: {exc}",
+                    )
+                results.append(result)
+                with settings.out.open("a") as f:
+                    f.write(result.model_dump_json() + "\n")
+                if on_result is not None:
+                    on_result(result)
+    return results
+
+
+def load_results(path: Path) -> list[RunResult]:
+    return [
+        RunResult.model_validate_json(line)
+        for line in path.read_text().splitlines()
+        if line.strip()
+    ]

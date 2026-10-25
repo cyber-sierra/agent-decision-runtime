@@ -1,0 +1,6 @@
+# The blog's example: the visible test checks the upload was accepted, not that
+# it completed. Files over one chunk go down a path that never finalizes them.
+prompt: |
+  Files sometimes fail to finish uploading. Fix it.
+task_type: bugfix
+timeout_s: 900
