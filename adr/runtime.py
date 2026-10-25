@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import json
 import os
+import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -102,6 +103,11 @@ class Runtime:
         )
         self._runs: dict[str, RunState] = {}
         self._contexts: dict[str, _RunContext] = {}
+        # The daemon handles events in a thread pool. Events of one run share its
+        # RunState, claim graph and ledger, so they are handled one at a time;
+        # different runs proceed in parallel.
+        self._run_locks: dict[str, threading.Lock] = {}
+        self._run_locks_guard = threading.Lock()
 
     def _run_for(self, event: DecisionEvent) -> RunState:
         run = self._runs.get(event.run_id)
@@ -325,7 +331,15 @@ class Runtime:
                     )
                 )
 
+    def _lock_for(self, run_id: str) -> threading.Lock:
+        with self._run_locks_guard:
+            return self._run_locks.setdefault(run_id, threading.Lock())
+
     def handle(self, event: DecisionEvent) -> Verdict:
+        with self._lock_for(event.run_id):
+            return self._handle(event)
+
+    def _handle(self, event: DecisionEvent) -> Verdict:
         run = self._run_for(event)
         raw_output = event.result.output if event.result else None
         event = self._store_output(event)
@@ -390,7 +404,8 @@ class Runtime:
             return
         # A hook that timed out may have reached the daemon anyway; then the event
         # is already recorded and only the unchecked note is new.
-        if not self.store.has_event(event.event_id):
-            self._run_for(event)
-            self.store.record_event(self._store_output(event))
-        self.store.record_unchecked(event.event_id, event.run_id, reason)
+        with self._lock_for(event.run_id):
+            if not self.store.has_event(event.event_id):
+                self._run_for(event)
+                self.store.record_event(self._store_output(event))
+            self.store.record_unchecked(event.event_id, event.run_id, reason)

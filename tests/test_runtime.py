@@ -1,7 +1,10 @@
 from __future__ import annotations
 
 import json
+import threading
+import time
 from pathlib import Path
+from typing import Any
 
 from adr.core.events import ActionResult, Capability, DecisionEvent
 from adr.core.session import RunState
@@ -123,3 +126,54 @@ def test_status(runtime: Runtime) -> None:
     status = runtime.status("r1")
     assert status is not None
     assert status["events"] == 1 and status["verdicts"] == {"allow": 1}
+
+
+class ConcurrencyProbe(Runtime):
+    """Measures how many events are inside _decide at once, per run."""
+
+    def __init__(self, *args: Any, barrier: threading.Barrier | None = None, **kw: Any) -> None:
+        super().__init__(*args, **kw)
+        self.barrier = barrier
+        self.active: dict[str, int] = {}
+        self.peak: dict[str, int] = {}
+        self._probe_lock = threading.Lock()
+
+    def _decide(
+        self, event: DecisionEvent, run: RunState, raw_output: str | None, level: Capability
+    ) -> tuple[Verdict, list[str]]:
+        with self._probe_lock:
+            self.active[run.run_id] = self.active.get(run.run_id, 0) + 1
+            self.peak[run.run_id] = max(self.peak.get(run.run_id, 0), self.active[run.run_id])
+        if self.barrier is not None:
+            self.barrier.wait(timeout=5)  # only passes if both runs are inside at once
+        time.sleep(0.05)
+        with self._probe_lock:
+            self.active[run.run_id] -= 1
+        return Verdict(decision="allow", record_id=event.event_id), []
+
+
+def _in_threads(fn: Any, args: list[Any]) -> None:
+    threads = [threading.Thread(target=fn, args=(a,)) for a in args]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=10)
+
+
+def test_events_for_one_run_are_handled_one_at_a_time(runtime: Runtime) -> None:
+    """Regression: the daemon handles events in a thread pool, and parallel tool
+    calls in one run raced on its ledger, claim graph and block counters."""
+    rt = ConcurrencyProbe(runtime.store, runtime.artifacts)
+    _in_threads(rt.handle, [_event(checkpoint="post_action") for _ in range(4)])
+    assert rt.peak == {"r1": 1}
+    assert len(runtime.store.verdicts_for_run("r1")) == 4
+
+
+def test_different_runs_are_not_serialized(runtime: Runtime) -> None:
+    rt = ConcurrencyProbe(runtime.store, runtime.artifacts, barrier=threading.Barrier(2))
+    _in_threads(rt.handle, [_event(run_id="a"), _event(run_id="b")])
+    assert not rt.barrier.broken  # type: ignore[union-attr]
+    assert {
+        v["run_id"]
+        for v in runtime.store.verdicts_for_run("a") + runtime.store.verdicts_for_run("b")
+    } == {"a", "b"}
