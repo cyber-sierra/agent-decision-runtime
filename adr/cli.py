@@ -398,7 +398,7 @@ def cmd_eval(args: argparse.Namespace) -> int:
         print(eval_summary.render_markdown(load_results(results_path), f"ADR eval: {results_path}"))
         return 0
 
-    from adr.eval.agent import AgentAuthError, ClaudeCodeAgent
+    from adr.eval.agent import AgentAuthError, AgentLimitError, ClaudeCodeAgent
     from adr.eval.arms import default_plugin_dir, parse_arms
     from adr.eval.runner import EvalSettings, RunResult, run_suite
     from adr.eval.tasks import discover
@@ -422,7 +422,12 @@ def cmd_eval(args: argparse.Namespace) -> int:
     out = (
         Path(args.out)
         if args.out
-        else Path("eval-results") / f"{Path(args.suite).name}-{stamp}.jsonl"
+        # Outside the repo: the agent works beside it and must not find earlier results.
+        else Path.home()
+        / ".cache"
+        / "adr"
+        / "eval-results"
+        / f"{Path(args.suite).name}-{stamp}.jsonl"
     )
     settings = EvalSettings(
         out=out.resolve(),
@@ -449,6 +454,13 @@ def cmd_eval(args: argparse.Namespace) -> int:
 
     try:
         results = run_suite(tasks, arms, args.seeds, agent, settings, on_result=progress)
+    except AgentLimitError as exc:
+        print(
+            f"adr eval: Claude Code hit a usage or rate limit ({exc}). Rerun once it"
+            f" resets. Runs so far are in {settings.out}; none were scored as failures.",
+            file=sys.stderr,
+        )
+        return 3
     except AgentAuthError as exc:
         print(
             f"adr eval: Claude Code could not authenticate ({exc}). Sign in again with"
@@ -545,7 +557,10 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--arms", default="off,advise,gate", help="comma-separated arms")
     p.add_argument("--seeds", type=int, default=1, help="repetitions per task and arm")
     p.add_argument("--tasks", help="comma-separated task names (default: the whole suite)")
-    p.add_argument("--out", help="results JSONL (default: eval-results/<suite>-<time>.jsonl)")
+    p.add_argument(
+        "--out",
+        help="results JSONL (default: ~/.cache/adr/eval-results/<suite>-<time>.jsonl)",
+    )
     p.add_argument("--model", help="Claude Code model for every arm (default: its own default)")
     p.add_argument("--max-budget-usd", type=float, help="per-run spend cap passed to claude")
     p.add_argument("--claude-bin", default="claude", help="the claude executable")
