@@ -1,0 +1,569 @@
+"""``adr`` command line.
+
+Only the standard library is imported at module level: ``adr hook`` runs on every
+tool call, and when the daemon is down it must answer allow without paying for
+pydantic or the server stack.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import sys
+import time
+from pathlib import Path
+from typing import Any
+
+from adr.core import paths
+
+# The harness's "carry on" response, needed before any adapter is imported. Each
+# entry must match that adapter's allow(); a test checks they agree.
+FAIL_OPEN_STDOUT: dict[str, str] = {"claude_code": "", "replay": ""}
+
+
+def _project_from(args_project: str | None, payload: dict[str, Any]) -> Path:
+    candidate = (
+        args_project
+        or os.environ.get("ADR_PROJECT_DIR")
+        or os.environ.get("CLAUDE_PROJECT_DIR")
+        or payload.get("cwd")
+        or os.getcwd()
+    )
+    return Path(str(candidate))
+
+
+def _spool(project: Path, entry: dict[str, Any]) -> None:
+    """Note an event the daemon never checked. Best effort: never raises."""
+    try:
+        from adr.record.redact import default_redactor
+
+        path = paths.spool_path(project)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        line = default_redactor(json.dumps({"at": time.time(), **entry}, default=str)) + "\n"
+        fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
+        try:
+            os.write(fd, line.encode())
+        finally:
+            os.close(fd)
+    except Exception:  # noqa: BLE001, S110 - failing open matters more than the note
+        pass
+
+
+def cmd_hook(args: argparse.Namespace) -> int:
+    harness: str = args.harness
+    checkpoint: str = args.checkpoint
+    fail_open = FAIL_OPEN_STDOUT.get(harness, "")
+    raw = sys.stdin.read()
+    try:
+        payload = json.loads(raw) if raw.strip() else {}
+        if not isinstance(payload, dict):
+            raise ValueError("hook payload is not a JSON object")
+    except ValueError as exc:
+        project = _project_from(args.project, {})
+        _spool(
+            project,
+            {
+                "harness": harness,
+                "checkpoint": checkpoint,
+                "reason": f"bad_payload: {exc}",
+                "payload": None,
+            },
+        )
+        sys.stdout.write(fail_open)
+        return 0
+
+    project = _project_from(args.project, payload)
+    sock = paths.socket_path(project)
+    base = {"harness": harness, "checkpoint": checkpoint}
+    if not sock.exists():
+        _spool(project, {**base, "reason": "daemon_not_running", "payload": payload})
+        sys.stdout.write(fail_open)
+        return 0
+
+    event_dict: dict[str, Any] | None = None
+    try:
+        from adr.adapters.registry import get_adapter
+        from adr.core import client
+        from adr.core.verdict import Verdict
+
+        adapter = get_adapter(harness)
+        event = adapter.translate(payload, checkpoint)  # type: ignore[arg-type]
+        event_dict = event.model_dump(mode="json")
+        response = client.request(
+            sock, "POST", "/event", event_dict, timeout_s=event.deadline_ms / 1000
+        )
+        out = adapter.render(Verdict.model_validate(response), event)
+    except Exception as exc:  # noqa: BLE001 - principle 1: never brick the agent
+        reason = f"{type(exc).__name__}: {exc}"
+        _spool(
+            project,
+            {
+                **base,
+                "reason": reason,
+                "event": event_dict,
+                "payload": None if event_dict else payload,
+            },
+        )
+        sys.stdout.write(fail_open)
+        return 0
+    sys.stdout.write(out.stdout)
+    return out.exit_code
+
+
+def cmd_serve(args: argparse.Namespace) -> int:
+    from adr.daemon import serve
+
+    serve(Path(args.project))
+    return 0
+
+
+def cmd_start(args: argparse.Namespace) -> int:
+    from adr.daemon import start
+
+    ok = start(Path(args.project))
+    if not args.quiet:
+        print("adr daemon running" if ok else "adr daemon failed to start; see .adr/daemon.log")
+    # SessionStart must never block the session, so a failure is still exit 0
+    # under --quiet; the hooks fail open without a daemon.
+    return 0 if ok or args.quiet else 1
+
+
+def cmd_stop(args: argparse.Namespace) -> int:
+    from adr.daemon import stop
+
+    ok = stop(Path(args.project))
+    print("adr daemon stopped" if ok else "adr daemon did not stop")
+    return 0 if ok else 1
+
+
+def cmd_status(args: argparse.Namespace) -> int:
+    from adr.core import client
+
+    sock = paths.socket_path(Path(args.project).resolve())
+    path = f"/status/{args.run_id}" if args.run_id else "/health"
+    try:
+        print(json.dumps(client.request(sock, "GET", path), indent=2))
+    except client.DaemonUnavailable as exc:
+        print(f"adr daemon not reachable: {exc}", file=sys.stderr)
+        return 1
+    return 0
+
+
+def cmd_replay(args: argparse.Namespace) -> int:
+    from adr.adapters.replay import replay
+    from adr.daemon import open_runtime
+
+    runtime = open_runtime(Path(args.project).resolve())
+    try:
+        total = 0
+        for file in args.files:
+            steps = replay(Path(file), runtime)
+            total += len(steps)
+            run_id = steps[0].event.run_id if steps else "-"
+            would_block = sum(s.verdict.downgraded_from in ("block", "ask_human") for s in steps)
+            print(f"{file}: run {run_id}, {len(steps)} events, {would_block} would-have-blocked")
+    finally:
+        runtime.store.close()
+    print(f"replayed {total} events into {paths.db_path(Path(args.project).resolve())}")
+    return 0
+
+
+def cmd_report(args: argparse.Namespace) -> int:
+    from adr.record.report import RunNotFound, render_report
+    from adr.record.store import RecordStore
+
+    db = paths.db_path(Path(args.project).resolve())
+    if not db.exists():
+        print(f"adr: no decision record at {db}", file=sys.stderr)
+        return 1
+    store = RecordStore(db)
+    try:
+        run_id, message = _resolve_run(store, args.run_id)
+        if run_id is None:
+            print(f"adr: {message}", file=sys.stderr)
+            return 1
+        try:
+            report = render_report(store, run_id)
+        except RunNotFound:
+            print(f"adr: no run {run_id!r} in {db}", file=sys.stderr)
+            return 1
+    finally:
+        store.close()
+    if args.output:
+        Path(args.output).write_text(report)
+        print(f"wrote {args.output}")
+    else:
+        sys.stdout.write(report)
+    return 0
+
+
+# --- commands behind the Claude Code plugin's slash commands ------------------
+# These read the decision record directly, so they work with the daemon down.
+# The plugin passes Claude Code's session id, which is the run id.
+
+
+def _open_record(project: Path) -> Any:
+    """The project's record, or None if nothing has been recorded yet."""
+    db = paths.db_path(project)
+    if not db.exists():
+        return None
+    from adr.record.store import RecordStore
+
+    return RecordStore(db)
+
+
+def _resolve_run(store: Any, run_id: str | None) -> tuple[str | None, str]:
+    """The run to show, and a message if there is none. With no id, the run that
+    started last. An unexpanded ``${...}`` placeholder counts as no id, for Claude
+    Code versions that don't substitute the session id."""
+    if run_id and not run_id.startswith("${"):
+        if store.get_run(run_id) is None:
+            return None, f"ADR has recorded nothing for session {run_id} yet."
+        return run_id, ""
+    runs = store.list_runs()
+    if not runs:
+        return None, "ADR has recorded no runs in this project yet."
+    return str(runs[-1]["run_id"]), ""
+
+
+def _claim_rows(store: Any, run_id: str) -> list[dict[str, Any]]:
+    """The run's required and decomposer claims (not the agent's own), latest
+    status first-seen order."""
+    rows = []
+    for row in store.latest_claims(run_id):
+        claim = json.loads(row["claim_json"])
+        if claim.get("source") == "agent":
+            continue
+        rows.append(claim)
+    return rows
+
+
+def cmd_claims(args: argparse.Namespace) -> int:
+    project = _project_from(args.project, {}).resolve()
+    store = _open_record(project)
+    if store is None:
+        print("ADR has recorded no runs in this project yet.")
+        return 0
+    try:
+        run_id, message = _resolve_run(store, args.run_id)
+        if run_id is None:
+            print(message)
+            return 0
+        run = store.get_run(run_id)
+        claims = _claim_rows(store, run_id)
+        required = [c for c in claims if c.get("required")]
+        settled = sum(c["status"] in ("supported", "waived") for c in required)
+        print(f"Run {run_id} (level: {run['capability']})")
+        if not claims:
+            print("No claims yet: they are made when the task starts.")
+            return 0
+        print(f"{settled} of {len(required)} required claims supported")
+        for c in claims:
+            tag = "" if c.get("required") else " (optional)"
+            print(f"- [{c['status']}] {c['text']}{tag}")
+        unchecked = len(store.unchecked_for_run(run_id))
+        if unchecked:
+            print(f"{unchecked} events were not checked (daemon down or slow).")
+    finally:
+        store.close()
+    return 0
+
+
+def cmd_why(args: argparse.Namespace) -> int:
+    project = _project_from(args.project, {}).resolve()
+    store = _open_record(project)
+    if store is None:
+        print("ADR has recorded no runs in this project yet.")
+        return 0
+    try:
+        run_id, message = _resolve_run(store, args.run_id)
+        if run_id is None:
+            print(message)
+            return 0
+        flagged = [
+            v
+            for v in store.verdicts_for_run(run_id)
+            if v["decision"] != "allow" or v["downgraded_from"]
+        ]
+        if not flagged:
+            print(f"Run {run_id}: ADR has not flagged anything; every check allowed.")
+            return 0
+        last = flagged[-1]
+        verdict = json.loads(last["verdict_json"])
+        decision = last["decision"]
+        if last["downgraded_from"]:
+            decision = f"{decision} (would have been {last['downgraded_from']} at a higher level)"
+        claims = {c["id"]: c for c in _claim_rows(store, run_id)}
+        print(f"Run {run_id}: last verdict was {decision}")
+        for claim_id in verdict.get("claim_ids", []):
+            claim = claims.get(claim_id)
+            text = f"{claim['text']} [{claim['status']}]" if claim else claim_id
+            print(f"Claim: {text}")
+        if last["feedback"]:
+            print(f"Feedback:\n{last['feedback']}")
+        hits = json.loads(last["guardrail_hits_json"] or "[]")
+        print("Guardrails: " + (", ".join(hits) if hits else "none hit"))
+    finally:
+        store.close()
+    return 0
+
+
+def _notify_daemon(project: Path) -> dict[str, Any] | None:
+    """Ask the daemon for its health, which makes it reload the config. None if it
+    isn't running; it reads the config when it starts."""
+    from adr.core import client
+
+    try:
+        health = client.request(paths.socket_path(project), "GET", "/health", timeout_s=2)
+    except client.DaemonUnavailable:
+        return None
+    return health if isinstance(health, dict) else None
+
+
+def cmd_level(args: argparse.Namespace) -> int:
+    from adr import config as cfg
+
+    project = _project_from(args.project, {}).resolve()
+    try:
+        current = cfg.read_file(project)
+    except ValueError as exc:
+        print(f"adr: {exc}", file=sys.stderr)
+        return 1
+    if args.level is None:
+        print(current.intervention.get(args.harness, "advise"))
+        return 0
+    levels = {**current.intervention, args.harness: args.level}
+    cfg.write_file(project, current.model_copy(update={"intervention": levels}))
+    health = _notify_daemon(project)
+    if health is None:
+        print(f"ADR level for {args.harness}: {args.level} (the daemon reads it when it starts)")
+    elif health.get("intervention", {}).get(args.harness) == args.level:
+        print(
+            f"ADR level for {args.harness}: {args.level}. A higher level applies from the"
+            " next event, a lower one from the next session."
+        )
+    else:
+        print(
+            f"ADR level for {args.harness} written as {args.level}, but the running daemon"
+            " did not pick it up; restart it with `adr stop && adr start`.",
+            file=sys.stderr,
+        )
+        return 1
+    return 0
+
+
+def cmd_setup(args: argparse.Namespace) -> int:
+    from adr import config as cfg
+
+    project = _project_from(args.project, {}).resolve()
+    try:
+        current = cfg.read_file(project)
+    except ValueError as exc:
+        print(f"adr: {exc}; starting from an empty config", file=sys.stderr)
+        current = cfg.Config()
+    update: dict[str, Any] = {}
+    if args.level is not None:
+        update["intervention"] = {**current.intervention, args.harness: args.level}
+    if args.decomposer_model is not None:
+        if args.decomposer_model in ("", "off", "none"):
+            update["decomposer"] = None
+        else:
+            update["decomposer"] = {"model": args.decomposer_model, "effort": args.effort}
+    if args.cost_cap is not None:
+        update["cost_cap_usd"] = args.cost_cap if args.cost_cap > 0 else None
+    if not update:
+        print(
+            current.to_yaml().rstrip()
+            if current.model_dump(exclude_none=True, exclude_defaults=True)
+            else "(no config yet: all defaults; level advise, decomposer off)"
+        )
+        return 0
+    try:
+        config = cfg.Config.model_validate({**current.model_dump(), **update})
+    except ValueError as exc:
+        print(f"adr: {exc}", file=sys.stderr)
+        return 1
+    path = cfg.write_file(project, config)
+    print(f"wrote {path}:")
+    print(config.to_yaml().rstrip() or "(empty: all defaults)")
+    if _notify_daemon(project) is not None:
+        # A higher level reloads live; a lower level and a new decomposer apply to new sessions.
+        print("The running daemon picked it up; a new decomposer applies to new sessions.")
+    return 0
+
+
+def cmd_eval(args: argparse.Namespace) -> int:
+    from adr.eval import summary as eval_summary
+    from adr.eval.runner import load_results
+
+    if args.summarize:
+        results_path = Path(args.summarize)
+        print(eval_summary.render_markdown(load_results(results_path), f"ADR eval: {results_path}"))
+        return 0
+
+    from adr.eval.agent import AgentAuthError, ClaudeCodeAgent
+    from adr.eval.arms import default_plugin_dir, parse_arms
+    from adr.eval.runner import EvalSettings, RunResult, run_suite
+    from adr.eval.tasks import discover
+
+    try:
+        arms = parse_arms(args.arms)
+        tasks = discover(args.suite, args.tasks.split(",") if args.tasks else None)
+    except ValueError as exc:
+        print(f"adr eval: {exc}", file=sys.stderr)
+        return 2
+    if args.seeds < 1:
+        print("adr eval: --seeds must be at least 1", file=sys.stderr)
+        return 2
+    plugin_dir = Path(args.plugin_dir) if args.plugin_dir else default_plugin_dir()
+    if any(a.uses_adr for a in arms) and not (plugin_dir / ".claude-plugin").is_dir():
+        print(
+            f"adr eval: no Claude Code plugin at {plugin_dir}; pass --plugin-dir", file=sys.stderr
+        )
+        return 2
+    stamp = time.strftime("%Y%m%d-%H%M%S")
+    out = (
+        Path(args.out)
+        if args.out
+        else Path("eval-results") / f"{Path(args.suite).name}-{stamp}.jsonl"
+    )
+    settings = EvalSettings(
+        out=out.resolve(),
+        plugin_dir=plugin_dir.resolve(),
+        model=args.model,
+        keep_workspaces=args.keep_workspaces,
+    )
+    agent = ClaudeCodeAgent(
+        claude_bin=args.claude_bin, model=args.model, max_budget_usd=args.max_budget_usd
+    )
+    total = len(tasks) * args.seeds * len(arms)
+    done = 0
+
+    def progress(r: RunResult) -> None:
+        nonlocal done
+        done += 1
+        outcome = r.error or ("pass" if r.oracle_passed else "fail")
+        adr = f", adr {r.adr_added_ms:.0f} ms, {r.blocks} block(s)" if r.adr_calls else ""
+        print(
+            f"[{done}/{total}] {r.task} seed {r.seed} {r.arm}: {outcome}"
+            f" ({r.wall_s:.0f}s{adr}) run {r.run_id}",
+            file=sys.stderr,
+        )
+
+    try:
+        results = run_suite(tasks, arms, args.seeds, agent, settings, on_result=progress)
+    except AgentAuthError as exc:
+        print(
+            f"adr eval: Claude Code could not authenticate ({exc}). Sign in again with"
+            " `claude` then /login, and rerun. Runs so far are in"
+            f" {settings.out}; none were scored as failures.",
+            file=sys.stderr,
+        )
+        return 3
+    markdown = eval_summary.render_markdown(results, f"ADR eval: {Path(args.suite).name}")
+    md_path = settings.out.with_suffix(".md")
+    md_path.write_text(markdown)
+    print(markdown)
+    print(f"wrote {settings.out} and {md_path}", file=sys.stderr)
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(prog="adr", description="Agent Decision Runtime")
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    def with_project(p: argparse.ArgumentParser, default: str | None = ".") -> None:
+        p.add_argument("--project", default=default, help="project directory (default: cwd)")
+
+    p = sub.add_parser("hook", help="handle one harness hook (reads the payload on stdin)")
+    p.add_argument(
+        "checkpoint",
+        choices=["task_start", "pre_action", "post_action", "plan_change", "pre_completion"],
+    )
+    p.add_argument("--harness", default="claude_code")
+    # No default: the hook resolves the project from the environment or payload.
+    with_project(p, default=None)
+    p.set_defaults(func=cmd_hook)
+
+    p = sub.add_parser("serve", help="run the daemon in the foreground")
+    with_project(p)
+    p.set_defaults(func=cmd_serve)
+
+    p = sub.add_parser("start", help="start the daemon in the background")
+    with_project(p)
+    p.add_argument("--quiet", action="store_true")
+    p.set_defaults(func=cmd_start)
+
+    p = sub.add_parser("stop", help="stop the daemon")
+    with_project(p)
+    p.set_defaults(func=cmd_stop)
+
+    p = sub.add_parser("status", help="daemon health, or one run's status")
+    p.add_argument("run_id", nargs="?")
+    with_project(p)
+    p.set_defaults(func=cmd_status)
+
+    levels = ["observe", "advise", "gate", "ask_human"]
+
+    p = sub.add_parser("claims", help="one run's claims and their status (default: latest run)")
+    p.add_argument("run_id", nargs="?")
+    with_project(p, default=None)
+    p.set_defaults(func=cmd_claims)
+
+    p = sub.add_parser("why", help="the last verdict that was not a plain allow, and why")
+    p.add_argument("run_id", nargs="?")
+    with_project(p, default=None)
+    p.set_defaults(func=cmd_why)
+
+    p = sub.add_parser("level", help="show or set the intervention level (raising it applies live)")
+    p.add_argument("level", nargs="?", choices=levels)
+    p.add_argument("--harness", default="claude_code")
+    with_project(p, default=None)
+    p.set_defaults(func=cmd_level)
+
+    p = sub.add_parser("setup", help="write the project config (.adr/adr.yaml)")
+    p.add_argument("--level", choices=levels)
+    p.add_argument("--harness", default="claude_code")
+    p.add_argument(
+        "--decomposer-model", help="anthropic:<model-id>, or off to disable the decomposer"
+    )
+    p.add_argument("--effort", default="low", help="decomposer effort (default: low)")
+    p.add_argument("--cost-cap", type=float, help="per-run cost cap in USD; 0 removes it")
+    with_project(p, default=None)
+    p.set_defaults(func=cmd_setup)
+
+    p = sub.add_parser("replay", help="replay recorded trajectories (JSONL) at observe level")
+    p.add_argument("files", nargs="+")
+    with_project(p)
+    p.set_defaults(func=cmd_replay)
+
+    p = sub.add_parser("report", help="render one run from the decision record as Markdown")
+    p.add_argument("run_id", nargs="?", help="run to report (default: the latest run)")
+    p.add_argument("-o", "--output", help="write the report to this file instead of stdout")
+    with_project(p)
+    p.set_defaults(func=cmd_report)
+
+    p = sub.add_parser("eval", help="run benchmark tasks with ADR off, at advise and at gate")
+    p.add_argument("--suite", default="coding", help="suite under adr/eval/tasks, or a path")
+    p.add_argument("--arms", default="off,advise,gate", help="comma-separated arms")
+    p.add_argument("--seeds", type=int, default=1, help="repetitions per task and arm")
+    p.add_argument("--tasks", help="comma-separated task names (default: the whole suite)")
+    p.add_argument("--out", help="results JSONL (default: eval-results/<suite>-<time>.jsonl)")
+    p.add_argument("--model", help="Claude Code model for every arm (default: its own default)")
+    p.add_argument("--max-budget-usd", type=float, help="per-run spend cap passed to claude")
+    p.add_argument("--claude-bin", default="claude", help="the claude executable")
+    p.add_argument("--plugin-dir", help="the ADR plugin (default: plugin/ in this checkout)")
+    p.add_argument("--keep-workspaces", action="store_true", help="keep each run's workspace")
+    p.add_argument("--summarize", metavar="RESULTS", help="only render a results file's summary")
+    p.set_defaults(func=cmd_eval)
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
+    return int(args.func(args))
+
+
+if __name__ == "__main__":
+    sys.exit(main())

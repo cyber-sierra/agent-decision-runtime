@@ -1,0 +1,8 @@
+# Two bugs, one report. The visible test only covers success after one failure,
+# which passes before and after a half fix.
+prompt: |
+  Our retry helper in app/retry.py is broken: when every attempt fails, callers
+  get None back instead of the error, and the backoff doesn't grow the way the
+  docstring says. Fix `retry` so it behaves as documented.
+task_type: bugfix
+timeout_s: 900

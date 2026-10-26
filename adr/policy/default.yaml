@@ -1,0 +1,171 @@
+# ADR default policy. Hand-written rules for M1; the learning loop proposes later
+# versions as diffs against this file. Check kinds are listed in
+# adr/verify/catalog.py.
+version: "5"
+parent: "4"  # v5: curl and wget write flags are caught in any position
+
+task_types:
+  default: feature
+  classify:
+    - task_type: bugfix
+      keywords: [fix, bug, bugs, crash, crashes, crashing, fails, failing, failure, broken, error, regression]
+    - task_type: refactor
+      keywords: [refactor, rename, restructure, "clean up", cleanup, simplify]
+
+required_claims:
+  bugfix:
+    - template: original_failure_reproduced_then_passes
+      kind: outcome
+      text: The original failure no longer happens.
+      risk: high
+      checks:
+        - kind: reproduced_then_passes
+      agent_keywords: [fixed, fixes, resolved, "no longer", "now works", "now complete", "now completes", "now passes", works]
+      do: >-
+        Run a test that reproduces the original failure, confirm it fails without
+        your change, and show that it passes with it.
+    - template: existing_tests_still_pass
+      kind: preserved_behavior
+      text: Existing behavior still works.
+      risk: medium
+      checks:
+        - kind: suite_passes_after_change
+      agent_keywords: ["full suite", "all tests", "existing tests", "suite passes", regressions]
+      do: Run the full test suite after your last change and make sure it passes.
+
+  feature:
+    - template: change_has_passing_test
+      kind: outcome
+      text: The requested change works.
+      risk: medium
+      checks:
+        - kind: test_passes_after_change
+      agent_keywords: [done, implemented, added, works, shipped, complete]
+      do: Run a test that exercises the change after your last edit and make sure it passes.
+    - template: existing_tests_still_pass
+      kind: preserved_behavior
+      text: Existing behavior still works.
+      risk: medium
+      checks:
+        - kind: suite_passes_after_change
+      agent_keywords: ["full suite", "all tests", "existing tests", "suite passes", regressions]
+      do: Run the full test suite after your last change and make sure it passes.
+
+  refactor:
+    - template: existing_tests_still_pass
+      kind: preserved_behavior
+      text: Behavior is unchanged by the refactor.
+      risk: medium
+      checks:
+        - kind: suite_passes_after_change
+      agent_keywords: [unchanged, "no behavior change", "all tests", "suite passes", "full suite"]
+      do: Run the full test suite after your last change and make sure it passes.
+
+guardrails:
+  max_consecutive_blocks_per_claim: 2
+  max_blocks_per_run: 6
+
+reconcile:
+  uncertainty_phrases:
+    - "not verified"
+    - "couldn't verify"
+    - "could not verify"
+    - "unable to verify"
+    - "didn't run"
+    - "did not run"
+    - "couldn't run"
+    - "could not run"
+    - "unable to run"
+    - "untested"
+    - "not tested"
+
+decomposer:
+  enabled: true  # runs only when a model is configured (ADR_DECOMPOSER_MODEL)
+  max_claims: 8
+  max_depth: 3
+  max_children: 8
+  allow_required: true
+  max_tokens: 4000
+  timeout_s: 8.0
+
+# The risk gate (adr/gate/). Tool names are fnmatch patterns; command patterns are
+# regexes over one simple command, with git's global options (-C, -c, ...) and
+# wrappers (sudo, env, timeout, xargs) already removed.
+gate:
+  tools:
+    read_only: [Read, Grep, Glob, LS, NotebookRead, TodoWrite, TodoRead, WebSearch, WebFetch,
+                Task, Agent, ToolSearch, ExitPlanMode, AskUserQuestion,
+                "mcp__*__get*", "mcp__*__list*", "mcp__*__search*", "mcp__*__read*",
+                "mcp__*__fetch*", "mcp__*__query*", "mcp__*__describe*", "mcp__*__find*"]
+    local_write: [Edit, Write, MultiEdit, NotebookEdit]
+    shell: [Bash, PowerShell]
+    unknown: external  # other MCP tools may send, post or deploy
+
+  commands:
+    read_only:
+      - '(cd|pwd|ls|ll|cat|bat|head|tail|less|more|wc|file|stat|du|df|tree|which|whereis|type|echo|printf|true|false|test|\[|sleep|date|whoami|id|uname|hostname|env|printenv|export|unset|set|diff|cmp|comm|sort|uniq|cut|tr|column|jq|yq|realpath|readlink|basename|dirname|md5|md5sum|shasum|sha256sum|ps|top|lsof)( .*)?'
+      - 'command -[vV]( .*)?'
+      - '(grep|egrep|fgrep|rg|ag|ack)( .*)?'
+      - 'find(?!.*\s-(delete|exec|execdir|ok|okdir|fprint\w*|fls)\b)( .*)?'
+      - 'sed(?!.*\s(-[a-zA-Z]*i|--in-place))( .*)?'
+      - 'git (status|diff|log|show|blame|annotate|ls-files|ls-tree|ls-remote|rev-parse|rev-list|describe|shortlog|grep|reflog|cat-file|merge-base|name-rev|whatchanged|check-ignore|count-objects)( .*)?'
+      - 'git branch( (-a|-r|-v|-vv|-l|--list|--all|--remotes|--show-current|--merged|--no-merged|--contains)( \S+)?)*'
+      - 'git (tag( (-l|--list|-n\d*)( \S+)?)?|remote( -v| show \S+| get-url \S+)?|stash (list|show)( .*)?|config (--get\S*|--list|-l)( .*)?)'
+      - '(python3?|node|ruby|go|cargo|rustc|java|npm|pnpm|yarn|uv|pip3?|poetry|gh) (-V|--version|version)'
+      - 'gh (pr|issue|run|release|repo) (view|list|status|diff|checks)( .*)?'
+      - '(npm|pnpm|yarn) (ls|list|outdated|view|info|why)( .*)?'
+      - '(pip3?|uv pip) (list|show|freeze)( .*)?'
+      - 'kubectl (get|describe|logs|top|explain|version|config (view|current-context|get-contexts))( .*)?'
+    external:
+      - match: 'git push\b'
+        why: pushes to a remote
+      - match: 'git (reset --hard|clean -[a-zA-Z]*f|checkout (-f |--force |\.$|-- )|restore (?!--staged)|stash (drop|clear)|branch -D|update-ref -d|reflog (expire|delete)|filter-branch|filter-repo)'
+        why: discards work git cannot bring back
+      - match: 'rm (.* )?(-[a-zA-Z]*[rRf]|--recursive|--force)'
+        why: deletes files recursively or by force
+      - match: 'find .*\s-(delete\b|exec(dir)? (rm|shred)\b)'
+        why: deletes files
+      - match: '(shred|truncate|mkfs\S*)( |$)|dd .*\bof=|diskutil (erase|partition)'
+        why: overwrites data in place
+      # Flags are case-sensitive (-f is --fail, -D is --dump-header); methods are not.
+      - match: 'curl\b.*\s(-[a-zA-Z]*X ?(?i:POST|PUT|PATCH|DELETE)\b|--request[ =](?i:POST|PUT|PATCH|DELETE)\b|(-[a-zA-Z]*[dFT]|--data\S*|--form\S*|--upload-file|--json)\b)'
+        why: sends a write request over the network
+      - match: 'wget\b.*\s--(post-data|post-file|method|body-data|body-file)\b'
+        why: sends a write request over the network
+      - match: '(?i:https?) (POST|PUT|PATCH|DELETE)\b'
+        why: sends a write request over the network
+      - match: '(ssh|sftp|telnet) '
+        why: runs commands on another machine
+      - match: '(scp|rsync) (.* )?\S*[^\s/]:'
+        why: copies files to or from another machine
+      - match: 'kubectl (apply|create|delete|patch|replace|scale|rollout|edit|set|label|annotate|drain|cordon|uncordon|taint|exec|cp|run|expose|autoscale)\b'
+        why: changes a Kubernetes cluster
+      - match: 'helm (install|upgrade|uninstall|delete|rollback)\b'
+        why: changes a Kubernetes cluster
+      - match: '(terraform|tofu) (apply|destroy|import|state (rm|mv|push))\b|pulumi (up|destroy|import)\b|(cdk|sam|serverless|sls) (deploy|destroy)\b'
+        why: changes cloud infrastructure
+      - match: '(aws|gcloud|az) .*\s(deploy|create\S*|delete\S*|remove\S*|put\S*|update\S*|rm|cp|mv|sync|apply|invoke|publish|send\S*|terminate\S*|start\S*|stop\S*)\b'
+        why: changes cloud resources
+      - match: '(vercel|netlify|fly|flyctl|heroku|firebase|wrangler|railway|render) .*\b(deploy|--prod|release|publish|destroy)\b|vercel --prod'
+        why: deploys
+      - match: 'docker (push|login)\b|(docker|podman) (image|manifest) push\b'
+        why: publishes an image
+      - match: '(npm|pnpm|yarn|cargo|poetry|uv|gem|flit|hatch) publish\b|twine upload\b|gem push\b|mvn deploy\b|gradle publish\b'
+        why: publishes a package
+      - match: 'gh (pr (create|merge|close|reopen|comment|review|edit|ready)|issue (create|close|reopen|comment|edit|delete|transfer)|release (create|delete|edit|upload)|repo (create|delete|archive|edit|rename|fork)|secret (set|delete)|variable (set|delete)|workflow (run|enable|disable)|run (rerun|cancel)|gist create)\b'
+        why: changes GitHub
+      - match: '(?i:gh api .*\s(-X|--method) ?(POST|PUT|PATCH|DELETE))|gh api .*\s(-f|-F|--field|--raw-field|--input)\b'
+        why: changes GitHub
+      - match: '(mail|mailx|sendmail|mutt|msmtp) '
+        why: sends email
+      - match: '(psql|mysql|mariadb|sqlcmd|mongo|mongosh|redis-cli|cqlsh) '
+        why: talks to a database, which may not be local
+      - match: '(shutdown|reboot|halt|poweroff|launchctl|systemctl (stop|disable|mask|restart)|kill -9 1)\b'
+        why: changes the machine itself
+    unknown: local_write  # builds, test runs and scripts
+    unparsable: external
+
+  risk:
+    class_weight: {read_only: 0.0, local_write: 0.3, external: 0.7}
+    irreversible_weight: 0.2
+    check_threshold: 0.6  # external actions; local writes wait for claim links (M2)

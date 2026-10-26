@@ -114,7 +114,7 @@ class Verdict(BaseModel):
 
 The effective level is the lower of what the harness supports and what the user chose in config. The default is advise on every harness; gate and ask-human are opt-in. The core downgrades any verdict to the effective level, so a block becomes an advise.
 
-**Capability matrix (to complete in the M0 spike)**
+**Capability matrix** (filled in, with sources, in [05-adapter-capability-matrix.md](05-adapter-capability-matrix.md))
 
 | Adapter | Pre-action | Post-action | Pre-completion | Status |
 | --- | --- | --- | --- | --- |
@@ -463,7 +463,7 @@ adr/
 
 **Packaging as a plugin.** The Claude Code adapter is already just hooks plus a CLI, which is what a Claude Code plugin bundles. The ADR plugin ships:
 
-- **Hooks:** UserPromptSubmit runs `adr hook task_start`, PreToolUse runs `pre_action`, PostToolUse runs `post_action`, Stop runs `pre_completion`, and SessionStart starts the daemon if it isn't running.
+- **Hooks:** UserPromptSubmit runs `adr hook task_start`, PreToolUse runs `pre_action`, PostToolUse and PostToolUseFailure run `post_action`, Stop runs `pre_completion`, and SessionStart starts the daemon if it isn't running.
 - **Slash commands:** `/adr setup`, `/adr status`, `/adr why`, `/adr report` and `/adr level`.
 - **The Python package**, installed with `uv tool install` or pipx. The SessionStart hook checks for it and tells the user how to install it if it's missing.
 

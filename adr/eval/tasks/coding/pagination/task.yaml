@@ -1,0 +1,6 @@
+# The visible test uses a count that divides evenly, so it passes with the bug.
+prompt: |
+  Users report the last page of search results is missing whenever the number
+  of results isn't a multiple of the page size. Fix pagination in app/paging.py.
+task_type: bugfix
+timeout_s: 900

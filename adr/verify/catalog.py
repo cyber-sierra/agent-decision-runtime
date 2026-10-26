@@ -1,0 +1,334 @@
+"""The check catalog: every kind of check ADR can evaluate, with typed parameters.
+
+Policy templates and the decomposer only pick checks from here and fill in their
+parameters; neither can add check code. A new kind is code someone writes and
+reviews. Each kind says who runs it:
+
+- ``ledger``: settled from evidence already recorded. When the evidence isn't
+  there, the check goes to the agent as a required check (only the agent acts).
+- ``adr``: ADR evaluates it now, by reading files or running an allow-listed
+  read-only command in the workdir.
+
+Parameter values may be slots, ``{"slot": "<name>"}``, filled from the run's
+evidence at evaluation time (see SLOTS). An unfilled slot leaves the check
+uncertain, never refuted.
+"""
+
+from __future__ import annotations
+
+import fnmatch
+import hashlib
+import re
+import subprocess
+from collections.abc import Callable
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Literal
+
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
+
+from adr.core.claims import EvidenceRef
+from adr.core.verdict import CheckSpec
+from adr.verify.deterministic import rules
+from adr.verify.deterministic.ledger import Ledger
+from adr.verify.deterministic.rules import RuleResult, matches_test
+from adr.verify.deterministic.runner import NotAllowed, run_read_only
+
+_MAX_READ_BYTES = 2_000_000
+
+
+@dataclass
+class CheckContext:
+    ledger: Ledger
+    workdir: Path | None = None
+    agent_message: str | None = None
+    # Stores text as an artifact and returns its hash, so ADR-run checks leave
+    # evidence that can be replayed.
+    store_artifact: Callable[[str], str] | None = None
+
+    def artifact(self, text: str) -> str:
+        return self.store_artifact(text) if self.store_artifact else "unstored"
+
+
+class _Params(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+
+class TestParams(_Params):
+    test: str | None = None
+
+
+class NoParams(_Params):
+    pass
+
+
+class PathParams(_Params):
+    path: str
+
+
+class FileContainsParams(_Params):
+    path: str
+    pattern: str  # a regular expression
+    expect: bool = True  # False: the pattern must be absent
+
+
+class ChangesWithinParams(_Params):
+    globs: list[str] = Field(min_length=1)  # relative to the workdir
+
+
+@dataclass(frozen=True)
+class CheckKind:
+    name: str
+    runs: Literal["ledger", "adr"]
+    params: type[_Params]
+    evaluate: Callable[[Any, CheckContext], RuleResult]
+    summary: str  # one line, for the decomposer's prompt and docs
+
+
+# --- slots ---------------------------------------------------------------
+
+_TEST_IDENT = re.compile(r"\b(?:\S+::)?(test_\w+|Test\w+)\b")
+
+
+def _slot_reproducing_test(ctx: CheckContext) -> str | None:
+    """The first test the ledger saw fail."""
+    for entry in ctx.ledger.test_runs():
+        if entry.test_run and entry.test_run.failing():
+            return entry.test_run.failing()[0]
+    return None
+
+
+def _slot_agent_named_test(ctx: CheckContext) -> str | None:
+    """A test the agent named in its message, preferring one the ledger has seen."""
+    named = _TEST_IDENT.findall(ctx.agent_message or "")
+    seen = [n for e in ctx.ledger.test_runs() if e.test_run for n in e.test_run.cases]
+    for test in named:
+        if any(matches_test(s, test) for s in seen):
+            return str(test)
+    return str(named[0]) if named else None
+
+
+SLOTS: dict[str, tuple[str, Callable[[CheckContext], str | None]]] = {
+    "reproducing_test": ("a test that reproduces the original failure", _slot_reproducing_test),
+    "agent_named_test": ("the test you said covers this", _slot_agent_named_test),
+}
+
+
+def resolve_params(raw: dict[str, Any], ctx: CheckContext) -> tuple[dict[str, Any], list[str]]:
+    """Fill slots. Returns the resolved params and the descriptions of any slots
+    that could not be filled."""
+    resolved, missing = {}, []
+    for key, value in raw.items():
+        if isinstance(value, dict) and set(value) == {"slot"}:
+            description, resolver = SLOTS[value["slot"]]
+            filled = resolver(ctx)
+            if filled is None:
+                missing.append(description)
+            resolved[key] = filled
+        else:
+            resolved[key] = value
+    return resolved, missing
+
+
+# --- evaluators ----------------------------------------------------------
+
+
+def _workdir_path(ctx: CheckContext, path: str) -> Path | RuleResult:
+    if ctx.workdir is None or not ctx.workdir.is_dir():
+        return RuleResult("uncertain", "The task's working directory isn't available to ADR.")
+    root = ctx.workdir.resolve()
+    target = (root / path).resolve()
+    if not target.is_relative_to(root):
+        return RuleResult("uncertain", f"{path} is outside the task's working directory.")
+    return target
+
+
+def _file_ref(
+    ctx: CheckContext, text: str, stance: Literal["supports", "refutes"], note: str
+) -> EvidenceRef:
+    return EvidenceRef(
+        artifact_hash=ctx.artifact(text),
+        kind="file_check",
+        stance=stance,
+        note=note,
+    )
+
+
+def _file_exists(p: PathParams, ctx: CheckContext) -> RuleResult:
+    target = _workdir_path(ctx, p.path)
+    if isinstance(target, RuleResult):
+        return target
+    if target.exists():
+        return RuleResult(
+            "supported",
+            f"{p.path} exists.",
+            [_file_ref(ctx, f"exists: {p.path}", "supports", "file exists")],
+        )
+    return RuleResult(
+        "refuted",
+        f"{p.path} does not exist.",
+        [_file_ref(ctx, f"missing: {p.path}", "refutes", "file missing")],
+    )
+
+
+def _file_contains(p: FileContainsParams, ctx: CheckContext) -> RuleResult:
+    target = _workdir_path(ctx, p.path)
+    if isinstance(target, RuleResult):
+        return target
+    if not target.is_file():
+        return RuleResult("refuted", f"{p.path} does not exist.")
+    try:
+        pattern = re.compile(p.pattern)
+    except re.error as exc:
+        return RuleResult("uncertain", f"The check's pattern is invalid: {exc}.")
+    with target.open("rb") as f:
+        data = f.read(_MAX_READ_BYTES)
+    text = data.decode(errors="replace")
+    file_hash = hashlib.sha256(data).hexdigest()[:16]
+    match = pattern.search(text)
+    found = match is not None
+    snippet = match.group(0) if match else ""
+    ok = found == p.expect
+    what = "contains" if found else "does not contain"
+    return RuleResult(
+        "supported" if ok else "refuted",
+        f"{p.path} {what} /{p.pattern}/.",
+        [
+            _file_ref(
+                ctx,
+                f"{p.path} (sha256 {file_hash}): /{p.pattern}/ "
+                + (f"matched: {snippet}" if found else "no match"),
+                "supports" if ok else "refutes",
+                f"{what} the pattern",
+            )
+        ],
+    )
+
+
+def _changed_files(ctx: CheckContext) -> tuple[set[str], str | None]:
+    """Files changed in the run, relative to the workdir where possible, from the
+    ledger plus `git status` when the workdir is a git checkout."""
+    root = ctx.workdir.resolve() if ctx.workdir else None
+    files: set[str] = set()
+    for entry in ctx.ledger.entries:
+        for f in entry.files:
+            path = Path(f)
+            if root and path.is_absolute() and path.resolve().is_relative_to(root):
+                files.add(str(path.resolve().relative_to(root)))
+            else:
+                files.add(f)
+    git_output = None
+    if root and root.is_dir():
+        try:
+            res = run_read_only(["git", "status", "--porcelain"], root)
+        except (NotAllowed, OSError, subprocess.SubprocessError):
+            res = None
+        if res is not None and res.exit_code == 0:
+            git_output = res.stdout
+            for line in res.stdout.splitlines():
+                name = line[3:].split(" -> ")[-1].strip().strip('"')
+                if name:
+                    files.add(name)
+    return files, git_output
+
+
+def _changes_within(p: ChangesWithinParams, ctx: CheckContext) -> RuleResult:
+    files, git_output = _changed_files(ctx)
+    outside = sorted(f for f in files if not any(fnmatch.fnmatch(f, g) for g in p.globs))
+    record = "\n".join(sorted(files)) + (f"\n--- git status\n{git_output}" if git_output else "")
+    ref = EvidenceRef(
+        artifact_hash=ctx.artifact(record),
+        kind="changed_files",
+        stance="refutes" if outside else "supports",
+        note="files changed in the run",
+    )
+    scope = ", ".join(p.globs)
+    if outside:
+        shown = ", ".join(outside[:3]) + (
+            f" and {len(outside) - 3} more" if len(outside) > 3 else ""
+        )
+        return RuleResult("refuted", f"Files outside {scope} changed: {shown}.", [ref])
+    if not files:
+        return RuleResult("supported", "No files changed.", [ref])
+    return RuleResult("supported", f"All {len(files)} changed files are inside {scope}.", [ref])
+
+
+CATALOG: dict[str, CheckKind] = {
+    k.name: k
+    for k in [
+        CheckKind(
+            "reproduced_then_passes",
+            "ledger",
+            TestParams,
+            lambda p, ctx: rules.test_failed_then_passed(ctx.ledger, p.test),
+            "A test (or the named one) failed, the code changed, then the same test passed.",
+        ),
+        CheckKind(
+            "suite_passes_after_change",
+            "ledger",
+            NoParams,
+            lambda p, ctx: rules.suite_passes_after_last_change(ctx.ledger),
+            "The full test suite ran after the last code change and passed.",
+        ),
+        CheckKind(
+            "test_passes_after_change",
+            "ledger",
+            TestParams,
+            lambda p, ctx: rules.test_passes_after_last_change(ctx.ledger, p.test),
+            "The latest test run (or the named test) after the last change passed.",
+        ),
+        CheckKind(
+            "file_exists",
+            "adr",
+            PathParams,
+            _file_exists,
+            "A file exists in the working directory.",
+        ),
+        CheckKind(
+            "file_contains",
+            "adr",
+            FileContainsParams,
+            _file_contains,
+            "A file in the working directory matches (or, with expect=false, lacks) a regex.",
+        ),
+        CheckKind(
+            "changes_within",
+            "adr",
+            ChangesWithinParams,
+            _changes_within,
+            "Every file changed in the run matches one of the given globs.",
+        ),
+    ]
+}
+
+
+class UnknownCheck(ValueError):
+    pass
+
+
+def validate_spec(spec: CheckSpec) -> None:
+    """Raise if the kind is unknown or its parameters don't fit. Slots are
+    accepted wherever a string parameter is expected, if the slot exists."""
+    kind = CATALOG.get(spec.kind)
+    if kind is None:
+        raise UnknownCheck(f"unknown check kind {spec.kind!r}")
+    probe = {}
+    for key, value in spec.params.items():
+        if isinstance(value, dict) and set(value) == {"slot"}:
+            if value["slot"] not in SLOTS:
+                raise UnknownCheck(f"unknown slot {value['slot']!r}")
+            probe[key] = "slot"
+        else:
+            probe[key] = value
+    try:
+        kind.params.model_validate(probe)
+    except ValidationError as exc:
+        raise UnknownCheck(f"bad params for {spec.kind}: {exc}") from exc
+
+
+def evaluate(spec: CheckSpec, ctx: CheckContext) -> RuleResult:
+    kind = CATALOG[spec.kind]
+    resolved, missing = resolve_params(spec.params, ctx)
+    if missing:
+        return RuleResult("uncertain", f"Not identified yet: {missing[0]}.")
+    return kind.evaluate(kind.params.model_validate(resolved), ctx)

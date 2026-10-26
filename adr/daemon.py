@@ -1,0 +1,189 @@
+"""The local daemon: one per project, HTTP over a Unix socket."""
+
+from __future__ import annotations
+
+import os
+import signal
+import socket
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+import uvicorn
+from pydantic import ValidationError
+from starlette.applications import Starlette
+from starlette.concurrency import run_in_threadpool
+from starlette.requests import Request
+from starlette.responses import JSONResponse
+from starlette.routing import Route
+
+from adr import __version__
+from adr.config import Config, ConfigWatcher
+from adr.config import load as load_config
+from adr.core import client, paths
+from adr.core.events import DecisionEvent
+from adr.record.artifacts import ArtifactStore
+from adr.record.store import RecordStore
+from adr.runtime import Runtime
+from adr.verify.gateway import StructuredModel, model_from_spec
+
+
+def _decomposer(config: Config) -> StructuredModel | None:
+    if config.decomposer is None:
+        return None
+    try:
+        return model_from_spec(config.decomposer.model, config.decomposer.effort)
+    except ValueError as exc:
+        print(f"adr: decomposer disabled: {exc}", file=sys.stderr)
+        return None
+
+
+def apply_config(runtime: Runtime, config: Config) -> None:
+    runtime.configure(
+        user_levels=config.intervention,
+        decomposer_model=_decomposer(config),
+        cost_cap_usd=config.cost_cap_usd,
+        config_hash=config.hash[:12],
+    )
+
+
+def open_runtime(project: Path, config: Config | None = None) -> Runtime:
+    """A runtime for the project, set up from its config (.adr/adr.yaml) with the
+    environment's overrides."""
+    runtime = Runtime(
+        RecordStore(paths.db_path(project)), ArtifactStore(paths.artifacts_dir(project))
+    )
+    apply_config(runtime, config if config is not None else load_config(project))
+    return runtime
+
+
+def build_app(runtime: Runtime, project: Path, watcher: ConfigWatcher | None = None) -> Starlette:
+    def reload_config() -> Config | None:
+        """Pick up a config change, such as a new level from `adr level`. One stat
+        per request."""
+        if watcher is None:
+            return None
+        changed = watcher.poll()
+        if changed is not None:
+            apply_config(runtime, changed)
+        return watcher.config
+
+    async def health(request: Request) -> JSONResponse:
+        config = reload_config()
+        body = {"ok": True, "version": __version__, "project": str(project)}
+        if config is not None:
+            body["intervention"] = config.intervention
+        return JSONResponse(body)
+
+    async def event(request: Request) -> JSONResponse:
+        try:
+            ev = DecisionEvent.model_validate(await request.json())
+        except (ValidationError, ValueError) as exc:
+            return JSONResponse({"error": str(exc)}, status_code=422)
+        reload_config()
+        # Pick up anything hooks spooled while the daemon was busy or down.
+        await run_in_threadpool(runtime.ingest_spool, paths.spool_path(project))
+        verdict = await run_in_threadpool(runtime.handle, ev)
+        return JSONResponse(verdict.model_dump(mode="json"))
+
+    async def status(request: Request) -> JSONResponse:
+        result = await run_in_threadpool(runtime.status, request.path_params["run_id"])
+        if result is None:
+            return JSONResponse({"error": "unknown run"}, status_code=404)
+        return JSONResponse(result)
+
+    return Starlette(
+        routes=[
+            Route("/health", health),
+            Route("/event", event, methods=["POST"]),
+            Route("/status/{run_id}", status),
+        ]
+    )
+
+
+def is_running(project: Path) -> bool:
+    try:
+        client.request(paths.socket_path(project), "GET", "/health", timeout_s=0.5)
+        return True
+    except client.DaemonUnavailable:
+        return False
+
+
+def serve(project: Path) -> None:
+    """Run the daemon in the foreground until SIGTERM or Ctrl-C."""
+    project = project.resolve()
+    sock = paths.socket_path(project)
+    if is_running(project):
+        raise SystemExit(f"adr daemon already running for {project}")
+    sock.parent.mkdir(parents=True, exist_ok=True)
+    adr_dir = paths.adr_dir(project)
+    adr_dir.mkdir(parents=True, exist_ok=True)
+    ignore = adr_dir / ".gitignore"
+    if not ignore.exists():
+        ignore.write_text("# ADR's local record and config; not for version control.\n*\n")
+    if sock.parent != paths.adr_dir(project):
+        sock.parent.chmod(0o700)  # shared /tmp fallback: keep other users out
+    sock.unlink(missing_ok=True)  # stale socket from a crashed daemon
+
+    watcher = ConfigWatcher(project)
+    runtime = open_runtime(project, watcher.config)
+    runtime.ingest_spool(paths.spool_path(project))
+    pid_file = paths.pid_path(project)
+    pid_file.write_text(str(os.getpid()))
+    # Bind the socket ourselves: uvicorn's own uds option chmods it to 0666.
+    listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        listener.bind(str(sock))
+        sock.chmod(0o600)
+        uvicorn.run(build_app(runtime, project, watcher), fd=listener.fileno(), log_level="warning")
+    finally:
+        listener.close()
+        pid_file.unlink(missing_ok=True)
+        sock.unlink(missing_ok=True)
+        runtime.store.close()
+
+
+def start(project: Path, wait_s: float = 5.0) -> bool:
+    """Start the daemon in the background if it isn't running. Returns True once
+    it answers /health."""
+    project = project.resolve()
+    if is_running(project):
+        return True
+    log = paths.log_path(project)
+    log.parent.mkdir(parents=True, exist_ok=True)
+    with log.open("ab") as log_f:
+        subprocess.Popen(
+            [sys.executable, "-m", "adr.cli", "serve", "--project", str(project)],
+            stdin=subprocess.DEVNULL,
+            stdout=log_f,
+            stderr=log_f,
+            start_new_session=True,
+        )
+    deadline = time.monotonic() + wait_s
+    while time.monotonic() < deadline:
+        if is_running(project):
+            return True
+        time.sleep(0.05)
+    return False
+
+
+def stop(project: Path, wait_s: float = 5.0) -> bool:
+    """Stop the daemon. Returns True if it is no longer running."""
+    project = project.resolve()
+    pid_file = paths.pid_path(project)
+    try:
+        pid = int(pid_file.read_text())
+    except (OSError, ValueError):
+        return not is_running(project)
+    try:
+        os.kill(pid, signal.SIGTERM)
+    except ProcessLookupError:
+        pid_file.unlink(missing_ok=True)
+        return True
+    deadline = time.monotonic() + wait_s
+    while time.monotonic() < deadline:
+        if not is_running(project):
+            return True
+        time.sleep(0.05)
+    return False

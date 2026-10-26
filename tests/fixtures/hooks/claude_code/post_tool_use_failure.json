@@ -1,0 +1,17 @@
+{
+  "session_id": "00fcc4c8-2bb4-4d0e-a48c-c02142325dd7",
+  "transcript_path": "/home/dev/.claude/projects/-home-dev-upload-service/00fcc4c8-2bb4-4d0e-a48c-c02142325dd7.jsonl",
+  "cwd": "/home/dev/upload-service",
+  "prompt_id": "8706ffe0-18b5-482b-85d6-f93bffa9a216",
+  "permission_mode": "acceptEdits",
+  "hook_event_name": "PostToolUseFailure",
+  "tool_name": "Bash",
+  "tool_input": {
+    "command": "pytest -q tests/test_upload.py",
+    "description": "Run the upload tests"
+  },
+  "tool_use_id": "toolu_01BashPytestUpload00003",
+  "error": "Exit code 1\nFAILED tests/test_upload.py::test_completes - AssertionError\n1 failed in 0.52s",
+  "is_interrupt": false,
+  "duration_ms": 2034
+}

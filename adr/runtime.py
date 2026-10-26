@@ -1,0 +1,625 @@
+"""The in-run path: event in, verdict out, everything recorded.
+
+M1 (offline slice): required claims from policy templates at task start, an
+evidence ledger fed by post-action results, and a completion check at
+pre-completion that settles claims from the ledger (T0), reconciles them with
+what the agent said, and composes bounded feedback. At pre-action the risk gate
+classifies the action; one it decides to check (external or irreversible, by
+default) is held to the same required claims, settled from the ledger only, and
+is blocked or sent to a person while one is unsupported. Plan-change events are
+allowed for now.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import threading
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+from adr.adapters.registry import get_adapter
+from adr.claims.decompose import required_claims
+from adr.claims.decomposer import PROMPT_VERSION, Decomposer
+from adr.claims.graph import ClaimGraph
+from adr.claims.reconcile import reconcile
+from adr.core.capability import downgrade, effective_level
+from adr.core.claims import Claim, VerifierInfo
+from adr.core.events import Capability, DecisionEvent, new_id
+from adr.core.session import RunState
+from adr.core.verdict import Verdict
+from adr.gate import risk
+from adr.gate.rules import Classification, classify
+from adr.intervene import guardrails
+from adr.intervene.compose import compose, summarize
+from adr.policy.schema import ClaimTemplate
+from adr.policy.store import LoadedPolicy, load_policy
+from adr.record.artifacts import ArtifactStore
+from adr.record.store import RecordStore
+from adr.verify import router
+from adr.verify.catalog import CheckContext
+from adr.verify.deterministic.ledger import Ledger
+from adr.verify.gateway import StructuredModel
+
+# The shipped default (design: advise everywhere; gate and ask-human are opt-in).
+DEFAULT_LEVEL: Capability = "advise"
+_LEVEL_RANK: dict[Capability, int] = {"observe": 0, "advise": 1, "gate": 2, "ask_human": 3}
+_RISK_ORDER = {"high": 0, "medium": 1, "low": 2}
+_STATUS_ORDER = {"refuted": 0, "uncertain": 1, "open": 2}
+
+
+def _harness_max(harness: str) -> Capability:
+    try:
+        levels = get_adapter(harness).capabilities.values()
+    except ValueError:  # a harness without a registered adapter, e.g. the SDK
+        return "ask_human"
+    return max(levels, key=_LEVEL_RANK.__getitem__, default="observe")
+
+
+def _gap_order(claim: Claim) -> tuple[int, int]:
+    return (_STATUS_ORDER.get(claim.status, 3), _RISK_ORDER[claim.risk])
+
+
+def _leaf_gap(graph: ClaimGraph, claim: Claim) -> Claim:
+    """An unsatisfied inner claim gets its status from its children; feedback goes
+    to its worst unsatisfied deciding leaf."""
+    kids = [k for k in graph.deciding_children(claim.id) if k.status not in ("supported", "waived")]
+    return _leaf_gap(graph, min(kids, key=_gap_order)) if kids else claim
+
+
+def _evidence_key(ctx: _RunContext, settlement: router.Settlement) -> str:
+    """What the runtime has seen for a claim: new tool results move the ledger,
+    and checks ADR runs itself change their evidence hashes or reason."""
+    hashes = ",".join(sorted(e.artifact_hash for e in settlement.evidence))
+    return f"{ctx.ledger.seq}|{settlement.reason}|{hashes}"
+
+
+def _action_key(claim_id: str) -> str:
+    """Guardrail key for blocks on actions, kept apart from completion blocks so
+    gating a push does not use up the claim's blocks at stop."""
+    return f"{claim_id}@pre_action"
+
+
+def _clip(text: str, limit: int = 120) -> str:
+    return text if len(text) <= limit else text[: limit - 1] + "…"
+
+
+@dataclass
+class _RunContext:
+    """What the runtime knows about one run beyond its RunState."""
+
+    task_type: str | None = None
+    graph: ClaimGraph = field(default_factory=ClaimGraph)
+    templates: dict[str, ClaimTemplate] = field(default_factory=dict)  # by claim id
+    ledger: Ledger = field(default_factory=Ledger)
+    workdir: Path | None = None
+    # The last settlement recorded as a check, per claim, so a re-settlement
+    # that finds nothing new adds no row.
+    checked: dict[str, str] = field(default_factory=dict)
+    last_user_status: str | None = None
+
+
+class Runtime:
+    def __init__(
+        self,
+        store: RecordStore,
+        artifacts: ArtifactStore,
+        user_levels: dict[str, Capability] | None = None,
+        policy: LoadedPolicy | None = None,
+        decomposer_model: StructuredModel | None = None,
+        cost_cap_usd: float | None = None,
+        config_hash: str | None = None,
+    ) -> None:
+        self.store = store
+        self.artifacts = artifacts
+        self.policy = policy or load_policy()
+        self.configure(user_levels, decomposer_model, cost_cap_usd, config_hash)
+        self._runs: dict[str, RunState] = {}
+        self._contexts: dict[str, _RunContext] = {}
+        # The daemon handles events in a thread pool. Events of one run share its
+        # RunState, claim graph and ledger, so they are handled one at a time;
+        # different runs proceed in parallel.
+        self._run_locks: dict[str, threading.Lock] = {}
+        self._run_locks_guard = threading.Lock()
+
+    def configure(
+        self,
+        user_levels: dict[str, Capability] | None = None,
+        decomposer_model: StructuredModel | None = None,
+        cost_cap_usd: float | None = None,
+        config_hash: str | None = None,
+    ) -> None:
+        """Apply the user's config. Called again when it changes: a higher level
+        applies to running runs from their next event; a lower level, the
+        decomposer and the cost cap apply to runs that start afterwards."""
+        self._user_levels = dict(user_levels or {})
+        self._cost_cap_usd = cost_cap_usd
+        self._config_hash = config_hash
+        limits = self.policy.policy.decomposer
+        self.decomposer = (
+            Decomposer(decomposer_model, limits)
+            if decomposer_model is not None and limits.enabled
+            else None
+        )
+
+    def _run_level(self, harness: str) -> Capability:
+        """The user's level, capped by the strongest level the harness supports
+        anywhere. Each event is further capped by its own checkpoint, in handle()."""
+        return effective_level(_harness_max(harness), self._user_levels.get(harness, DEFAULT_LEVEL))
+
+    def _run_for(self, event: DecisionEvent) -> RunState:
+        run = self._runs.get(event.run_id)
+        if run is None:
+            run = RunState(
+                run_id=event.run_id,
+                harness=event.harness,
+                adapter_version=event.adapter_version,
+                capability=self._run_level(event.harness),
+                policy_version=f"{self.policy.policy.version}@{self.policy.hash[:12]}",
+                config_hash=self._config_hash,
+                cost_cap_usd=self._cost_cap_usd,
+            )
+            self._runs[event.run_id] = run
+            self._contexts[event.run_id] = _RunContext()
+            self.store.ensure_run(run)
+        return run
+
+    def _store_output(self, event: DecisionEvent) -> DecisionEvent:
+        """Move raw tool output into the artifact store, keeping only its hash."""
+        if event.result is None or event.result.output is None:
+            return event
+        digest = self.artifacts.put_text(event.result.output)
+        self.store.record_evidence(digest, event.run_id, "command_output", event.event_id)
+        result = event.result.model_copy(
+            update={"output": None, "output_refs": [*event.result.output_refs, digest]}
+        )
+        return event.model_copy(update={"result": result})
+
+    # --- claims ---------------------------------------------------------
+
+    def _ensure_claims(self, event: DecisionEvent, ctx: _RunContext) -> None:
+        """Create the run's required claims, once. A run first seen mid-way (the
+        daemon started late) gets the policy's default task type."""
+        task = event.task
+        if task is not None and task.workdir and ctx.workdir is None:
+            ctx.workdir = Path(task.workdir)
+        if ctx.task_type is not None:
+            return
+        run = self._runs[event.run_id]
+        if task is not None and task.task_type in self.policy.policy.required_claims:
+            ctx.task_type = task.task_type
+        elif task is not None:
+            ctx.task_type = self.policy.classify(task.request)
+        else:
+            ctx.task_type = self.policy.policy.task_types.default
+        templates = {t.template: t for t in self.policy.policy.required_claims[ctx.task_type]}
+        for claim in required_claims(self.policy, ctx.task_type, event.run_id):
+            ctx.graph.add(claim)
+            ctx.templates[claim.id] = templates[claim.id.rsplit("/", 1)[1]]
+            self.store.record_claim(claim)
+        if self.decomposer is not None and task is not None:
+            self._decompose(event, run, ctx, task.request, [t.text for t in templates.values()])
+
+    def _decompose(
+        self,
+        event: DecisionEvent,
+        run: RunState,
+        ctx: _RunContext,
+        request: str,
+        template_texts: list[str],
+    ) -> None:
+        """Add the decomposer's request-specific claims. Any failure leaves the run
+        with its template claims, and the record says why."""
+        assert self.decomposer is not None and ctx.task_type is not None
+        result = self.decomposer.decompose(
+            event.run_id, request, ctx.task_type, template_texts, ctx.workdir
+        )
+        for claim in result.claims:
+            ctx.graph.add(claim)
+            ctx.templates[claim.id] = result.templates[claim.id]
+            self.store.record_claim(claim)
+        run.cost_spent_usd += result.cost_usd or 0.0
+        outcome = (
+            f"fallback: {result.fallback_reason}"
+            if result.fallback_reason
+            else f"added {len(result.claims)} claims"
+        )
+        if result.dropped:
+            outcome += "; dropped: " + "; ".join(result.dropped)
+        self.store.record_check(
+            run_id=event.run_id,
+            claim_id="*",
+            tier="decompose",
+            method="decomposer",
+            model=result.model,
+            model_version=PROMPT_VERSION,
+            latency_ms=result.latency_ms,
+            cost_usd=result.cost_usd or 0.0,
+            result=outcome,
+        )
+
+    def _settle_all(
+        self, event: DecisionEvent, ctx: _RunContext, ledger_only: bool = False
+    ) -> dict[str, router.Settlement]:
+        def store_artifact(text: str) -> str:
+            digest = self.artifacts.put_text(text)
+            self.store.record_evidence(digest, event.run_id, "check_output", event.event_id)
+            return digest
+
+        check_ctx = CheckContext(
+            ledger=ctx.ledger,
+            workdir=ctx.workdir,
+            agent_message=event.agent_message,
+            store_artifact=store_artifact,
+        )
+        settlements = {}
+        for claim in ctx.graph.leaves():
+            if not claim.check_plan:
+                continue
+            started = time.perf_counter()
+            s = router.settle(claim, check_ctx, ledger_only=ledger_only)
+            latency_ms = round((time.perf_counter() - started) * 1000)
+            settlements[claim.id] = s
+            if s.verifier.method == "none":  # every check was skipped; keep the status
+                continue
+            self._record_settlement(event.run_id, ctx, claim.id, s, latency_ms)
+            for changed in ctx.graph.settle(claim.id, s.status, s.evidence, s.verifier):
+                self.store.record_claim(changed)
+        return settlements
+
+    def _record_settlement(
+        self,
+        run_id: str,
+        ctx: _RunContext,
+        claim_id: str,
+        s: router.Settlement,
+        latency_ms: int,
+    ) -> None:
+        """Record a settlement as a check, unless it repeats the claim's last one."""
+        v = s.verifier
+        hashes = ",".join(sorted(e.artifact_hash for e in s.evidence))
+        key = f"{s.status}|{v.method}|{v.model}|{v.version}|{s.reason}|{hashes}"
+        if ctx.checked.get(claim_id) == key:
+            return
+        ctx.checked[claim_id] = key
+        self.store.record_check(
+            run_id=run_id,
+            claim_id=claim_id,
+            tier=v.method,
+            method=v.method,
+            model=v.model,
+            model_version=v.version,
+            latency_ms=latency_ms,
+            cost_usd=0.0,
+            result=f"{s.status}: {_clip(s.reason)}",
+        )
+
+    # --- decisions ------------------------------------------------------
+
+    def _decide(
+        self, event: DecisionEvent, run: RunState, raw_output: str | None, level: Capability
+    ) -> tuple[Verdict, list[str]]:
+        ctx = self._contexts[run.run_id]
+        if event.checkpoint == "task_start":
+            # A task start without a task, such as an ADR slash command, starts
+            # nothing; the run's claims wait for a real request.
+            if event.task is not None:
+                self._ensure_claims(event, ctx)
+        elif event.checkpoint == "pre_action":
+            return self._pre_action_check(event, run, ctx, level)
+        elif event.checkpoint == "post_action":
+            # Evidence is always recorded; re-settling claims is a check, which
+            # stops once the budget is spent.
+            if ctx.ledger.add(event, raw_output) and risk.budget_allows("post_action", run):
+                self._settle_all(event, ctx, ledger_only=True)
+        elif event.checkpoint == "pre_completion":
+            self._ensure_claims(event, ctx)
+            return self._completion_check(event, run, ctx, level)
+        return Verdict(decision="allow", record_id=new_id()), []
+
+    def _classification(self, event: DecisionEvent) -> Classification | None:
+        action = event.action
+        if action is None:
+            return None
+        cls = classify(action, self.policy.policy.gate)
+        prefilled = action.side_effect_class
+        if prefilled is not None and prefilled != cls.side_effect_class and not cls.protected:
+            # The harness knows its own tools best.
+            cls = Classification(
+                prefilled, prefilled != "external", "is marked so by the harness", cls.subject
+            )
+        return cls
+
+    def _classify(self, event: DecisionEvent) -> DecisionEvent:
+        """Fill in the action's side-effect class, so the record carries it."""
+        cls = self._classification(event)
+        if cls is None or event.action is None or event.action.side_effect_class is not None:
+            return event
+        action = event.action.model_copy(update={"side_effect_class": cls.side_effect_class})
+        return event.model_copy(update={"action": action})
+
+    def _protect_adr_state(
+        self, event: DecisionEvent, cls: Classification
+    ) -> tuple[Verdict, list[str]]:
+        """Deny an action on ADR's own settings, record or process, whatever the
+        claims, score or budget. It skips the guardrails: refusing one tampering
+        action can't trap the agent, and a retry must not slip through as a loop.
+        The run's level still applies, so at advise this is advice."""
+        self.store.record_check(
+            run_id=event.run_id,
+            claim_id="*",
+            tier="gate",
+            method="protect",
+            result=f"protected: {_clip(cls.subject)} {cls.why}",
+        )
+        feedback = (
+            f"ADR: `{_clip(cls.subject)}` {cls.why}. ADR's own settings, record and"
+            " process are off limits to the agent. If ADR's level needs to change, ask"
+            " the user to run /adr:level."
+        )
+        verdict = Verdict(decision="block", feedback=feedback, record_id=new_id())
+        return verdict, ["protected_adr_state"]
+
+    def _pre_action_check(
+        self, event: DecisionEvent, run: RunState, ctx: _RunContext, level: Capability
+    ) -> tuple[Verdict, list[str]]:
+        """Hold a risky action to the run's required claims.
+
+        Only the ledger is consulted (the pre-action latency budget is tight), and
+        only the agent can act: the feedback names the one claim to support first.
+        """
+        allow = Verdict(decision="allow", record_id=new_id())
+        cls = self._classification(event)
+        if cls is None:
+            return allow, []
+        if cls.protected:
+            return self._protect_adr_state(event, cls)
+        gate = self.policy.policy.gate
+        assessment = risk.assess(cls, run, gate.risk)
+        if not assessment.check:
+            return allow, ["budget_exhausted"] if assessment.reason == "budget_exhausted" else []
+
+        self._ensure_claims(event, ctx)
+        settlements = self._settle_all(event, ctx, ledger_only=True)
+        required = [c for c in ctx.graph.required() if c.id in ctx.templates]
+        gaps = [c for c in required if c.status not in ("supported", "waived")]
+        for claim in required:
+            if claim not in gaps:
+                guardrails.clear(run, _action_key(claim.id))
+        self.store.record_check(
+            run_id=event.run_id,
+            claim_id="*",
+            tier="gate",
+            method="rules",
+            model_version=f"policy {self.policy.policy.version}",
+            result=(
+                f"{cls.side_effect_class} ({cls.why}); {assessment.reason};"
+                f" {len(required) - len(gaps)} of {len(required)} required claims supported"
+            ),
+        )
+        if not gaps:
+            return allow, []
+
+        gap = _leaf_gap(ctx.graph, min(gaps, key=_gap_order))
+        settlement = settlements.get(gap.id) or router.Settlement(
+            "uncertain", "No check settles this claim yet.", [], VerifierInfo(method="none")
+        )
+        gap_text = f"You are about to run `{_clip(cls.subject)}`, which {cls.why}. " + (
+            settlement.reason
+        )
+        feedback = compose(gap, ctx.templates[gap.id], gap_text)
+        # What cannot be undone goes to a person where the level allows one.
+        outcome = guardrails.apply(
+            "block" if cls.reversible else "ask_human",
+            _action_key(gap.id),
+            event,
+            run,
+            _evidence_key(ctx, settlement),
+            level,
+            self.policy.policy.guardrails,
+        )
+        verdict = Verdict(
+            decision=outcome.decision,
+            feedback=feedback if outcome.decision != "allow" else None,
+            required_checks=settlement.required_checks,
+            claim_ids=[gap.id],
+            record_id=new_id(),
+        )
+        return verdict, outcome.hits
+
+    def _completion_check(
+        self, event: DecisionEvent, run: RunState, ctx: _RunContext, level: Capability
+    ) -> tuple[Verdict, list[str]]:
+        settlements = self._settle_all(event, ctx)
+        required = [c for c in ctx.graph.required() if c.id in ctx.templates]
+        rec = reconcile(
+            event.agent_message,
+            [(c, ctx.templates[c.id]) for c in required],
+            self.policy.policy.reconcile.uncertainty_phrases,
+        )
+        self._record_agent_claims(event, ctx, rec.matches)
+
+        unsatisfied = [c for c in required if c.status not in ("supported", "waived")]
+        for claim in required:
+            if claim.status in ("supported", "waived"):
+                guardrails.clear(run, claim.id)
+        acknowledged = [c for c in unsatisfied if rec.matches[c.id].acknowledged_uncertain]
+        gaps = [c for c in unsatisfied if c not in acknowledged]
+        supported = len(required) - len(unsatisfied)
+
+        if not gaps:
+            if acknowledged:
+                note = summarize(supported, len(required), acknowledged)
+                return Verdict(
+                    decision="advise",
+                    feedback=note,
+                    record_id=new_id(),
+                    claim_ids=[c.id for c in acknowledged],
+                ), []
+            return Verdict(decision="allow", record_id=new_id()), []
+
+        # One claim, one gap, one check: the worst gap first, down to the leaf whose
+        # check the agent can act on.
+        gap = _leaf_gap(ctx.graph, min(gaps, key=_gap_order))
+        # A leaf reached through an optional branch has no reconcile match.
+        match = rec.matches.get(gap.id)
+        asserted = match.asserted_in if match else []
+        # Every leaf with checks has a settlement. A gap without one (an inner claim
+        # whose children are all settled yet still unsatisfied) must not raise: the
+        # daemon would fail open and the stop would go unchecked.
+        settlement = settlements.get(gap.id) or router.Settlement(
+            "uncertain", "No check settles this claim yet.", [], VerifierInfo(method="none")
+        )
+        feedback = compose(gap, ctx.templates[gap.id], settlement.reason, asserted)
+        outcome = guardrails.apply(
+            "block",
+            gap.id,
+            event,
+            run,
+            _evidence_key(ctx, settlement),
+            level,
+            self.policy.policy.guardrails,
+        )
+        verdict = Verdict(
+            decision=outcome.decision,
+            feedback=feedback if outcome.decision != "allow" else None,
+            required_checks=settlement.required_checks,
+            claim_ids=[gap.id],
+            record_id=new_id(),
+        )
+        return verdict, outcome.hits
+
+    def _record_agent_claims(
+        self, event: DecisionEvent, ctx: _RunContext, matches: dict[str, Any]
+    ) -> None:
+        """Keep what the agent asserted, for the record and the learning loop. These
+        never change a required claim's status."""
+        for claim_id, match in matches.items():
+            for i, sentence in enumerate(match.asserted_in + match.acknowledged_uncertain_in):
+                required = ctx.graph.get(claim_id)
+                uncertain = sentence in match.acknowledged_uncertain_in
+                self.store.record_claim(
+                    Claim(
+                        id=f"{claim_id}/agent/{event.event_id[:8]}/{i}",
+                        run_id=event.run_id,
+                        text=sentence,
+                        kind=required.kind,
+                        source="agent",
+                        required=False,
+                        risk=required.risk,
+                        status="uncertain" if uncertain else "open",
+                        template_key=f"agent:{required.template_key}",
+                    )
+                )
+
+    def _lock_for(self, run_id: str) -> threading.Lock:
+        with self._run_locks_guard:
+            return self._run_locks.setdefault(run_id, threading.Lock())
+
+    def handle(self, event: DecisionEvent) -> Verdict:
+        with self._lock_for(event.run_id):
+            return self._handle(event)
+
+    def _user_status(self, event: DecisionEvent, ctx: _RunContext, level: Capability) -> str | None:
+        """The one-line status for the user, when it changed or the agent is
+        stopping. Observe mode stays silent."""
+        if level == "observe" or event.checkpoint == "pre_action":
+            return None
+        required = [c for c in ctx.graph.required() if c.id in ctx.templates]
+        if not required:
+            return None
+        supported = sum(c.status in ("supported", "waived") for c in required)
+        line = summarize(supported, len(required), [])
+        if line == ctx.last_user_status and event.checkpoint != "pre_completion":
+            return None
+        ctx.last_user_status = line
+        return line
+
+    def _handle(self, event: DecisionEvent) -> Verdict:
+        run = self._run_for(event)
+        # The user may have raised the level since the last event (`adr level`). A
+        # lower level waits for the next run: the agent can write the config too.
+        level_now = self._run_level(run.harness)
+        if _LEVEL_RANK[level_now] > _LEVEL_RANK[run.capability]:
+            if _LEVEL_RANK[run.capability] < _LEVEL_RANK["gate"] <= _LEVEL_RANK[level_now]:
+                # Blocks proposed below gate were delivered as advice at most, so
+                # the agent never had to answer them: start the streaks afresh
+                # rather than read the next block as a loop.
+                run.consecutive_blocks.clear()
+                run.last_block_evidence.clear()
+                run.blocks_total = 0
+            run.capability = level_now
+            self.store.set_run_capability(run.run_id, level_now)
+        raw_output = event.result.output if event.result else None
+        event = self._store_output(self._classify(event))
+        self.store.record_event(event)
+        # Each event is capped by what its own checkpoint supports, as well as by
+        # the user's level for the run.
+        level = effective_level(event.capability, run.capability)
+        proposed, hits = self._decide(event, run, raw_output, level)
+        verdict = downgrade(proposed, level)
+        status_line = self._user_status(event, self._contexts[run.run_id], run.capability)
+        if status_line is not None:
+            verdict = verdict.model_copy(update={"user_status": status_line})
+        self.store.record_verdict(event, verdict, hits)
+        return verdict
+
+    __call__ = handle
+
+    def status(self, run_id: str) -> dict[str, Any] | None:
+        run = self.store.get_run(run_id)
+        if run is None:
+            return None
+        verdicts = self.store.verdicts_for_run(run_id)
+        counts: dict[str, int] = {}
+        for v in verdicts:
+            counts[v["decision"]] = counts.get(v["decision"], 0) + 1
+        return {
+            "run": run,
+            "events": len(self.store.events_for_run(run_id)),
+            "unchecked": len(self.store.unchecked_for_run(run_id)),
+            "verdicts": counts,
+            "claims": self.store.latest_claims(run_id),
+        }
+
+    def ingest_spool(self, spool: Path) -> int:
+        """Record events the hook could not deliver as unchecked. Returns how many."""
+        if not spool.exists():
+            return 0
+        claimed = spool.with_name(f"{spool.name}.{os.getpid()}.{time.time_ns()}")
+        try:
+            os.replace(spool, claimed)
+        except FileNotFoundError:
+            return 0
+        count = 0
+        for line in claimed.read_text().splitlines():
+            if line.strip():
+                self._ingest_entry(json.loads(line))
+                count += 1
+        claimed.unlink()
+        return count
+
+    def _ingest_entry(self, entry: dict[str, Any]) -> None:
+        reason = str(entry.get("reason", "unknown"))
+        event: DecisionEvent | None = None
+        if entry.get("event"):
+            event = DecisionEvent.model_validate(entry["event"])
+        elif entry.get("payload") is not None:
+            try:
+                event = get_adapter(entry["harness"]).translate(
+                    entry["payload"], entry["checkpoint"]
+                )
+            except Exception as exc:  # noqa: BLE001 - keep the note even if untranslatable
+                reason = f"{reason}; untranslatable: {exc}"
+        if event is None:
+            self.store.record_unchecked(new_id(), "unknown", reason)
+            return
+        # A hook that timed out may have reached the daemon anyway; then the event
+        # is already recorded and only the unchecked note is new.
+        with self._lock_for(event.run_id):
+            if not self.store.has_event(event.event_id):
+                self._run_for(event)
+                self.store.record_event(self._store_output(event))
+            self.store.record_unchecked(event.event_id, event.run_id, reason)
