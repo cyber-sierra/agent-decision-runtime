@@ -8,6 +8,11 @@ takes the most severe class. Commands hidden inside ``bash -c``, ``eval``,
 This is a best-effort reading of the command line, not a sandbox: a script can do
 anything. Unknown commands default to local writes, and anything that cannot be
 parsed counts as external, so the gate errs towards checking.
+
+ADR's own state is protected, in code rather than policy so no policy version can
+drop it: changing ADR's settings (``adr level``, ``adr setup``), stopping it, or
+writing anything under ``.adr/`` is marked ``protected``. Reading that state is
+not. An agent that could lower its own level could stop unchecked.
 """
 
 from __future__ import annotations
@@ -34,6 +39,14 @@ _XARGS_ARG_FLAGS = {"-I", "-n", "-P", "-L", "-d", "-s", "-E", "-a"}
 _ASSIGNMENT = re.compile(r"\A[A-Za-z_][A-Za-z0-9_]*=")
 _SUBSTITUTION = re.compile(r"\$\(([^()]*)\)|`([^`]*)`")
 _HEREDOC = re.compile(r"<<-?\s*(['\"]?)([A-Za-z_][A-Za-z0-9_]*)\1")
+# A path segment named .adr (the project's ADR directory), anywhere in a word or a
+# command: `.adr/adr.yaml`, `/repo/.adr`, `--config=./.adr/x`; not `.adr-notes.md`.
+_ADR_PATH = re.compile(r"(?:^|[\s/'\"=:(])\.adr(?:/|$|[\s'\")])")
+_ADR_STATE_SUBCOMMANDS = {"level", "setup", "stop"}
+_PROCESS_KILLERS = {"pkill", "killall"}
+_RUNNERS = {"uv", "poetry", "pipx", "hatch", "pdm"}  # `uv run adr ...`
+_ADR_STATE_TOKEN = "__adr_state__"  # stands in for a $(...) that reads .adr
+_FILE_ARGS = ("file_path", "path", "notebook_path")
 
 
 @dataclass(frozen=True)
@@ -42,10 +55,23 @@ class Classification:
     reversible: bool
     why: str  # what makes it this class: "pushes to a remote"
     subject: str  # the command or tool, quoted in feedback
+    protected: bool = False  # changes ADR's own settings, record or process
 
     @property
-    def severity(self) -> tuple[int, int]:
-        return (_SEVERITY[self.side_effect_class], 0 if self.reversible else 1)
+    def severity(self) -> tuple[int, int, int]:
+        return (
+            _SEVERITY[self.side_effect_class],
+            0 if self.reversible else 1,
+            1 if self.protected else 0,
+        )
+
+
+def _protected(why: str, subject: str) -> Classification:
+    return Classification("external", False, why, subject, protected=True)
+
+
+def touches_adr_state(text: str) -> bool:
+    return bool(_ADR_PATH.search(text))
 
 
 def _worst(items: list[Classification], default: Classification) -> Classification:
@@ -58,12 +84,14 @@ def classify(action: Action, gate: GatePolicy) -> Classification:
         command = action.args.get("command")
         return classify_command(command if isinstance(command, str) else "", gate)
     found: list[Classification] = []
-    for cls in ("read_only", "local_write", "external"):
-        if _matches_tool(tool, getattr(gate.tools, cls)):
-            found.append(_tool_class(tool, cls))
-    if found:
-        return _worst(found, found[0])
-    return _tool_class(tool, gate.tools.unknown, unknown=True)
+    for name in ("read_only", "local_write", "external"):
+        if _matches_tool(tool, getattr(gate.tools, name)):
+            found.append(_tool_class(tool, name))
+    cls = _worst(found, found[0]) if found else _tool_class(tool, gate.tools.unknown, True)
+    paths = [*action.target_paths, *(str(action.args[k]) for k in _FILE_ARGS if k in action.args)]
+    if cls.side_effect_class != "read_only" and any(touches_adr_state(p) for p in paths):
+        return _protected("changes ADR's own config or record", tool)
+    return cls
 
 
 def _matches_tool(tool: str, patterns: list[str]) -> bool:
@@ -95,17 +123,25 @@ def classify_command(command: str, gate: GatePolicy, _depth: int = 0) -> Classif
     text, heredocs = _strip_heredocs(command)
     for inner in heredocs:
         found.append(classify_command(inner, gate, _depth + 1))
-    for match in _SUBSTITUTION.finditer(text):
-        found.append(classify_command(match.group(1) or match.group(2) or "", gate, _depth + 1))
+
+    def substitute(match: re.Match[str]) -> str:
+        inner = match.group(1) or match.group(2) or ""
+        found.append(classify_command(inner, gate, _depth + 1))
+        # Keep whether the substitution reads ADR's state, as in `kill $(cat .adr/daemon.pid)`.
+        return f" {_ADR_STATE_TOKEN} " if touches_adr_state(inner) else " __subst__ "
+
+    text = _SUBSTITUTION.sub(substitute, text)
     try:
         segments = _segments(text)
     except ValueError:
         cls = gate.commands.unparsable
         return Classification(cls, cls != "external", "could not be parsed", subject)
-    for argv, writes_file in segments:
-        found.append(_classify_simple(argv, writes_file, gate, _depth))
+    for argv, targets in segments:
+        found.append(_classify_simple(argv, targets, gate, _depth))
     worst = _worst(found, Classification("read_only", True, "only reads", subject))
-    return Classification(worst.side_effect_class, worst.reversible, worst.why, subject)
+    return Classification(
+        worst.side_effect_class, worst.reversible, worst.why, subject, worst.protected
+    )
 
 
 def _strip_heredocs(command: str) -> tuple[str, list[str]]:
@@ -136,34 +172,34 @@ def _strip_heredocs(command: str) -> tuple[str, list[str]]:
     return "\n".join(kept), to_shell
 
 
-def _segments(text: str) -> list[tuple[list[str], bool]]:
-    """Simple commands as argv lists, each with whether it redirects into a file."""
+def _segments(text: str) -> list[tuple[list[str], list[str]]]:
+    """Simple commands as argv lists, each with the files it redirects into."""
     lexer = shlex.shlex(text.replace("\n", " ; "), posix=True, punctuation_chars=";&|<>()")
     lexer.whitespace_split = True
     lexer.commenters = ""
     tokens = list(lexer)
-    segments: list[tuple[list[str], bool]] = []
+    segments: list[tuple[list[str], list[str]]] = []
     argv: list[str] = []
-    writes = False
+    targets: list[str] = []
     i = 0
     while i < len(tokens):
         tok = tokens[i]
         if tok in _SEPARATORS:
-            if argv:
-                segments.append((argv, writes))
-            argv, writes = [], False
+            if argv or targets:
+                segments.append((argv, targets))
+            argv, targets = [], []
         elif tok in _REDIRECTS:
             target = tokens[i + 1] if i + 1 < len(tokens) else ""
             if target != "/dev/null":
-                writes = True
+                targets.append(target)
             i += 1
         elif tok in ("<", "<&", ">&", "<>"):
             i += 1  # input redirect or fd duplication; its operand is not an arg
         elif tok not in ("{", "}"):
             argv.append(tok)
         i += 1
-    if argv:
-        segments.append((argv, writes))
+    if argv or targets:
+        segments.append((argv, targets))
     return segments
 
 
@@ -175,6 +211,8 @@ def _unwrap(argv: list[str]) -> list[str]:
             argv = argv[1:]
         elif head == "command" and argv[1:2] in (["-v"], ["-V"]):
             break  # a lookup, not a run
+        elif head in _RUNNERS and argv[1:2] == ["run"]:
+            argv = argv[2:]
         elif head in _WRAPPERS or head == "xargs":
             arg_flags = _XARGS_ARG_FLAGS if head == "xargs" else _WRAPPER_ARG_FLAGS
             rest = argv[1:]
@@ -205,9 +243,26 @@ def _strip_git_globals(argv: list[str]) -> list[str]:
 
 
 def _classify_simple(
-    argv: list[str], writes_file: bool, gate: GatePolicy, depth: int
+    argv: list[str], targets: list[str], gate: GatePolicy, depth: int
 ) -> Classification:
     argv = _unwrap(argv)
+    cls = _classify_plain(argv, bool(targets), gate, depth)
+    if cls.protected or not argv:
+        return cls
+    head, line = argv[0].rsplit("/", 1)[-1], " ".join(argv)
+    if head == "adr" and argv[1:2] and argv[1] in _ADR_STATE_SUBCOMMANDS:
+        return _protected("changes ADR's own settings or stops it", line)
+    if head in _PROCESS_KILLERS and any(re.search(r"\badr\b", a) for a in argv[1:]):
+        return _protected("stops ADR", line)
+    touched = any(a == _ADR_STATE_TOKEN or touches_adr_state(a) for a in [*argv[1:], *targets])
+    if touched and cls.side_effect_class != "read_only":
+        return _protected("changes ADR's own config or record", line)
+    return cls
+
+
+def _classify_plain(
+    argv: list[str], writes_file: bool, gate: GatePolicy, depth: int
+) -> Classification:
     if not argv:
         if writes_file:
             return Classification("local_write", True, "writes a file", "")

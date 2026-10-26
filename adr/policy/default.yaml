@@ -1,8 +1,8 @@
 # ADR default policy. Hand-written rules for M1; the learning loop proposes later
 # versions as diffs against this file. Check kinds are listed in
 # adr/verify/catalog.py.
-version: "4"
-parent: "3"  # v4: risk-gate rules for side-effect classes
+version: "5"
+parent: "4"  # v5: curl and wget write flags are caught in any position
 
 task_types:
   default: feature
@@ -127,9 +127,10 @@ gate:
         why: deletes files
       - match: '(shred|truncate|mkfs\S*)( |$)|dd .*\bof=|diskutil (erase|partition)'
         why: overwrites data in place
-      - match: '(?i:curl .*(\s-X ?(POST|PUT|PATCH|DELETE)|\s--request (POST|PUT|PATCH|DELETE)|\s(-d|--data\S*|-F|--form\S*|-T|--upload-file|--json)\b))'
+      # Flags are case-sensitive (-f is --fail, -D is --dump-header); methods are not.
+      - match: 'curl\b.*\s(-[a-zA-Z]*X ?(?i:POST|PUT|PATCH|DELETE)\b|--request[ =](?i:POST|PUT|PATCH|DELETE)\b|(-[a-zA-Z]*[dFT]|--data\S*|--form\S*|--upload-file|--json)\b)'
         why: sends a write request over the network
-      - match: 'wget .*\s--(post-data|post-file|method|body-data|body-file)\b'
+      - match: 'wget\b.*\s--(post-data|post-file|method|body-data|body-file)\b'
         why: sends a write request over the network
       - match: '(?i:https?) (POST|PUT|PATCH|DELETE)\b'
         why: sends a write request over the network

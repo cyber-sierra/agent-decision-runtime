@@ -199,3 +199,54 @@ def test_replayed_push_would_have_been_stopped(runtime: Runtime) -> None:
     assert (push.verdict.decision, push.verdict.downgraded_from) == ("allow", "ask_human")
     edit = [st for st in steps if st.event.checkpoint == "pre_action"][0]
     assert edit.verdict.downgraded_from is None
+
+
+def test_lowering_the_level_is_blocked_even_when_claims_hold(runtime: Runtime) -> None:
+    """Regression: `adr level observe` was a local write, so at gate the agent could
+    switch ADR off and then stop unchecked."""
+    s = Session(runtime)
+    s.prove()
+    v = s.pre("Bash", command="adr level observe")
+    assert v.decision == "block"
+    assert "ADR's own" in (v.feedback or "") and "/adr:level" in (v.feedback or "")
+    # Not a claim gap, so the loop guard doesn't apply: a retry is blocked too.
+    assert s.pre("Bash", command="adr level observe").decision == "block"
+    hits = [json.loads(r["guardrail_hits_json"]) for r in runtime.store.verdicts_for_run("s1")]
+    assert hits.count(["protected_adr_state"]) == 2
+
+
+def test_editing_adr_config_is_blocked(runtime: Runtime) -> None:
+    s = Session(runtime)
+    v = s.send(
+        {
+            "checkpoint": "pre_action",
+            "action": {
+                "tool": "Edit",
+                "args": {"file_path": "/r/.adr/adr.yaml"},
+                "target_paths": ["/r/.adr/adr.yaml"],
+            },
+        }
+    )
+    assert v.decision == "block"
+
+
+def test_protection_follows_the_level(runtime: Runtime) -> None:
+    """At advise ADR can't deny anything; the attempt is advised and recorded."""
+    s = Session(runtime, level="advise")
+    v = s.pre("Bash", command="rm .adr/record.sqlite")
+    assert (v.decision, v.downgraded_from) == ("advise", "block")
+
+
+def test_harness_prefill_does_not_unprotect(runtime: Runtime) -> None:
+    s = Session(runtime)
+    v = s.send(
+        {
+            "checkpoint": "pre_action",
+            "action": {
+                "tool": "Bash",
+                "args": {"command": "adr stop"},
+                "side_effect_class": "local_write",
+            },
+        }
+    )
+    assert v.decision == "block"

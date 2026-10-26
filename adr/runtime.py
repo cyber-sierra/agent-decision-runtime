@@ -292,7 +292,7 @@ class Runtime:
             return None
         cls = classify(action, self.policy.policy.gate)
         prefilled = action.side_effect_class
-        if prefilled is not None and prefilled != cls.side_effect_class:
+        if prefilled is not None and prefilled != cls.side_effect_class and not cls.protected:
             # The harness knows its own tools best.
             cls = Classification(
                 prefilled, prefilled != "external", "is marked so by the harness", cls.subject
@@ -307,6 +307,28 @@ class Runtime:
         action = event.action.model_copy(update={"side_effect_class": cls.side_effect_class})
         return event.model_copy(update={"action": action})
 
+    def _protect_adr_state(
+        self, event: DecisionEvent, cls: Classification
+    ) -> tuple[Verdict, list[str]]:
+        """Deny an action on ADR's own settings, record or process, whatever the
+        claims, score or budget. It skips the guardrails: refusing one tampering
+        action can't trap the agent, and a retry must not slip through as a loop.
+        The run's level still applies, so at advise this is advice."""
+        self.store.record_check(
+            run_id=event.run_id,
+            claim_id="*",
+            tier="gate",
+            method="protect",
+            result=f"protected: {_clip(cls.subject)} {cls.why}",
+        )
+        feedback = (
+            f"ADR: `{_clip(cls.subject)}` {cls.why}. ADR's own settings, record and"
+            " process are off limits to the agent. If ADR's level needs to change, ask"
+            " the user to run /adr:level."
+        )
+        verdict = Verdict(decision="block", feedback=feedback, record_id=new_id())
+        return verdict, ["protected_adr_state"]
+
     def _pre_action_check(
         self, event: DecisionEvent, run: RunState, ctx: _RunContext, level: Capability
     ) -> tuple[Verdict, list[str]]:
@@ -319,6 +341,8 @@ class Runtime:
         cls = self._classification(event)
         if cls is None:
             return allow, []
+        if cls.protected:
+            return self._protect_adr_state(event, cls)
         gate = self.policy.policy.gate
         assessment = risk.assess(cls, run, gate.risk)
         if not assessment.check:
