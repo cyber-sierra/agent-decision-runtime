@@ -138,3 +138,19 @@ def test_cli_report(project: Path, capsys: pytest.CaptureFixture[str]) -> None:
 
     assert main(["report", "nope", "--project", str(project)]) == 1
     assert "nothing for session nope" in capsys.readouterr().err
+
+
+def test_cli_report_finds_the_project_from_a_subfolder(
+    project: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The plugin runs `adr report` with no --project, from wherever the session's
+    shell is; the record lives in CLAUDE_PROJECT_DIR, as for the other commands."""
+    path = FIXTURES / "trajectories" / "push_without_verification.jsonl"
+    assert main(["replay", str(path), "--project", str(project)]) == 0
+    (project / "app").mkdir()
+    monkeypatch.chdir(project / "app")
+    monkeypatch.setenv("CLAUDE_PROJECT_DIR", str(project))
+    monkeypatch.delenv("ADR_PROJECT_DIR", raising=False)
+    capsys.readouterr()
+    assert main(["report"]) == 0
+    assert capsys.readouterr().out.startswith("# ADR run `replay-")

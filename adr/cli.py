@@ -170,10 +170,10 @@ def cmd_replay(args: argparse.Namespace) -> int:
 
 
 def cmd_report(args: argparse.Namespace) -> int:
-    from adr.record.report import RunNotFound, render_report
+    from adr.record.report import render_report
     from adr.record.store import RecordStore
 
-    db = paths.db_path(Path(args.project).resolve())
+    db = paths.db_path(_project_from(args.project, {}).resolve())
     if not db.exists():
         print(f"adr: no decision record at {db}", file=sys.stderr)
         return 1
@@ -183,11 +183,7 @@ def cmd_report(args: argparse.Namespace) -> int:
         if run_id is None:
             print(f"adr: {message}", file=sys.stderr)
             return 1
-        try:
-            report = render_report(store, run_id)
-        except RunNotFound:
-            print(f"adr: no run {run_id!r} in {db}", file=sys.stderr)
-            return 1
+        report = render_report(store, run_id)
     finally:
         store.close()
     if args.output:
@@ -541,7 +537,7 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("report", help="render one run from the decision record as Markdown")
     p.add_argument("run_id", nargs="?", help="run to report (default: the latest run)")
     p.add_argument("-o", "--output", help="write the report to this file instead of stdout")
-    with_project(p)
+    with_project(p, default=None)
     p.set_defaults(func=cmd_report)
 
     p = sub.add_parser("eval", help="run benchmark tasks with ADR off, at advise and at gate")
