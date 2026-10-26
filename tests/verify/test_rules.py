@@ -142,3 +142,23 @@ def test_a_renamed_test_does_not_still_fail() -> None:
     new = ("test", "pytest -v", "t.py::test_new PASSED\n1 passed in 0.1s", "0")
     r = rules.test_failed_then_passed(_ledger(old, EDIT, new))
     assert r.status != "refuted" and "test_old" not in r.reason
+
+
+def test_stash_check_in_one_call_is_supported() -> None:
+    """Fix stashed: the test fails; restored: it passes. One call, one output."""
+    check = (
+        "test",
+        "git stash -q -- app && pytest -q; git stash pop -q && pytest -q",
+        "FAILED t.py::test_t - boom\n1 failed, 1 passed in 0.1s\n..\n2 passed in 0.1s",
+        "0",
+    )
+    ledger = _ledger(EDIT, check)
+    assert rules.test_failed_then_passed(ledger).status == "supported"
+    assert rules.suite_passes_after_last_change(ledger).status == "supported"
+
+
+def test_a_heredoc_body_is_not_a_command() -> None:
+    """`x > 0` inside a heredoc script is not a redirect that changes files."""
+    command = "pytest -q\npython3 - <<'EOF'\nassert 1 > 0\nEOF"
+    script = ("test", command, "..\n2 passed in 0.1s", "0")
+    assert rules.suite_passes_after_last_change(_ledger(EDIT, script)).status == "supported"

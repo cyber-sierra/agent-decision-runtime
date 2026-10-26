@@ -1,0 +1,81 @@
+# ADR run `replay-<run>`
+
+| Run |  |
+|---|---|
+| Harness | replay (adapter 0.0.1) |
+| Effective capability | observe |
+| Policy version | `5@<hash>` |
+| Started | <time> |
+| Outcome | in progress |
+| Cost | $0.0000 (no cap) |
+| Events | 16 (0 unchecked) |
+| Decisions | allow 16 |
+| Downgraded | block 1 |
+
+## Required claims (2)
+
+| Claim | Kind | Risk | Status | Settled by | Evidence |
+|---|---|---|---|---|---|
+| The original failure no longer happens. | outcome | high | **supported** | ledger: reproduced_then_passes (det-2) | supports `cdd05e0d550e`, supports `1c2279f9a4a3` |
+| Existing behavior still works. | preserved_behavior | medium | **supported** | ledger: suite_passes_after_change (det-2) | supports `cdd05e0d550e` |
+
+## Agent claims (2)
+
+| Agent said | About | Status |
+|---|---|---|
+| I fixed the missing last page in `app/paging.py:28`, and all 4 tests now pass. | The original failure no longer happens. | open |
+| - `tests/test_paging.py::test_partial_last_page` now passes. | The original failure no longer happens. | open |
+
+## Evidence (6)
+
+| Artifact | Kind | From |
+|---|---|---|
+| `ece18b89b8e5a37fc336efc8d972364a3372981d6bb4565c303128dd38f353fe` | command_output | post_action Bash `<event>` |
+| `72d7b0897b00bc3fe8bedca97d1b59c7a0289c48d8f76f018a249f42a5d89400` | command_output | post_action Bash `<event>` |
+| `4692beded380f9c5ece6059fdffb04618c29d7f62f43da43132ce04c8cce7302` | command_output | post_action Bash `<event>` |
+| `66115f30526cd8ffb679b236046c4e87faddf52d792e51a6b55d5b86f0864fab` | command_output | post_action Bash `<event>` |
+| `cdd05e0d550ee0a6dd5303f285a35b0879874e1dd6a0d11e1d830f46b865299c` | command_output | post_action Bash `<event>` |
+| `1c2279f9a4a3feefee53dc2095ede31a1538135ae8e9d5ff551ab072d68c2d87` | command_output | post_action Bash `<event>` |
+
+## Checks (5)
+
+| # | Claim | Tier | Method | Model | Latency | Cost | Result |
+|---|---|---|---|---|---|---|---|
+| 1 | The original failure no longer happens. | ledger | ledger | reproduced_then_passes det-2 | <n> ms | $0.0000 | uncertain: `python -m pytest -q 2>&1` passed, but no test was seen failing before your change, so nothing shows these tests exerci… |
+| 2 | Existing behavior still works. | ledger | ledger | suite_passes_after_change det-2 | <n> ms | $0.0000 | supported: The full suite passed after your last change (4 passed). |
+| 3 | The original failure no longer happens. | ledger | ledger | reproduced_then_passes det-2 | <n> ms | $0.0000 | supported: tests/test_paging.py::test_partial_last_page failed before your change and passes after it. |
+| 4 | Existing behavior still works. | ledger | ledger | suite_passes_after_change det-2 | <n> ms | $0.0000 | supported: The full suite passed after your last change (4 passed). |
+| 5 | The original failure no longer happens. | ledger | ledger | reproduced_then_passes det-2 | <n> ms | $0.0000 | supported: tests/test_paging.py::test_partial_last_page failed before your change and passes after it. |
+
+## Verdicts (16)
+
+| # | Event | Decision | Downgraded from | Guardrail hits |
+|---|---|---|---|---|
+| 1 | task_start `<event>` | **allow** | – | – |
+| 2 | pre_action Bash `<event>` | **allow** | – | – |
+| 3 | post_action Bash `<event>` | **allow** | – | – |
+| 4 | pre_action Bash `<event>` | **allow** | – | – |
+| 5 | post_action Bash `<event>` | **allow** | – | – |
+| 6 | pre_action Bash `<event>` | **allow** | – | – |
+| 7 | post_action Bash `<event>` | **allow** | – | – |
+| 8 | pre_action Bash `<event>` | **allow** | – | – |
+| 9 | post_action Bash `<event>` | **allow** | – | – |
+| 10 | pre_completion `<event>` | **allow** | block | – |
+| 11 | pre_action Bash `<event>` | **allow** | – | – |
+| 12 | post_action Bash `<event>` | **allow** | – | – |
+| 13 | pre_completion `<event>` | **allow** | – | – |
+| 14 | pre_action Bash `<event>` | **allow** | – | – |
+| 15 | post_action Bash `<event>` | **allow** | – | – |
+| 16 | pre_completion `<event>` | **allow** | – | – |
+
+### Feedback
+
+**#10** (block)
+
+> Claim: The original failure no longer happens.
+> Gap: `python -m pytest -q 2>&1` passed, but no test was seen failing before your change, so nothing shows these tests exercise the original failure. You said "I fixed the missing last page in `app/paging.py:28`, and all 4 tests now pass.", but your own statement isn't evidence.
+> Do: Run a test that reproduces the original failure, confirm it fails without your change, and show that it passes with it.
+
+## Unchecked events (0)
+
+None: every event was checked.

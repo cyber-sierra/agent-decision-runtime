@@ -112,6 +112,8 @@ def test_go_without_verbose_counts_ok_packages() -> None:
         ("npx jest src/payments", "jest", "targeted"),
         ("go test ./internal/payments/...", "go", "targeted"),
         ("git diff\npython3 -m pytest -q", "pytest", "suite"),
+        ("python3 -m pytest -q 2>&1 | tail -5", "pytest", "suite"),
+        ("pytest -q > out.txt", "pytest", "suite"),
         ("python3 -m pytest \\\n  tests/test_a.py", "pytest", "targeted"),
     ],
 )

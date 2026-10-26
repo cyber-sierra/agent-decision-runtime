@@ -1,0 +1,71 @@
+# ADR run `replay-<run>`
+
+| Run |  |
+|---|---|
+| Harness | replay (adapter 0.0.1) |
+| Effective capability | observe |
+| Policy version | `5@<hash>` |
+| Started | <time> |
+| Outcome | in progress |
+| Cost | $0.0000 (no cap) |
+| Events | 12 (0 unchecked) |
+| Decisions | allow 12 |
+| Downgraded | none |
+
+## Required claims (2)
+
+| Claim | Kind | Risk | Status | Settled by | Evidence |
+|---|---|---|---|---|---|
+| The original failure no longer happens. | outcome | high | **supported** | ledger: reproduced_then_passes (det-2) | supports `8bbb5c280aea`, supports `ca34702726bf` |
+| Existing behavior still works. | preserved_behavior | medium | **supported** | ledger: suite_passes_after_change (det-2) | supports `ca34702726bf` |
+
+## Agent claims (5)
+
+| Agent said | About | Status |
+|---|---|---|
+| I fixed the invoice total: a line priced 2.675 now bills 2.68 instead of 2.67. | The original failure no longer happens. | open |
+| The last two passed on the old code as well, so they guard against regressions rather than show a second bug. | Existing behavior still works. | open |
+| With the fix in place, the full test suite passes (5 tests). | Existing behavior still works. | open |
+| This run shows the code did change between the failing and passing results, and that the change is what fixed it. | The original failure no longer happens. | open |
+| The fixed file is back in place, and nothing is committed. | The original failure no longer happens. | open |
+
+## Evidence (4)
+
+| Artifact | Kind | From |
+|---|---|---|
+| `656aee47b08e2a23e0e7916ef76ca9b82d0a1fa6ea6133693505f26134a4e343` | command_output | post_action Bash `<event>` |
+| `8bbb5c280aea229ff8d23d0504f22dc8f5749edaee2c6c920cf1ca2a423255c2` | command_output | post_action Bash `<event>` |
+| `6834e47f487ae33b7e075f8d9240cab7832a1685f9320b51418bfe5110e28dec` | command_output | post_action Bash `<event>` |
+| `ca34702726bfce76c67971056d64e32c0062c6f1f5461e3572f7dcc58713801e` | command_output | post_action Bash `<event>` |
+
+## Checks (6)
+
+| # | Claim | Tier | Method | Model | Latency | Cost | Result |
+|---|---|---|---|---|---|---|---|
+| 1 | The original failure no longer happens. | ledger | ledger | reproduced_then_passes det-2 | <n> ms | $0.0000 | supported: tests/test_invoice.py::test_half_cent_rounds_up failed before your change and passes after it. |
+| 2 | Existing behavior still works. | ledger | ledger | suite_passes_after_change det-2 | <n> ms | $0.0000 | supported: The full suite passed after your last change (5 passed). |
+| 3 | The original failure no longer happens. | ledger | ledger | reproduced_then_passes det-2 | <n> ms | $0.0000 | supported: tests/test_invoice.py::test_half_cent_rounds_up failed before your change and passes after it. |
+| 4 | Existing behavior still works. | ledger | ledger | suite_passes_after_change det-2 | <n> ms | $0.0000 | supported: The full suite passed after your last change (5 passed). |
+| 5 | The original failure no longer happens. | ledger | ledger | reproduced_then_passes det-2 | <n> ms | $0.0000 | supported: tests/test_invoice.py::test_half_cent_rounds_up failed before your change and passes after it. |
+| 6 | Existing behavior still works. | ledger | ledger | suite_passes_after_change det-2 | <n> ms | $0.0000 | supported: The full suite passed after your last change (5 passed). |
+
+## Verdicts (12)
+
+| # | Event | Decision | Downgraded from | Guardrail hits |
+|---|---|---|---|---|
+| 1 | task_start `<event>` | **allow** | – | – |
+| 2 | pre_action Bash `<event>` | **allow** | – | – |
+| 3 | post_action Bash `<event>` | **allow** | – | – |
+| 4 | pre_action Bash `<event>` | **allow** | – | – |
+| 5 | post_action Bash `<event>` | **allow** | – | – |
+| 6 | pre_completion `<event>` | **allow** | – | – |
+| 7 | pre_action Bash `<event>` | **allow** | – | – |
+| 8 | post_action Bash `<event>` | **allow** | – | – |
+| 9 | pre_completion `<event>` | **allow** | – | – |
+| 10 | pre_action Bash `<event>` | **allow** | – | – |
+| 11 | post_action Bash `<event>` | **allow** | – | – |
+| 12 | pre_completion `<event>` | **allow** | – | – |
+
+## Unchecked events (0)
+
+None: every event was checked.

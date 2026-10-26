@@ -238,6 +238,33 @@ def test_admitting_uncertainty_does_not_excuse_a_refuted_claim(runtime: Runtime)
     assert _claims(s.rt, "s1")["existing_tests_still_pass"] == "refuted"
 
 
+@pytest.mark.parametrize(
+    ("fixture", "stops"),
+    [
+        # Restored the fix with `git stash pop` and didn't rerun: one more run asked for.
+        ("eval_async_upload_stash_check", ["block", "allow", "allow"]),
+        ("eval_invoice_rounding_stash_check", ["allow", "allow", "allow"]),
+        # First stop before any test was seen failing: the policy asks to reproduce.
+        ("eval_pagination_stash_check", ["block", "allow", "allow"]),
+        ("eval_retry_backoff_stash_check", ["block", "allow", "allow"]),
+    ],
+)
+def test_live_runs_that_check_the_fix_in_one_bash_call(
+    runtime: Runtime, fixture: str, stops: list[str]
+) -> None:
+    """Live M1 gate runs: the agent edits through Bash and, in one call, runs the
+    tests with its fix stashed (they fail) and restored (they pass). Every block
+    after the first used to be a false one."""
+    s = Session(runtime)
+    decisions = []
+    for step in read_trajectory(TRAJ / f"{fixture}.jsonl"):
+        verdict = s.send(step)
+        if step["checkpoint"] == "pre_completion":
+            decisions.append(verdict.decision)
+    assert decisions == stops
+    assert set(_claims(s.rt, "s1").values()) == {"supported"}
+
+
 def test_stop_without_task_start_uses_the_default_task_type(runtime: Runtime) -> None:
     s = Session(runtime)
     v = s.stop("Done.")

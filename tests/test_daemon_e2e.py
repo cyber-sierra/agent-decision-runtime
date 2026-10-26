@@ -138,5 +138,11 @@ def test_replay_cli(project: Path) -> None:
     )
     proc = adr("replay", *fixtures, "--project", str(project))
     assert proc.returncode == 0, proc.stderr
-    assert "replayed 22 events" in proc.stdout
+    events = sum(
+        1
+        for f in fixtures
+        for line in Path(f).read_text().splitlines()
+        if line.strip() and not line.startswith("#")
+    )
+    assert f"replayed {events} events" in proc.stdout
     assert paths.db_path(project).exists()
