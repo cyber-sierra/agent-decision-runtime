@@ -1,5 +1,5 @@
 ---
-description: Show or set ADR's intervention level (observe, advise, gate, ask_human); applies from the next event
+description: Show or set ADR's intervention level (observe, advise, gate, ask_human); raising it applies from the next event, lowering it from the next session
 argument-hint: "[observe|advise|gate|ask_human]"
 allowed-tools: Bash("${CLAUDE_PLUGIN_ROOT}/scripts/run.sh" level *)
 disable-model-invocation: true

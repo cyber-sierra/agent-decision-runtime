@@ -16,4 +16,4 @@ Then run exactly one command with their answers:
 
 `"${CLAUDE_PLUGIN_ROOT}/scripts/run.sh" setup --decomposer-model <model-or-off> --level <level>`
 
-If the user also gives a per-run cost cap in USD, add `--cost-cap <amount>`. Show the command's output, and say that the level applies from the next event and a new decomposer from the next session.
+If the user also gives a per-run cost cap in USD, add `--cost-cap <amount>`. Show the command's output, and say that a higher level applies from the next event, a lower one from the next session, and a new decomposer from the next session.

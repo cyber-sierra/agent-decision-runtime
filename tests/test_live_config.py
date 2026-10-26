@@ -29,9 +29,15 @@ def test_level_change_applies_to_a_running_run(runtime: Runtime) -> None:
     run_id = json.loads((HOOKS / "stop.json").read_text())["session_id"]
     assert runtime.store.get_run(run_id)["capability"] == "gate"  # type: ignore[index]
 
+    # A lower level never reaches a running session: the agent can write the
+    # config file too, and lowering its own level would let it stop unchecked.
     runtime.configure(user_levels={"claude_code": "observe"})
-    observed = _send(runtime, "pre_completion", "stop.json")
-    assert observed.decision == "allow"
+    _send(runtime, "post_action", "post_tool_use.json")  # new evidence: not a loop
+    assert _send(runtime, "pre_completion", "stop.json").decision == "block"
+    assert runtime.store.get_run(run_id)["capability"] == "gate"  # type: ignore[index]
+    # It applies to the next session.
+    fresh = _send(runtime, "pre_completion", "stop.json", session_id="next-session")
+    assert fresh.decision == "allow"
 
 
 def test_user_status_only_when_it_changes(runtime: Runtime) -> None:
