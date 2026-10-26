@@ -1,4 +1,6 @@
-# ADR build plan: M0–M2 in detail, M3–M6 as a roadmap
+# ADR build plan: M0–M2 and M5 in detail, M3, M4 and M6 as a roadmap
+
+**Build order (2026-10-26):** M0 → M1 → M5 → M2 → M3 → M4 → M6. The learning loop comes before the model tiers. Milestone labels keep their numbers so references in the code and the design doc stay valid.
 
 ## Context
 
@@ -101,17 +103,71 @@ Locked decisions honoured throughout:
 
 ---
 
-## Closing M1 (before M2 starts)
+## Closing M1 (before M5 starts)
 
 M1 is built across four PRs; what's left is merging it and passing its exit gate.
 
 - **Merge order.** #2 (`adr report`) and #3 (settlements as checks) into `m0-foundations`, then #4 (plugin, rebased if needed), then #1 into `main`. 1.8 (benchmark harness) follows as its own PR.
 - **Live exit-gate run.** Needs a valid Claude Code login on the machine. Install the plugin, run `async_upload` at gate and at advise, and confirm the checks in **Verification (M0–M1)** below.
 - **First paired run.** `adr eval --suite coding --arms off,advise,gate --seeds 1` on the 1.8 tasks.
-- **M1 results memo** (`docs/06-m1-results.md`): success per arm, paired deltas, harm, median added latency, false interventions. It ends with the M2 scope decision:
-  - The deterministic gate closes most of the gap: build M2 for evidence-validity claims only, the one kind deterministic checks can't settle, and move faster to M3.
+- **M1 results memo** (`docs/06-m1-results.md`): success per arm, paired deltas, harm, median added latency, false interventions. This is the baseline the learner has to beat. It also counts the recurring failures by template key, which decides how far the development set must grow in 5.1. The M2 scope decision moves to the end of M5, where it is made against the learned policy rather than the hand-written one.
+
+---
+
+## M5: Learning loop (built before M2)
+
+Goal: improve the deterministic policy from our own failures, offline, in Harness²'s propose-try-keep shape, and adopt a change only when it wins on tasks it wasn't tuned on. It changes only the policy file (gate rules, required claims, router thresholds and feedback templates), never code. Building it before the model tiers means M2 is measured against a learned policy rather than a hand-written one, and M3 can report the "ADR plus learned policies" arm.
+
+M5 has two parts, and both come before M2: 5a (5.0–5.5) is the loop, and 5b (5.6–5.8) makes it safe to keep running. The one learning source that can't exist yet is critic objections, which need M4; they join the miner and the regression suite there.
+
+### 5a: The loop
+
+### 5.0 Freeze the held-out manifest (moved from M2)
+- The decisions below require the held-out set to be chosen before any policy tuning, and M5 is the first tuning. Choose the SWE-bench Pro subset for M3 (stratified by repo and language, sized for budget) and the SWE-rebench window after the current model's cutoff.
+- `adr/eval/suites/heldout.yaml` lists task IDs; its sha256 goes in this doc and in every M3 report. Nothing in M5 or M2 runs on it.
+
+### 5.1 Development set and splits (`adr/eval/`)
+- Four tasks can't be split. The development set comes from public suites, not tasks we write: SWE-bench Pro tasks outside the held-out manifest, split by repo so no repo is on both sides, and SWE-rebench tasks from before the held-out window. Our four authored tasks stay in it as cheap, fast cases. New hand-written tasks only cover failure kinds the public suites miss.
+- `adr/eval/suites/dev.yaml` splits it into tuning (about 15 tasks), validation (about 30) and regression (replayed, so free); the M1 memo's failure counts can resize these.
+- Before the loop, a 1-seed check (about 10 public tasks plus our 4, at off, advise and gate: 42 runs) measures real per-run cost and time, replacing the estimates below. The learner's gate runs on validation, never on held-out. Step 4 of the design doc's loop says held-out; that conflicts with the decision that held-out is never tuned against, so validation takes its place.
+
+### 5.2 Miner (`adr/policy/learner/mine.py`)
+- Groups records by `template_key` across runs and finds recurring failures: a required claim settled supported while the oracle failed, a block or advice on a run the oracle passed (false interventions), repeated guardrail hits, and claims that stayed unchecked.
+- Output: patterns ranked by count, each with example run IDs and the policy rules involved.
+
+### 5.3 Proposer (`adr/policy/learner/propose.py`)
+- A gateway model (the decomposer's provider; no new one is needed) drafts a policy diff aimed at one pattern. The diff must validate against `adr/policy/schema.py` and touch only the policy file.
+- The prompt version is pinned in the record. Rejected diffs are fingerprinted and not proposed again.
+
+### 5.4 Try and gate (`adr/policy/learner/trial.py`, `adr/eval/`)
+- A policy version is an eval arm. The candidate runs paired with the current policy on the same tuning tasks with 1 seed, and only candidates that improve on tuning go on to validation, also with 1 seed. Statistical power comes from more tasks rather than more seeds. The current policy's runs are reused across candidates until a new version is adopted.
+- Adopt only if validation success rises beyond the paired-bootstrap interval, false interventions and cost stay inside configured bounds, and the regression suite (5.6) passes.
+
+### 5.5 Keep or reject (`adr/policy/store.py`, `adr/cli.py`)
+- An adopted diff becomes a new policy version with its `parent` set and its evidence attached: the run IDs, the paired deltas and the pattern it targeted. Rejections are logged with the same evidence.
+- `adr learn mine | propose | try | status`.
+
+### 5b: Making it safe to keep running
+
+### 5.6 Regression suite (`adr/eval/regression/`, replay adapter)
+- Every refuted required claim and every false intervention becomes a content-addressed case: a recorded trajectory plus the expected verdict.
+- The replay adapter runs the suite against each candidate policy with no live agent runs, so it is cheap enough to run on every candidate and in CI.
+
+### 5.7 Repeatable cycles (`adr learn run`)
+- One command runs mine → propose → try → gate as a full cycle, with a spend cap per cycle. Each cycle writes a report to the record.
+- Adoption is never automatic: a winning candidate opens a policy diff for human review. Rollback means pinning the parent version.
+
+### 5.8 Learned-policy arm and results
+- `adr eval` gains a "learned policy" arm (runs pinned to the adopted version) beside the hand-written one.
+- **M5 results memo** (`docs/07-m5-results.md`): what was mined, proposed, adopted and rejected, plus the paired deltas on validation. It ends with the M2 scope decision, made against the learned policy:
+  - The learned deterministic gate closes most of the gap: build M2 only for evidence-validity claims, the one kind deterministic checks can't settle, and move faster to M3.
   - A gap remains: build M2 in full.
-  - The gate hurts (harm or false interventions outweigh gains): fix M1's policy before any model tier.
+
+**M5 exit gate:** the loop has run end to end at least once, and every candidate was judged on validation, never on held-out. The regression suite runs through replay with no live agent. The held-out manifest is frozen and untouched. A learned version that beats the hand-written policy beyond the interval is the hoped-for result. If none does, M5 still exits, and the memo records that the learned arm equals the baseline.
+
+**Can run in parallel.** 5.0 and 5.1 first. Then 5.2 and 5.6 (both read records), and 5.3 with 5.4. 5.5 and 5.7 need those.
+
+**Needed from outside the code:** a model-spend budget and disk space for SWE-bench images. Estimate, before the 1-seed check measures it: about 195 runs for one cycle of 5 candidates (baseline 45, tuning 75, about 2–3 survivors on validation 75), roughly $200–390 with a Sonnet agent, and about 16 hours of wall-clock time at 4 runs in parallel.
 
 ---
 
@@ -121,9 +177,8 @@ Goal: settle the claims deterministic checks can't, such as "this test exercises
 
 Steps are ordered so the milestone can stop early with something useful: 2.1–2.5 alone give model-backed checks; 2.6–2.7 make them trustworthy and priced.
 
-### 2.0 Freeze the held-out manifest
-- Before any threshold is tuned, choose the SWE-bench Pro subset for M3 (stratified by repo and language, sized for budget) and the SWE-rebench window after the current model's cutoff.
-- `adr/eval/suites/heldout.yaml` lists task IDs; its sha256 goes in this doc and in every M3 report. Nothing in M2 runs on it.
+### 2.0 Held-out manifest
+- Already frozen in 5.0. Nothing in M2 runs on it.
 
 ### 2.1 Model gateway, all roles (`adr/verify/gateway.py`, `adr/config.py`)
 - Roles: decomposer (exists), judge, critic (config only until M4) and the LLM fallback for decisions. Each role has its own model, effort, timeout and token cap.
@@ -149,11 +204,11 @@ Steps are ordered so the milestone can stop early with something useful: 2.1–2
 - Setup warns when the judge shares the agent's model family.
 - Prompt versions live in code next to the judge and are pinned in the record, like the decomposer's.
 
-### 2.5 Router ladder T0–T3 (`adr/verify/router.py`, catalog, policy v5)
+### 2.5 Router ladder T0–T3 (`adr/verify/router.py`, catalog, next policy version)
 - New catalog kinds with `runs: "model"`: `decide` (T2) and `judge` (T3), taking a question template and evidence selectors.
 - The router climbs T0 → T1 → T2 → T3, and escalates only when the answer is uncertain and budget remains. Per claim kind, policy thresholds map scores to supported, refuted or uncertain (`router.thresholds`); until calibration exists the defaults keep model tiers at advise only.
 - Deadline-aware: pre-action stays at T0–T1 (1.5 s) unless the measured T2 p95 fits; pre-completion may go to T3 (60 s). Model cost counts against the run's cap, which the risk gate already honours.
-- Policy v5 adds evidence-validity templates for bugfix and feature runs, e.g. "the reproducing test exercises the reported failure, not just acceptance", with check plans `[ledger, decide, judge]`. Claim confidence and `resolved_by` are recorded for every model verdict.
+- The next policy version, built on the one M5 adopted, adds evidence-validity templates for bugfix and feature runs, e.g. "the reproducing test exercises the reported failure, not just acceptance", with check plans `[ledger, decide, judge]`. Claim confidence and `resolved_by` are recorded for every model verdict.
 
 ### 2.6 Labels and calibration (`adr/verify/calibration.py`, `adr/record/`, `adr/eval/`)
 - A `labels` table (new migration): claim, label, source (oracle, human, AgentRewardBench), labeller, time. Outcome labels are written automatically from hidden-test results after each benchmark run.
@@ -174,24 +229,23 @@ Steps are ordered so the milestone can stop early with something useful: 2.1–2
 - One test call per model, showing its latency before saving; the config hash is pinned per run.
 
 ### 2.9 Benchmark arms and metrics (`adr/eval/`)
-- New arms on the development set (our tasks): deterministic gate only (M1), plus T2, plus T2 and T3. Each runs at advise and at gate, at least 3 seeds.
+- New arms on the development set (our tasks): the learned deterministic gate (M5), plus T2, plus T2 and T3. Each runs at advise and at gate, at least 3 seeds.
 - New metrics from the labels: verifier precision on supported per tier and claim kind, expected calibration error, abstention rate, false intervention rate. `adr report` shows each model verdict with its calibrated score.
 
-**M2 exit gate:** in a live Claude Code session, an evidence-validity claim is settled by T2 or T3 with a calibrated score, and the async-upload run is blocked because its test checks acceptance, not completion. For each claim kind with a model tier, precision on supported is at least 0.95 on held-apart labels with its interval reported, or that tier ships off for that kind. Measured latencies and default budgets are documented. The held-out manifest is frozen. The paired development-set run shows whether the model tiers add success over the deterministic gate; if they don't beyond the interval, they ship off by default (the design's kill criterion).
+**M2 exit gate:** in a live Claude Code session, an evidence-validity claim is settled by T2 or T3 with a calibrated score, and the async-upload run is blocked because its test checks acceptance, not completion. For each claim kind with a model tier, precision on supported is at least 0.95 on held-apart labels with its interval reported, or that tier ships off for that kind. Measured latencies and default budgets are documented. The held-out manifest is frozen. The paired development-set run shows whether the model tiers add success over the learned deterministic gate; if they don't beyond the interval, they ship off by default (the design's kill criterion).
 
-**Can run in parallel.** After 2.0: 2.1 with 2.2, and the labels table from 2.6. Then 2.3 (fallback first) with 2.4. 2.5 needs both. Jev's backend waits only on access, and the rest doesn't wait for it.
+**Can run in parallel.** 2.1 with 2.2, and the labels table from 2.6. Then 2.3 (fallback first) with 2.4. 2.5 needs both. Jev's backend waits only on access, and the rest doesn't wait for it.
 
 **Needed from outside the code:** Jev API docs, access and data terms; OpenAI Decisions access; the names of two or three labellers; and a model-spend budget for calibration and the 3-seed arms.
 
 ---
 
-## M3–M6 roadmap
+## M3, M4 and M6 roadmap
 
 The milestone diagram in the doc is embedded content I couldn't see, so these are inferred from the doc's text. Each item needs to be checked against that diagram.
 
-- **M3: Coding benchmark and first report.** Runs once on the held-out manifest frozen in 2.0 (SWE-bench Pro plus a SWE-rebench window), with our own tasks reported separately as the development set. All arms from the blog, at least 3 seeds, McNemar's test and paired bootstrap, and a published report on success, harm, cost and latency.
-- **M4: Critic, pentest and browsing.** `critic/` with the Objection contract and a single round, the SDK adapter (Strix, Jev Ultrafast), CVE-Bench, the WebArena-Verified hard subset through BrowserGym, the `adr ui` viewer, and OTel export to LangSmith and Langfuse.
-- **M5: Learning loop.** `policy/learner/` (mine, propose, try, gate, keep), held-out gating and a replay-based regression suite.
+- **M3: Coding benchmark and first report.** Runs once on the held-out manifest frozen in 5.0 (SWE-bench Pro plus a SWE-rebench window), with our own tasks reported separately as the development set. All arms from the blog, at least 3 seeds, McNemar's test and paired bootstrap, and a published report on success, harm, cost and latency.
+- **M4: Critic, pentest and browsing.** `critic/` with the Objection contract and a single round, with valid objections feeding M5's miner and regression suite, the SDK adapter (Strix, Jev Ultrafast), CVE-Bench, the WebArena-Verified hard subset through BrowserGym, the `adr ui` viewer, and OTel export to LangSmith and Langfuse.
 - **M6: Further adapters and candidate suites.** DeepSeek Harness and Codex adapters per the spike, plus scoping for the compliance and infra suites.
 
 ## Critical files (M0–M1)
@@ -210,7 +264,7 @@ The milestone diagram in the doc is embedded content I couldn't see, so these ar
 - Benchmark smoke test: `adr eval --suite coding --arms off,advise,gate --seeds 1` on 3 tasks finishes and writes paired results.
 
 ## Decisions on the open items (2026-10-25)
-- **Own tasks.** We author them, and they are the development set: tuned against freely.
+- **Own tasks.** We author them, and they are the development set: tuned against freely. *Updated 2026-10-26:* the development set is now mostly public tasks disjoint from held-out (see 5.1), with our authored tasks kept beside them.
 - **Held-out set.** Public suites, not tasks we write: SWE-bench Pro as the primary held-out set, with SWE-rebench windows after each model's training cutoff as the contamination check. The held-out subset is chosen and frozen before any policy tuning, and its failures are never tuned against. Kaggle is not used; it has no repo-level coding tasks with hidden tests.
 - **Decision models.** End users bring their own: `/adr setup` takes the endpoint, the env var holding the token, and the model ID, and keys never reach config or the record. Jev is the first T2 backend; the OpenAI Decisions API follows as a second backend behind the same interface. We still need our own Jev access, with terms that allow sending benchmark trajectories and publishing results, to measure latency and calibrate. The LLM fallback is the backstop if access is slow.
 - **Labelling.** It is ground truth for calibrating the T2 and T3 verifiers. Outcome claims are labelled automatically by hidden tests. Evidence-validity and assumption claims are labelled blind by two engineers, with a third settling disagreements (Cohen's kappa reported), about 200 claims per kind. AgentRewardBench calibrates the judge until our own labels exist. Who the labellers are is still open; it is not needed before M2's calibration step.
