@@ -50,6 +50,9 @@ _SHELL_TOOLS = ("Bash", "PowerShell")
 _FILE_WRITE_TOOLS = ("Write", "Edit", "MultiEdit", "NotebookEdit")
 _EXIT_CODE = re.compile(r"\AExit code (-?\d+)")
 _TRANSCRIPT_TAIL_BYTES = 256 * 1024
+# The ADR plugin's own slash commands (/adr:status, ...) reach UserPromptSubmit
+# like any prompt, but they are not tasks.
+_OWN_COMMAND_PREFIX = "/adr:"
 
 
 def _target_paths(tool_input: dict[str, Any]) -> list[str]:
@@ -151,6 +154,7 @@ class ClaudeCodeAdapter:
             raise ValueError(f"Claude Code has no hook for checkpoint {checkpoint!r}")
         native_event = payload.get("hook_event_name")
         tool_input = payload.get("tool_input") or {}
+        prompt = str(payload.get("prompt", ""))
         action = (
             Action(
                 tool=str(payload.get("tool_name", "")),
@@ -167,11 +171,8 @@ class ClaudeCodeAdapter:
             checkpoint=checkpoint,
             capability=self.capabilities[checkpoint],
             task=(
-                TaskContext(
-                    request=str(payload.get("prompt", "")),
-                    workdir=str(payload.get("cwd", "")),
-                )
-                if checkpoint == "task_start"
+                TaskContext(request=prompt, workdir=str(payload.get("cwd", "")))
+                if checkpoint == "task_start" and not prompt.startswith(_OWN_COMMAND_PREFIX)
                 else None
             ),
             action=action,
@@ -185,9 +186,17 @@ class ClaudeCodeAdapter:
         return HookOutput()
 
     def render(self, verdict: Verdict, event: DecisionEvent) -> HookOutput:
+        out = self._render(verdict, event)
+        if verdict.user_status:
+            # systemMessage goes to the user only, on every hook ADR uses.
+            note = out.get("systemMessage")
+            out["systemMessage"] = f"{verdict.user_status}\n{note}" if note else verdict.user_status
+        return HookOutput(stdout=json.dumps(out)) if out else self.allow(event.checkpoint)
+
+    def _render(self, verdict: Verdict, event: DecisionEvent) -> dict[str, Any]:
         checkpoint = event.checkpoint
         if verdict.decision == "allow" or not verdict.feedback:
-            return self.allow(checkpoint)
+            return {}
         hook_event = event.native_event
         if hook_event not in _NATIVE_EVENTS.get(checkpoint, ()):
             hook_event = _HOOK_EVENT[checkpoint]
@@ -215,4 +224,4 @@ class ClaudeCodeAdapter:
             }
         else:
             out = {"decision": "block", "reason": reason}
-        return HookOutput(stdout=json.dumps(out))
+        return out

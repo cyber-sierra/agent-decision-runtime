@@ -33,3 +33,7 @@ class Verdict(BaseModel):
     # Set when the effective capability level forced a weaker decision. In observe
     # mode a downgraded block is the "would-have-blocked" record.
     downgraded_from: Decision | None = None
+    # A one-line progress note for the user, never the agent, such as "ADR: 2 of 4
+    # required claims supported". Set only when it changed, so it doesn't repeat on
+    # every tool call.
+    user_status: str | None = None

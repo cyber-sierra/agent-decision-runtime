@@ -19,50 +19,69 @@ from starlette.responses import JSONResponse
 from starlette.routing import Route
 
 from adr import __version__
+from adr.config import Config, ConfigWatcher
+from adr.config import load as load_config
 from adr.core import client, paths
 from adr.core.events import DecisionEvent
 from adr.record.artifacts import ArtifactStore
 from adr.record.store import RecordStore
 from adr.runtime import Runtime
-from adr.verify.gateway import model_from_env
+from adr.verify.gateway import StructuredModel, model_from_spec
 
 
-def _cost_cap() -> float | None:
-    """Per-run cost cap in USD. Setup will write this to config; until then the
-    environment is the switch, as for the decomposer model."""
-    raw = os.environ.get("ADR_COST_CAP_USD")
-    if not raw:
+def _decomposer(config: Config) -> StructuredModel | None:
+    if config.decomposer is None:
         return None
     try:
-        return float(raw)
-    except ValueError:
-        print(f"adr: ignoring ADR_COST_CAP_USD={raw!r}: not a number", file=sys.stderr)
-        return None
-
-
-def open_runtime(project: Path) -> Runtime:
-    try:
-        decomposer_model = model_from_env("decomposer")
+        return model_from_spec(config.decomposer.model, config.decomposer.effort)
     except ValueError as exc:
         print(f"adr: decomposer disabled: {exc}", file=sys.stderr)
-        decomposer_model = None
-    return Runtime(
-        RecordStore(paths.db_path(project)),
-        ArtifactStore(paths.artifacts_dir(project)),
-        decomposer_model=decomposer_model,
-        cost_cap_usd=_cost_cap(),
+        return None
+
+
+def apply_config(runtime: Runtime, config: Config) -> None:
+    runtime.configure(
+        user_levels=config.intervention,
+        decomposer_model=_decomposer(config),
+        cost_cap_usd=config.cost_cap_usd,
+        config_hash=config.hash[:12],
     )
 
 
-def build_app(runtime: Runtime, project: Path) -> Starlette:
+def open_runtime(project: Path, config: Config | None = None) -> Runtime:
+    """A runtime for the project, set up from its config (.adr/adr.yaml) with the
+    environment's overrides."""
+    runtime = Runtime(
+        RecordStore(paths.db_path(project)), ArtifactStore(paths.artifacts_dir(project))
+    )
+    apply_config(runtime, config if config is not None else load_config(project))
+    return runtime
+
+
+def build_app(runtime: Runtime, project: Path, watcher: ConfigWatcher | None = None) -> Starlette:
+    def reload_config() -> Config | None:
+        """Pick up a config change, such as a new level from `adr level`. One stat
+        per request."""
+        if watcher is None:
+            return None
+        changed = watcher.poll()
+        if changed is not None:
+            apply_config(runtime, changed)
+        return watcher.config
+
     async def health(request: Request) -> JSONResponse:
-        return JSONResponse({"ok": True, "version": __version__, "project": str(project)})
+        config = reload_config()
+        body = {"ok": True, "version": __version__, "project": str(project)}
+        if config is not None:
+            body["intervention"] = config.intervention
+        return JSONResponse(body)
 
     async def event(request: Request) -> JSONResponse:
         try:
             ev = DecisionEvent.model_validate(await request.json())
         except (ValidationError, ValueError) as exc:
             return JSONResponse({"error": str(exc)}, status_code=422)
+        reload_config()
         # Pick up anything hooks spooled while the daemon was busy or down.
         await run_in_threadpool(runtime.ingest_spool, paths.spool_path(project))
         verdict = await run_in_threadpool(runtime.handle, ev)
@@ -98,11 +117,17 @@ def serve(project: Path) -> None:
     if is_running(project):
         raise SystemExit(f"adr daemon already running for {project}")
     sock.parent.mkdir(parents=True, exist_ok=True)
+    adr_dir = paths.adr_dir(project)
+    adr_dir.mkdir(parents=True, exist_ok=True)
+    ignore = adr_dir / ".gitignore"
+    if not ignore.exists():
+        ignore.write_text("# ADR's local record and config; not for version control.\n*\n")
     if sock.parent != paths.adr_dir(project):
         sock.parent.chmod(0o700)  # shared /tmp fallback: keep other users out
     sock.unlink(missing_ok=True)  # stale socket from a crashed daemon
 
-    runtime = open_runtime(project)
+    watcher = ConfigWatcher(project)
+    runtime = open_runtime(project, watcher.config)
     runtime.ingest_spool(paths.spool_path(project))
     pid_file = paths.pid_path(project)
     pid_file.write_text(str(os.getpid()))
@@ -111,7 +136,7 @@ def serve(project: Path) -> None:
     try:
         listener.bind(str(sock))
         sock.chmod(0o600)
-        uvicorn.run(build_app(runtime, project), fd=listener.fileno(), log_level="warning")
+        uvicorn.run(build_app(runtime, project, watcher), fd=listener.fileno(), log_level="warning")
     finally:
         listener.close()
         pid_file.unlink(missing_ok=True)

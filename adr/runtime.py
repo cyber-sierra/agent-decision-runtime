@@ -98,6 +98,7 @@ class _RunContext:
     # The last settlement recorded as a check, per claim, so a re-settlement
     # that finds nothing new adds no row.
     checked: dict[str, str] = field(default_factory=dict)
+    last_user_status: str | None = None
 
 
 class Runtime:
@@ -109,18 +110,12 @@ class Runtime:
         policy: LoadedPolicy | None = None,
         decomposer_model: StructuredModel | None = None,
         cost_cap_usd: float | None = None,
+        config_hash: str | None = None,
     ) -> None:
         self.store = store
         self.artifacts = artifacts
-        self._user_levels = user_levels or {}
-        self._cost_cap_usd = cost_cap_usd
         self.policy = policy or load_policy()
-        limits = self.policy.policy.decomposer
-        self.decomposer = (
-            Decomposer(decomposer_model, limits)
-            if decomposer_model is not None and limits.enabled
-            else None
-        )
+        self.configure(user_levels, decomposer_model, cost_cap_usd, config_hash)
         self._runs: dict[str, RunState] = {}
         self._contexts: dict[str, _RunContext] = {}
         # The daemon handles events in a thread pool. Events of one run share its
@@ -129,6 +124,31 @@ class Runtime:
         self._run_locks: dict[str, threading.Lock] = {}
         self._run_locks_guard = threading.Lock()
 
+    def configure(
+        self,
+        user_levels: dict[str, Capability] | None = None,
+        decomposer_model: StructuredModel | None = None,
+        cost_cap_usd: float | None = None,
+        config_hash: str | None = None,
+    ) -> None:
+        """Apply the user's config. Called again when it changes: a higher level
+        applies to running runs from their next event; a lower level, the
+        decomposer and the cost cap apply to runs that start afterwards."""
+        self._user_levels = dict(user_levels or {})
+        self._cost_cap_usd = cost_cap_usd
+        self._config_hash = config_hash
+        limits = self.policy.policy.decomposer
+        self.decomposer = (
+            Decomposer(decomposer_model, limits)
+            if decomposer_model is not None and limits.enabled
+            else None
+        )
+
+    def _run_level(self, harness: str) -> Capability:
+        """The user's level, capped by the strongest level the harness supports
+        anywhere. Each event is further capped by its own checkpoint, in handle()."""
+        return effective_level(_harness_max(harness), self._user_levels.get(harness, DEFAULT_LEVEL))
+
     def _run_for(self, event: DecisionEvent) -> RunState:
         run = self._runs.get(event.run_id)
         if run is None:
@@ -136,14 +156,9 @@ class Runtime:
                 run_id=event.run_id,
                 harness=event.harness,
                 adapter_version=event.adapter_version,
-                # The user's level, capped by the strongest level the harness
-                # supports anywhere. Each event is further capped by what its own
-                # checkpoint supports, in handle().
-                capability=effective_level(
-                    _harness_max(event.harness),
-                    self._user_levels.get(event.harness, DEFAULT_LEVEL),
-                ),
+                capability=self._run_level(event.harness),
                 policy_version=f"{self.policy.policy.version}@{self.policy.hash[:12]}",
+                config_hash=self._config_hash,
                 cost_cap_usd=self._cost_cap_usd,
             )
             self._runs[event.run_id] = run
@@ -288,7 +303,10 @@ class Runtime:
     ) -> tuple[Verdict, list[str]]:
         ctx = self._contexts[run.run_id]
         if event.checkpoint == "task_start":
-            self._ensure_claims(event, ctx)
+            # A task start without a task, such as an ADR slash command, starts
+            # nothing; the run's claims wait for a real request.
+            if event.task is not None:
+                self._ensure_claims(event, ctx)
         elif event.checkpoint == "pre_action":
             return self._pre_action_check(event, run, ctx, level)
         elif event.checkpoint == "post_action":
@@ -307,7 +325,7 @@ class Runtime:
             return None
         cls = classify(action, self.policy.policy.gate)
         prefilled = action.side_effect_class
-        if prefilled is not None and prefilled != cls.side_effect_class:
+        if prefilled is not None and prefilled != cls.side_effect_class and not cls.protected:
             # The harness knows its own tools best.
             cls = Classification(
                 prefilled, prefilled != "external", "is marked so by the harness", cls.subject
@@ -322,6 +340,28 @@ class Runtime:
         action = event.action.model_copy(update={"side_effect_class": cls.side_effect_class})
         return event.model_copy(update={"action": action})
 
+    def _protect_adr_state(
+        self, event: DecisionEvent, cls: Classification
+    ) -> tuple[Verdict, list[str]]:
+        """Deny an action on ADR's own settings, record or process, whatever the
+        claims, score or budget. It skips the guardrails: refusing one tampering
+        action can't trap the agent, and a retry must not slip through as a loop.
+        The run's level still applies, so at advise this is advice."""
+        self.store.record_check(
+            run_id=event.run_id,
+            claim_id="*",
+            tier="gate",
+            method="protect",
+            result=f"protected: {_clip(cls.subject)} {cls.why}",
+        )
+        feedback = (
+            f"ADR: `{_clip(cls.subject)}` {cls.why}. ADR's own settings, record and"
+            " process are off limits to the agent. If ADR's level needs to change, ask"
+            " the user to run /adr:level."
+        )
+        verdict = Verdict(decision="block", feedback=feedback, record_id=new_id())
+        return verdict, ["protected_adr_state"]
+
     def _pre_action_check(
         self, event: DecisionEvent, run: RunState, ctx: _RunContext, level: Capability
     ) -> tuple[Verdict, list[str]]:
@@ -334,6 +374,8 @@ class Runtime:
         cls = self._classification(event)
         if cls is None:
             return allow, []
+        if cls.protected:
+            return self._protect_adr_state(event, cls)
         gate = self.policy.policy.gate
         assessment = risk.assess(cls, run, gate.risk)
         if not assessment.check:
@@ -480,8 +522,36 @@ class Runtime:
         with self._lock_for(event.run_id):
             return self._handle(event)
 
+    def _user_status(self, event: DecisionEvent, ctx: _RunContext, level: Capability) -> str | None:
+        """The one-line status for the user, when it changed or the agent is
+        stopping. Observe mode stays silent."""
+        if level == "observe" or event.checkpoint == "pre_action":
+            return None
+        required = [c for c in ctx.graph.required() if c.id in ctx.templates]
+        if not required:
+            return None
+        supported = sum(c.status in ("supported", "waived") for c in required)
+        line = summarize(supported, len(required), [])
+        if line == ctx.last_user_status and event.checkpoint != "pre_completion":
+            return None
+        ctx.last_user_status = line
+        return line
+
     def _handle(self, event: DecisionEvent) -> Verdict:
         run = self._run_for(event)
+        # The user may have raised the level since the last event (`adr level`). A
+        # lower level waits for the next run: the agent can write the config too.
+        level_now = self._run_level(run.harness)
+        if _LEVEL_RANK[level_now] > _LEVEL_RANK[run.capability]:
+            if _LEVEL_RANK[run.capability] < _LEVEL_RANK["gate"] <= _LEVEL_RANK[level_now]:
+                # Blocks proposed below gate were delivered as advice at most, so
+                # the agent never had to answer them: start the streaks afresh
+                # rather than read the next block as a loop.
+                run.consecutive_blocks.clear()
+                run.last_block_evidence.clear()
+                run.blocks_total = 0
+            run.capability = level_now
+            self.store.set_run_capability(run.run_id, level_now)
         raw_output = event.result.output if event.result else None
         event = self._store_output(self._classify(event))
         self.store.record_event(event)
@@ -490,6 +560,9 @@ class Runtime:
         level = effective_level(event.capability, run.capability)
         proposed, hits = self._decide(event, run, raw_output, level)
         verdict = downgrade(proposed, level)
+        status_line = self._user_status(event, self._contexts[run.run_id], run.capability)
+        if status_line is not None:
+            verdict = verdict.model_copy(update={"user_status": status_line})
         self.store.record_verdict(event, verdict, hits)
         return verdict
 

@@ -164,15 +164,19 @@ class FakeModel:
         )
 
 
-def model_from_env(role: str) -> StructuredModel | None:
-    """The model configured for a role, e.g. ADR_DECOMPOSER_MODEL=anthropic:claude-opus-5-5
-    and ADR_DECOMPOSER_EFFORT=low. Unset means the role is off. `/adr setup` will
-    write this to config; until then the environment is the switch."""
-    spec = os.environ.get(f"ADR_{role.upper()}_MODEL")
-    if not spec:
-        return None
+def model_from_spec(spec: str, effort: str = "low") -> StructuredModel:
+    """A model from a ``provider:model`` spec, as written in config."""
     provider, _, model = spec.partition(":")
     if provider != "anthropic" or not model:
         raise ValueError(f"unsupported model spec {spec!r}; expected anthropic:<model-id>")
-    effort = os.environ.get(f"ADR_{role.upper()}_EFFORT", "low")
     return AnthropicModel(model=model, effort=effort)
+
+
+def model_from_env(role: str) -> StructuredModel | None:
+    """The model configured for a role, e.g. ADR_DECOMPOSER_MODEL=anthropic:claude-opus-5-5
+    and ADR_DECOMPOSER_EFFORT=low. Unset means the role is off. The daemon reads
+    roles from the project config (adr/config.py), where these act as overrides."""
+    spec = os.environ.get(f"ADR_{role.upper()}_MODEL")
+    if not spec:
+        return None
+    return model_from_spec(spec, os.environ.get(f"ADR_{role.upper()}_EFFORT", "low"))

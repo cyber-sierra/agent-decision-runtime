@@ -55,12 +55,12 @@ def test_push_report_shows_gate_check_and_would_have_blocked(runtime: Runtime) -
     report = _report_for(path, runtime)
     header = report.split("\n## ")[0]
     assert "| Effective capability | observe |" in header
-    assert "| Policy version | `4@" in header
+    assert f"| Policy version | `{runtime.policy.policy.version}@" in header
     assert "| Cost | $0.0000 (no cap) |" in header
     assert "| Downgraded | ask_human 1, block 1 |" in header
 
     checks = _section(report, "Checks")
-    assert "| all required | gate | rules | policy 4 |" in checks
+    assert f"| all required | gate | rules | policy {runtime.policy.policy.version} |" in checks
     assert "pushes to a remote" in checks
 
     verdicts = _section(report, "Verdicts")
@@ -137,4 +137,4 @@ def test_cli_report(project: Path, capsys: pytest.CaptureFixture[str]) -> None:
     assert out.read_text() == latest
 
     assert main(["report", "nope", "--project", str(project)]) == 1
-    assert "no run 'nope'" in capsys.readouterr().err
+    assert "nothing for session nope" in capsys.readouterr().err

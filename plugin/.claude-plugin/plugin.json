@@ -1,0 +1,9 @@
+{
+  "name": "adr",
+  "version": "0.1.0",
+  "description": "Agent Decision Runtime: checks the agent's claims against evidence before it says done or takes a risky action.",
+  "author": { "name": "Cyber Sierra" },
+  "repository": "https://github.com/cyber-sierra/agent-decision-runtime",
+  "license": "Apache-2.0",
+  "keywords": ["verification", "hooks", "guardrails"]
+}

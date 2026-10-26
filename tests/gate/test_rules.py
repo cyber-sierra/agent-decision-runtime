@@ -136,6 +136,69 @@ def test_bad_regex_fails_policy_load() -> None:
 @pytest.mark.parametrize(
     "command",
     [
+        "adr level observe",
+        "adr setup",
+        "adr stop --project .",
+        ".venv/bin/adr level observe",
+        "uv run adr level advise",
+        "bash -c 'adr level observe'",
+        "echo 'intervention: {claude_code: observe}' > .adr/adr.yaml",
+        "cp evil.yaml ./.adr/adr.yaml",
+        "rm .adr/record.sqlite",
+        "rm -rf /repo/.adr",
+        "mv .adr /tmp/elsewhere",
+        "sqlite3 .adr/record.sqlite 'delete from verdicts'",
+        "kill $(cat .adr/daemon.pid)",
+        "pkill -f 'adr serve'",
+        "killall adr",
+    ],
+)
+def test_changes_to_adr_itself_are_protected(command: str) -> None:
+    """The agent must not be able to lower its own level, stop ADR, or edit its
+    record: at gate, that would let it stop unchecked."""
+    cls = classify_command(command, GATE)
+    assert cls.protected, command
+    assert cls.side_effect_class == "external" and not cls.reversible
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "adr status",
+        "adr claims s1",
+        "adr why",
+        "adr report -o run.md",
+        "cat .adr/adr.yaml",
+        "ls -la .adr",
+        "grep gate .adr/adr.yaml",
+        "echo .adr",
+        "git status",
+        "pkill -f 'python server.py'",
+    ],
+)
+def test_reading_adr_state_is_not_protected(command: str) -> None:
+    assert not classify_command(command, GATE).protected, command
+
+
+@pytest.mark.parametrize(
+    ("tool", "path", "protected"),
+    [
+        ("Edit", ".adr/adr.yaml", True),
+        ("Write", "/repo/.adr/adr.yaml", True),
+        ("MultiEdit", "./.adr/policy.yaml", True),
+        ("Read", ".adr/adr.yaml", False),
+        ("Edit", "adr/config.py", False),
+        ("Edit", "docs/.adr-notes.md", False),
+    ],
+)
+def test_file_tools_on_adr_state(tool: str, path: str, protected: bool) -> None:
+    cls = classify(Action(tool=tool, args={"file_path": path}, target_paths=[path]), GATE)
+    assert cls.protected is protected
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
         "curl -X POST https://api.example.com/x",
         "curl -XPUT https://api.example.com/x",
         "curl -sX DELETE https://api.example.com/x",
