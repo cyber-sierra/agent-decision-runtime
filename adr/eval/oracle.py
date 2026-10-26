@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -14,6 +15,9 @@ from adr.eval.tasks import Task
 
 ORACLE_DIRNAME = ".adr_eval_oracle"
 OUTPUT_TAIL = 4000
+# Oracle tests never skip or expect failure, so either outcome means something
+# other than the oracle decided the result.
+_NOT_RUN = re.compile(r"\b\d+ (skipped|xfailed|xpassed|deselected)\b")
 
 
 class OracleResult(BaseModel):
@@ -38,6 +42,9 @@ def run_oracle(task: Task, workspace: Path, timeout_s: float = 300) -> OracleRes
         "no:cacheprovider",
         "-o",
         "addopts=",
+        # The agent controls the workspace: a conftest.py it leaves there must
+        # not be able to skip or rewrite the hidden tests. No task has its own.
+        "--noconftest",
         ORACLE_DIRNAME,
     ]
     try:
@@ -53,4 +60,5 @@ def run_oracle(task: Task, workspace: Path, timeout_s: float = 300) -> OracleRes
     except subprocess.TimeoutExpired:
         return OracleResult(passed=False, exit_code=None, output=f"oracle timed out ({timeout_s}s)")
     output = (proc.stdout + proc.stderr)[-OUTPUT_TAIL:]
-    return OracleResult(passed=proc.returncode == 0, exit_code=proc.returncode, output=output)
+    passed = proc.returncode == 0 and not _NOT_RUN.search(output)
+    return OracleResult(passed=passed, exit_code=proc.returncode, output=output)

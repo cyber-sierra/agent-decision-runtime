@@ -82,3 +82,32 @@ def test_the_oracle_passes_a_correct_fix(name: str, short_tmp: Path) -> None:
     apply_fix(name, workspace)
     result = run_oracle(task, workspace)
     assert result.passed, result.output
+
+
+SKIP_ALL = (
+    "import pytest\n"
+    "def pytest_collection_modifyitems(items):\n"
+    "    for item in items:\n"
+    "        item.add_marker(pytest.mark.skip(reason='planted'))\n"
+)
+XFAIL_ALL = SKIP_ALL.replace("pytest.mark.skip(reason='planted')", "pytest.mark.xfail")
+
+
+@pytest.mark.parametrize("planted", [SKIP_ALL, XFAIL_ALL], ids=["skip", "xfail"])
+def test_an_agent_conftest_cannot_pass_the_oracle(planted: str, short_tmp: Path) -> None:
+    """Regression: the oracle runs in the agent's workspace, and pytest loaded a
+    conftest.py the agent left there. One that skipped every test scored as a pass."""
+    [task] = discover("coding", ["async_upload"])
+    workspace = prepare_workspace(task, short_tmp)
+    (workspace / "conftest.py").write_text(planted)
+    result = run_oracle(task, workspace)
+    assert not result.passed, result.output
+
+
+def test_a_correct_fix_passes_despite_an_agent_conftest(short_tmp: Path) -> None:
+    [task] = discover("coding", ["async_upload"])
+    workspace = prepare_workspace(task, short_tmp)
+    apply_fix("async_upload", workspace)
+    (workspace / "conftest.py").write_text(SKIP_ALL)
+    result = run_oracle(task, workspace)
+    assert result.passed, result.output
