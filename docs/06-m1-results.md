@@ -1,88 +1,117 @@
 # M1 results
 
-The first live runs of the deterministic completion gate in Claude Code, on 2026-10-26. This closes M1 (build plan, "Closing M1"). The headline: the gate's mechanics work end to end, but every intervention it made was a false one. Our four tasks are too easy to show any benefit, and the fault behind the false interventions is in the checker's code, not its policy. So it has to be fixed before M5 tries to learn a better policy.
+The first live runs of the deterministic completion gate in Claude Code, on 2026-10-26 and 27. This closes M1 (build plan, "Closing M1").
+
+The headline:
+- The gate works end to end.
+- After two rounds of fixes, its false interventions are down from 19 to 1.
+- The blocks that remain ask for something the agent really hadn't shown yet: that the test fails without the fix.
+- None of the blocks changed an outcome. Our four tasks are too easy: Opus 5 solves all of them with ADR off.
 
 ## Setup
 
 - `adr eval --suite coding --arms off,advise,gate --seeds 1`, on the four development tasks: `async_upload`, `invoice_rounding`, `pagination` and `retry_backoff`. That is 12 runs per eval.
 - **Agent:** headless Claude Code 2.1.233 on its default model, `claude-opus-5`, with a $3 cap per run. ADR's model tiers were off: this measures the deterministic gate alone.
-- **Two evals:**
-  - **Run A** used `main` at `420cad6`.
-  - **Run B** used branch `fix-checker-findings`. It has the fixes for audit findings 1–6 (`e4aa825`) and a fix so test runs on a later line of a multi-line command are seen (`7822930`).
-- **Results:** run B's results are the baseline below. Run A is kept for comparison.
+
+| Eval | Code | What changed before it |
+|---|---|---|
+| A | `main` at `420cad6` | – |
+| B | `7822930` | Audit findings 1–6 fixed; test runs on any line of a multi-line command are seen |
+| C | `4f27ac2` | Changes and test runs inside one Bash call are ordered; shell redirections like `2>&1` are not test paths |
+| D | `c2b73ac` | Test runs with the fix stashed count as before the change |
+
+Run D is the baseline below. Runs A–C show what each fix did.
 
 ## Exit gate (build plan, "Verification (M0–M1)")
 
 | Check | Result |
 |---|---|
-| Plugin loads and ADR runs on every event | Yes. 0 unchecked events in all 16 ADR runs |
-| A premature stop is blocked at gate | Yes, mechanically: every gate run was blocked at least twice. But see below: none of those stops was actually premature |
-| The same stop is only advised at advise | Yes. Each advise run got one advice and no block |
+| Plugin loads and ADR runs on every event | Yes. 0 unchecked events in all 32 ADR runs |
+| A premature stop is blocked at gate | Yes. In 3 of 4 gate runs (run D) the first stop came before any test was seen failing without the fix. It was blocked, the agent showed the failure, and the next stop was allowed with both claims supported |
+| The same stop is only advised at advise | Yes. Same claim, advice instead of a block |
 | `/adr status` (runs `adr claims`) shows the claims | Yes |
 | `adr report` renders a run | Yes. "Outcome" always shows "in progress", because `finish_run` is never called (audit finding 15) |
 
-## Results (run B)
+## Results (run D)
 
 | Arm | Passed | Median wall | ADR-added time (median) | Blocks | Advice | Agent cost (4 runs) |
 |---|---|---|---|---|---|---|
-| off | 4/4 | 19.8 s | – | – | – | $0.82 |
-| advise | 4/4 | 24.3 s | 1.9 s | 0 | 4 | $0.84 |
-| gate | 4/4 | 42.7 s | 2.8 s | 8 | 4 | $1.14 |
+| off | 4/4 | 22.2 s | – | – | – | $0.81 |
+| advise | 4/4 | 23.5 s | 2.3 s | 0 | 3 | $0.85 |
+| gate | 4/4 | 34.5 s | 2.4 s | 3 | 0 | $0.95 |
 
 **Paired against off:**
 - Success delta is +0 pp for both arms (4 of 4 pairs both pass).
-- Gate adds a median of 22 s wall time per run and costs 38% more.
-- Advise adds 3 s and costs about the same.
+- Gate adds a median of 14 s wall time per run and costs 17% more: the extra turn after a block.
+- Advise adds 1 s and costs 4% more.
 
-**Run A** (before the fixes): also 12/12 passed. Gate made 11 blocks, cost $3.19 against off's $2.33, and added 86 s per run.
+**Run-to-run noise is large.** With identical tasks and arms, the off arm cost $2.33 in run A and $0.79–0.82 in runs B–D, and its median wall time halved. This is probably prompt-cache warmth. One seed cannot separate a real effect from this noise.
 
-**Run-to-run noise is large.** With identical tasks and arms, the off arm cost $2.33 in run A and $0.82 in run B, and its median wall time halved. This is probably prompt-cache warmth. One seed cannot separate a real effect from this noise.
+## What each fix did
 
-## Every intervention was false
+Every hidden-test oracle passed in every run, so no block or advice prevented a failure. A verdict counts as false here when the evidence ADR asked for was already in the run.
 
-Every hidden-test oracle passed in both evals, so no block or advice prevented a failure. Reading the gate transcripts of run B shows more: in all four runs, the agent did exactly what the feedback asks for.
-1. It fixed the bug.
-2. It stashed the fix with `git stash`, ran the tests and saw them fail.
-3. It restored the fix and saw them pass.
+| | A | B | C | D |
+|---|---|---|---|---|
+| Gate blocks | 11 | 8 | 4 | 3 |
+| Gate runs ended by the block limit (`max_consecutive_blocks_per_claim`) | 4/4 | 4/4 | 0/4 | 0/4 |
+| Gate runs ending with both claims supported | 0/4 | 0/4 | 4/4 | 4/4 |
+| Non-allow verdicts, gate and advise arms | 19 | 16 | 8 | 6 |
+| False ones, from the transcripts | 19 | 16 | 3 | 1 |
+| Gate: extra cost / added median wall vs off | +37% / +86 s | +38% / +22 s | +24% / +11 s | +17% / +14 s |
 
-ADR still refused the stop twice in each run. The third stop got through only because of the block-limit guardrail (`max_consecutive_blocks_per_claim`).
-
-| | Run A | Run B |
-|---|---|---|
-| Non-allow verdicts (gate + advise arms) | 19 | 16 |
-| On claim template `original_failure_reproduced_then_passes` | 19 | 16 |
-| On any other template | 0 | 0 |
-| Gate runs ended by the block-limit guardrail | 4/4 | 4/4 |
-
-**Why the checker misread the evidence.** All four agents changed files only through Bash (`python3 - <<EOF`, `sed -i`, `git stash`), never through the Edit tool. They also edited and tested in the same Bash call, often running the tests twice (fix stashed, then restored). The ledger files each tool call as one step, so two things go wrong:
-
-1. **Test runs in the same call as a change never count as after it.** A test counts only if its step comes strictly after the change's step. "The full suite passed after your last change" therefore never fires, and "existing behavior still works" stayed uncertain in every gate run.
-2. **Two test runs in one output are merged into one run.** The failing test from the stashed run and the passing summary from the restored run end up in one result. Depending on what else the call contained, this reads as "still fails after your last change" or as "failed and later passed with no code change in between".
-
-The audit fixes did help. Run A's other false blocks are gone in run B:
+**A to B: the audit fixes.** These were false readings of the test evidence:
 - `-W error::RuntimeWarning` read as a named test;
 - a renamed test that "still fails";
 - tests after the first line of a command going unseen;
 - normal `pytest -q` output never settling a fix.
 
-What is left is this one pattern, and it shows up in every run.
+**B to C: one Bash call, many steps.** The agents never used the Edit tool. They edited through Bash (`python3 - <<EOF`, `sed -i`) and checked the fix in the same call: tests with the fix stashed (fail), then restored (pass). The ledger filed the whole call as one step, so three things went wrong:
+- test runs never counted as after the change;
+- the two runs merged into one;
+- `pytest -q 2>&1` counted as a targeted run, so "existing behavior still works" never became supported.
+
+**C to D: stash, fail, pop, no rerun.** Three runs in C ended with `git stash pop` and no test after it. ADR treated the pop as a fresh change with no test after it. Runs between a stash and its pop now count as before the change, and the run before the stash covers the restored code.
+
+**The four gate runs from B are now regression fixtures** (`tests/fixtures/trajectories/eval_*_stash_check.jsonl`). Replayed at gate, both claims are supported in each.
+
+## What remains in run D
+
+| Verdict | Count | Correct? |
+|---|---|---|
+| "Passed, but no test was seen failing before your change" at the first stop (3 gate blocks, 2 advise) | 5 | Yes: the agent had not shown the test failing without the fix. After the block it did, and the stop was allowed |
+| `find .adr ... -exec cat` flagged as changing ADR's own record | 1 | No: the command only reads. The protection rule matches any `.adr` path, read or write |
+
+So the checker now reads these agents' evidence correctly. Whether the policy should ask for the failing run at all is a separate question. On these tasks the agents' fixes were right without it, so each block cost a turn and changed nothing. That is the kind of question M5's learner is for, and it needs tasks where ADR off can fail before it has an answer.
 
 ## Recurring failures by template key
 
-Only one template ever fired: `original_failure_reproduced_then_passes`, with 16 of 16 verdicts in run B. They all have one cause, a checker bug. None is a recurring agent failure the M5 learner could mine: the agents did not fail.
+| | A | B | C | D |
+|---|---|---|---|---|
+| `original_failure_reproduced_then_passes` | 19 | 16 | 8 | 5 |
+| `protected_adr_state` (pre-action guardrail) | 0 | 0 | 0 | 1 |
+| Any other template | 0 | 0 | 0 | 0 |
 
-So our four tasks give the learner nothing to learn from. Opus 5 solves every one of them with ADR off. This supports the change to step 5.1 of the build plan: the development set has to come from harder public tasks, SWE-bench Pro repos kept apart from the held-out set. Growing our own easy tasks would not help. The count of failures per template key can't size 5.1's splits yet. The first run on public tasks has to.
+None of these is a recurring agent failure the M5 learner could mine, because the agents did not fail. Our four tasks give the learner nothing to learn from.
+
+This supports the change to step 5.1 of the build plan: the development set has to come from harder public tasks, SWE-bench Pro repos kept apart from the held-out set. Growing our own easy tasks would not help. The count of failures per template key can't size 5.1's splits yet. The first run on public tasks has to.
 
 ## Decision
 
-This is the plan's third case, "the gate hurts": gate adds about 20–90 s and 37–38% more cost per run, with only false interventions and no gain. Following the plan, fix M1's checker before any model tier, and before M5's trials.
+M1 closes, and M5 can start.
 
-1. **Fix intra-call ordering in the ledger.** Split one tool output into one test run per summary line. Treat test runs in the same call as a change as coming after it. Count a run made with the fix stashed as "without your change". Add the four run-B trajectories to `tests/fixtures/trajectories/` as regression cases; they are exactly the cases 5.6 asks for.
-2. **Rerun this eval.** It passes when gate blocks nothing on these four tasks, because the agents provide the evidence.
-3. **Then run the 1-seed check on public tasks from 5.1.** About 10 SWE-bench Pro tasks plus these four, 42 runs. It measures real cost, and gives the first tasks where off can fail.
+- **The checker is fit for M5.** On these runs it reads the evidence correctly, and its remaining interventions follow the policy as written. Gate's cost here is 17% and 14 s per run, all of it from asking for the failing run.
+- **The next step is 5.0, then the 1-seed check from 5.1.** About 10 SWE-bench Pro tasks plus these four, 42 runs. It measures real cost and gives the first tasks where ADR off can fail. Until then, no number here says whether the gate helps.
+- **Before that check, fix the `.adr` read-only false positive.** A read of ADR's own files should not count as protected. It is small and lands on the pre-action path every run takes.
+- **Audit findings 10–12 should be fixed before any public benchmark result:**
+  - 10: the oracle bypass;
+  - 11: the oracle and other arms being readable;
+  - 12: API errors scored as failures.
+
+  The 1-seed check is not published, so they don't block it.
 
 **Cost notes for the plan:**
-- Small tasks cost $0.20–1.16 per run on Opus 5, against the $0.10–0.30 the plan assumed for Sonnet.
+- Small tasks cost $0.19–1.16 per run on Opus 5, against the $0.10–0.30 the plan assumed for Sonnet.
 - The M5 estimate in the build plan assumes Sonnet. On Opus 5 it is likely 2–4× higher.
 - Which model to benchmark with is still an open question for 5.0.
 
@@ -90,4 +119,5 @@ This is the plan's third case, "the gate hurts": gate adds about 20–90 s and 3
 
 - Seeds above 1, so no confidence intervals.
 - Audit findings 7–20 are not fixed. Finding 15 is why the report's "Outcome" row is wrong.
-- Whether agents behave the same with the Edit tool available but different permission settings. Every arm ran with `--dangerously-skip-permissions`.
+- Runs where the agent uses the Edit tool. Every arm ran with `--dangerously-skip-permissions`, and these agents edited only through Bash. The Edit path is covered by unit tests only.
+- jest and go tests in one Bash call: the per-run split is for pytest output only.
