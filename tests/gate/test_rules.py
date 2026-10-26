@@ -131,3 +131,48 @@ def test_bad_regex_fails_policy_load() -> None:
         GatePolicy.model_validate({"commands": {"external": [{"match": "(", "why": "x"}]}})
     with pytest.raises(ValueError):
         GatePolicy.model_validate({"commands": {"read_only": ["["]}})
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "curl -X POST https://api.example.com/x",
+        "curl -XPUT https://api.example.com/x",
+        "curl -sX DELETE https://api.example.com/x",
+        "curl --request=PATCH https://api.example.com/x",
+        "curl -X post https://api.example.com/x",
+        "curl -d @body.json https://api.example.com/x",
+        "curl --data x=1 https://api.example.com/x",
+        "curl --data-binary @f https://api.example.com/x",
+        "curl --json '{}' https://api.example.com/x",
+        "curl -F file=@a.txt https://api.example.com/x",
+        "curl -T a.txt https://api.example.com/x",
+        "curl --upload-file a.txt https://api.example.com/x",
+        "wget --post-data=x=1 https://example.com",
+        "wget --method=DELETE https://example.com/x",
+    ],
+)
+def test_write_flag_first_is_external(command: str) -> None:
+    """Regression: the rules needed whitespace before the flag, which `curl .*` had
+    already consumed when the flag came first, the most common form."""
+    cls = classify_command(command, GATE)
+    assert (cls.side_effect_class, cls.why) == (
+        "external",
+        "sends a write request over the network",
+    )
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "curl -f https://example.com",  # --fail, not -F
+        "curl -D headers.txt https://example.com",  # --dump-header, not -d
+        "curl -fsSL https://example.com/install.sh -o install.sh",
+        "curl -X GET https://example.com",
+        "curl https://example.com/data-export",
+        "wget https://example.com/file.tgz",
+        "wget -O out.html https://example.com",
+    ],
+)
+def test_reads_and_downloads_are_not_external(command: str) -> None:
+    assert classify_command(command, GATE).side_effect_class != "external"
