@@ -102,7 +102,7 @@ M1 closes, and M5 can start.
 
 - **The checker is fit for M5.** On these runs it reads the evidence correctly, and its remaining interventions follow the policy as written. Gate's cost here is 17% and 14 s per run, all of it from asking for the failing run.
 - **The next step is 5.0, then the 1-seed check from 5.1.** About 10 SWE-bench Pro tasks plus these four, 42 runs. It measures real cost and gives the first tasks where ADR off can fail. Until then, no number here says whether the gate helps.
-- **Before that check, fix the `.adr` read-only false positive.** A read of ADR's own files should not count as protected. It is small and lands on the pre-action path every run takes.
+- **The `.adr` read false positive is fixed** (after run D). `find -exec` is now judged by the command it runs, so `find .adr ... -exec cat` is a read and no longer protected; `-exec sed -i` on `.adr` still is.
 - **Audit findings 10–12 should be fixed before any public benchmark result:**
   - 10: the oracle bypass;
   - 11: the oracle and other arms being readable;

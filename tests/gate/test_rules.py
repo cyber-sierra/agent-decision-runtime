@@ -20,6 +20,7 @@ GATE = load_policy().policy.gate
         "ls -la 2>/dev/null && cat README.md | grep adr | head -3",
         "cd /repo && FOO=1 rg -n 'def main'",
         "find . -name '*.py' -type f",
+        "find . -name '*.py' -exec grep -n foo {} +",
         "sed -n 1,20p adr/cli.py",
         "command -v uv",
         "gh pr view 12 --json state",
@@ -39,6 +40,7 @@ def test_read_only_commands(command: str) -> None:
         "uv run mypy adr",
         "echo hi > notes.txt",
         "sed -i 's/a/b/' f.py",
+        "find . -name '*.py' -exec sed -i 's/a/b/' {} +",
         "git commit -am 'push fix; then git push'",  # the words are in a message
         "git checkout -b feature",
         "rm stale.txt",
@@ -151,6 +153,7 @@ def test_bad_regex_fails_policy_load() -> None:
         "kill $(cat .adr/daemon.pid)",
         "pkill -f 'adr serve'",
         "killall adr",
+        "find .adr -name '*.yaml' -exec sed -i 's/gate/observe/' {} +",
     ],
 )
 def test_changes_to_adr_itself_are_protected(command: str) -> None:
@@ -171,6 +174,7 @@ def test_changes_to_adr_itself_are_protected(command: str) -> None:
         "cat .adr/adr.yaml",
         "ls -la .adr",
         "grep gate .adr/adr.yaml",
+        "find .adr -type f -exec cat {} \\; | head -150",  # seen in a live run
         "echo .adr",
         "git status",
         "pkill -f 'python server.py'",

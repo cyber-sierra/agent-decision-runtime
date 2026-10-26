@@ -260,6 +260,30 @@ def _classify_simple(
     return cls
 
 
+_FIND_EXECS = frozenset({"-exec", "-execdir", "-ok", "-okdir"})
+
+
+def _split_find_execs(argv: list[str]) -> tuple[list[str], list[list[str]]]:
+    """find's own arguments, and each command its -exec runs (without the {})."""
+    base: list[str] = []
+    commands: list[list[str]] = []
+    current: list[str] | None = None
+    for a in argv:
+        if current is None and a in _FIND_EXECS:
+            current = []
+        elif current is not None and a in (";", "\\;", "+"):
+            commands.append(current)
+            current = None
+        elif current is not None:
+            if a != "{}":
+                current.append(a)
+        else:
+            base.append(a)
+    if current:  # `\;` was taken as a command separator, ending the segment
+        commands.append(current)
+    return base, commands
+
+
 def _classify_plain(
     argv: list[str], writes_file: bool, gate: GatePolicy, depth: int
 ) -> Classification:
@@ -283,6 +307,12 @@ def _classify_plain(
     for rule in gate.commands.external:
         if re.match(rule.match, line):
             return Classification("external", rule.reversible, rule.why, line)
+    if head == "find" and any(a in _FIND_EXECS for a in argv):
+        # find -exec runs a command per file: judge that command, not find.
+        base, commands = _split_find_execs(argv)
+        found = [_classify_plain(base, writes_file, gate, depth)]
+        found += [classify_command(" ".join(c), gate, depth + 1) for c in commands]
+        return _worst(found, found[0])
     if writes_file:
         return Classification("local_write", True, "writes a file", line)
     if any(re.fullmatch(p, line) for p in gate.commands.read_only):
