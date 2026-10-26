@@ -250,3 +250,16 @@ def test_harness_prefill_does_not_unprotect(runtime: Runtime) -> None:
         }
     )
     assert v.decision == "block"
+
+
+def test_lowering_the_level_does_not_apply_mid_run(runtime: Runtime) -> None:
+    """Regression: the command rules catch `adr level observe`, but not
+    `cd .adr; echo ... > adr.yaml` or `python -m adr.cli level observe`. Whatever
+    writes the config, a lower level must not reach the running session."""
+    s = Session(runtime)
+    stop = {"checkpoint": "pre_completion", "agent_message": "Done."}
+    assert s.send(stop).decision == "block"
+    s.rt.configure(user_levels={"claude_code": "observe"})  # the daemon's reload
+    s.edit("config/http.py")  # new evidence, so the loop guard doesn't decide
+    assert s.send(stop).decision == "block"
+    assert runtime.store.get_run("s1")["capability"] == "gate"  # type: ignore[index]

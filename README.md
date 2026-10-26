@@ -51,7 +51,7 @@ such as a development virtualenv's.
 | --- | --- |
 | `/adr:status` | This session's claims and whether each is supported |
 | `/adr:why` | The last verdict that was not a plain allow: claim, feedback, guardrail hits |
-| `/adr:level [observe\|advise\|gate\|ask_human]` | Show or set the intervention level. It applies from the next event, without restarting |
+| `/adr:level [observe\|advise\|gate\|ask_human]` | Show or set the intervention level. Raising it applies from the next event; lowering it applies from the next session, so an agent can't lower its own level |
 | `/adr:report` | This session's report as Markdown (needs `adr report`) |
 | `/adr:setup` | Choose the decomposer model and the intervention level |
 

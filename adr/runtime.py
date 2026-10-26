@@ -128,9 +128,9 @@ class Runtime:
         cost_cap_usd: float | None = None,
         config_hash: str | None = None,
     ) -> None:
-        """Apply the user's config. Called again when it changes: the level applies
-        to running runs from their next event; the decomposer and the cost cap
-        apply to runs that start afterwards."""
+        """Apply the user's config. Called again when it changes: a higher level
+        applies to running runs from their next event; a lower level, the
+        decomposer and the cost cap apply to runs that start afterwards."""
         self._user_levels = dict(user_levels or {})
         self._cost_cap_usd = cost_cap_usd
         self._config_hash = config_hash
@@ -506,9 +506,10 @@ class Runtime:
 
     def _handle(self, event: DecisionEvent) -> Verdict:
         run = self._run_for(event)
-        # The user may have changed the level since the last event (`adr level`).
+        # The user may have raised the level since the last event (`adr level`). A
+        # lower level waits for the next run: the agent can write the config too.
         level_now = self._run_level(run.harness)
-        if level_now != run.capability:
+        if _LEVEL_RANK[level_now] > _LEVEL_RANK[run.capability]:
             if _LEVEL_RANK[run.capability] < _LEVEL_RANK["gate"] <= _LEVEL_RANK[level_now]:
                 # Blocks proposed below gate were delivered as advice at most, so
                 # the agent never had to answer them: start the streaks afresh

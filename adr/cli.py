@@ -310,7 +310,10 @@ def cmd_level(args: argparse.Namespace) -> int:
     if health is None:
         print(f"ADR level for {args.harness}: {args.level} (the daemon reads it when it starts)")
     elif health.get("intervention", {}).get(args.harness) == args.level:
-        print(f"ADR level for {args.harness}: {args.level}, from the next event")
+        print(
+            f"ADR level for {args.harness}: {args.level}. A higher level applies from the"
+            " next event, a lower one from the next session."
+        )
     else:
         print(
             f"ADR level for {args.harness} written as {args.level}, but the running daemon"
@@ -356,7 +359,7 @@ def cmd_setup(args: argparse.Namespace) -> int:
     print(f"wrote {path}:")
     print(config.to_yaml().rstrip() or "(empty: all defaults)")
     if _notify_daemon(project) is not None:
-        # The level reloads live; a new decomposer applies to new sessions.
+        # A higher level reloads live; a lower level and a new decomposer apply to new sessions.
         print("The running daemon picked it up; a new decomposer applies to new sessions.")
     return 0
 
@@ -408,7 +411,7 @@ def build_parser() -> argparse.ArgumentParser:
     with_project(p, default=None)
     p.set_defaults(func=cmd_why)
 
-    p = sub.add_parser("level", help="show or set the intervention level (reloads live)")
+    p = sub.add_parser("level", help="show or set the intervention level (raising it applies live)")
     p.add_argument("level", nargs="?", choices=levels)
     p.add_argument("--harness", default="claude_code")
     with_project(p, default=None)
