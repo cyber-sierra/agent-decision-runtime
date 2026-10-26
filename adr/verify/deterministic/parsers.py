@@ -60,8 +60,9 @@ def _tokens(command: str) -> list[str]:
 
 
 def _segments(command: str) -> list[list[str]]:
-    """Split a shell line on && ; || | into token lists."""
-    parts = re.split(r"&&|\|\||;|\|", command)
+    """Split a shell command on && ; || | and newlines into token lists. A
+    backslash-newline continues the line."""
+    parts = re.split(r"&&|\|\||;|\||\n", command.replace("\\\n", " "))
     return [t for t in (_tokens(p) for p in parts) if t]
 
 

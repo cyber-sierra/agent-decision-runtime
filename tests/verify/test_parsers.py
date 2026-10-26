@@ -111,6 +111,8 @@ def test_go_without_verbose_counts_ok_packages() -> None:
         ("pytest tests", "pytest", "suite"),
         ("npx jest src/payments", "jest", "targeted"),
         ("go test ./internal/payments/...", "go", "targeted"),
+        ("git diff\npython3 -m pytest -q", "pytest", "suite"),
+        ("python3 -m pytest \\\n  tests/test_a.py", "pytest", "targeted"),
     ],
 )
 def test_detection_and_scope(command: str, runner: str, scope: str) -> None:
