@@ -40,7 +40,7 @@ def _spool(project: Path, entry: dict[str, Any]) -> None:
 
         path = paths.spool_path(project)
         path.parent.mkdir(parents=True, exist_ok=True)
-        line = default_redactor(json.dumps({"at": time.time(), **entry}, default=str)) + "\n"
+        line = default_redactor.dumps({"at": time.time(), **entry}) + "\n"
         fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
         try:
             os.write(fd, line.encode())

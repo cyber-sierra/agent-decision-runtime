@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import json
 import re
 from collections.abc import Iterable
+from typing import Any
 
 REDACTED = "[REDACTED]"
 
@@ -35,6 +37,20 @@ class Redactor:
         for pattern in self._whole:
             text = pattern.sub(REDACTED, text)
         return _KEY_VALUE.sub(lambda m: m.group(1) + REDACTED, text)
+
+    def dumps(self, obj: Any, **kwargs: Any) -> str:
+        """JSON with every string value redacted. Redacting the JSON text instead
+        would eat the backslash before an escaped quote and break the JSON."""
+        return json.dumps(self._tree(obj), **kwargs)
+
+    def _tree(self, obj: Any) -> Any:
+        if isinstance(obj, dict):
+            return {k: self._tree(v) for k, v in obj.items()}
+        if isinstance(obj, list | tuple):
+            return [self._tree(v) for v in obj]
+        if obj is None or isinstance(obj, bool | int | float):
+            return obj
+        return self(obj if isinstance(obj, str) else str(obj))
 
 
 default_redactor = Redactor()

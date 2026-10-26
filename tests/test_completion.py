@@ -220,6 +220,24 @@ def test_acknowledged_uncertainty_is_reported_not_blocked(runtime: Runtime) -> N
     )
 
 
+def test_admitting_uncertainty_does_not_excuse_a_refuted_claim(runtime: Runtime) -> None:
+    s = Session(runtime)
+    for step in list(read_trajectory(TRAJ / "bugfix_reproduced_then_passes.jsonl"))[:5]:
+        s.send(step)
+    s.bash(
+        "pytest tests/test_dates.py::test_parse_z_suffix -q",
+        "tests/test_dates.py::test_parse_z_suffix PASSED\n1 passed in 0.1s\n",
+        0,
+    )
+    s.bash(
+        "pytest -q", "FAILED tests/test_dates.py::test_other - x\n1 failed, 4 passed in 0.1s\n", 1
+    )
+    # The hedge covers both claims, but the suite did run, and it failed.
+    v = s.stop("parse_date is fixed and I could not run the full suite.")
+    assert v.decision == "block"
+    assert _claims(s.rt, "s1")["existing_tests_still_pass"] == "refuted"
+
+
 def test_stop_without_task_start_uses_the_default_task_type(runtime: Runtime) -> None:
     s = Session(runtime)
     v = s.stop("Done.")

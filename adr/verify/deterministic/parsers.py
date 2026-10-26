@@ -28,9 +28,10 @@ class TestRun:
 
     @property
     def ok(self) -> bool:
-        if self.exit_code is not None:
-            return self.exit_code == 0 and self.failed == 0
-        return self.failed == 0 and self.passed > 0
+        # A run that passed no tests shows nothing: `go test` with no test files,
+        # `pytest --collect-only`, or a summary cut off by `| head`.
+        exit_ok = self.exit_code is None or self.exit_code == 0
+        return exit_ok and self.failed == 0 and self.passed > 0
 
     def failing(self) -> list[str]:
         return [name for name, s in self.cases.items() if s == "failed"]
@@ -116,25 +117,93 @@ def detect_runner(command: str) -> tuple[Runner, list[str]] | None:
     return None
 
 
+# Options whose value is the next word, so the value isn't read as a path.
+_VALUE_OPTS: dict[Runner, frozenset[str]] = {
+    "pytest": frozenset(
+        [
+            "-k",
+            "-m",
+            "-W",
+            "-p",
+            "-o",
+            "-c",
+            "-r",
+            "-n",
+            "--tb",
+            "--rootdir",
+            "--basetemp",
+            "--maxfail",
+            "--deselect",
+            "--ignore",
+            "--confcutdir",
+            "--durations",
+            "--junitxml",
+            "--log-level",
+            "--timeout",
+        ]
+    ),
+    "jest": frozenset(
+        [
+            "-t",
+            "-c",
+            "-w",
+            "--testNamePattern",
+            "--config",
+            "--maxWorkers",
+            "--reporters",
+            "--testTimeout",
+            "--selectProjects",
+            "--shard",
+        ]
+    ),
+    "go": frozenset(
+        [
+            "-run",
+            "-skip",
+            "-count",
+            "-timeout",
+            "-p",
+            "-parallel",
+            "-tags",
+            "-bench",
+            "-coverprofile",
+            "-covermode",
+            "-coverpkg",
+            "-o",
+            "-exec",
+            "-ldflags",
+            "-gcflags",
+        ]
+    ),
+}
+# Paths that mean "everything", not one folder or file.
+_WHOLE_SUITE = frozenset({".", "./", "tests", "tests/", "test", "test/", "./tests", "./..."})
+
+
+def positional(runner: Runner, args: list[str]) -> list[str]:
+    """The test paths or packages a command names, without option values."""
+    out: list[str] = []
+    skip = False
+    for a in args:
+        if skip:
+            skip = False
+        elif a in _VALUE_OPTS[runner]:
+            skip = True
+        elif not a.startswith("-"):
+            out.append(a)
+    return out
+
+
 def _scope(runner: Runner, args: list[str]) -> Scope:
-    if runner == "pytest":
-        targeted = any(
-            "::" in a or a in ("-k", "-m", "--lf", "--last-failed") or a.endswith(".py")
-            for a in args
-        )
-    elif runner == "jest":
-        targeted = any(
-            a in ("-t", "--testNamePattern", "--onlyChanged", "-o")
-            or re.search(r"\.(test|spec)\.[cm]?[jt]sx?$", a)
-            for a in args
-        )
-    else:
-        pkgs = [a for a in args if not a.startswith("-")]
-        targeted = (
-            "-run" in args
-            or any(a.startswith("-run=") for a in args)
-            or (bool(pkgs) and not any(p.endswith("...") for p in pkgs))
-        )
+    flags = {a.split("=", 1)[0] for a in args if a.startswith("-")}
+    selecting = {
+        "pytest": {"-k", "-m", "--lf", "--last-failed"},
+        "jest": {"-t", "--testNamePattern", "--onlyChanged", "-o"},
+        "go": {"-run"},
+    }[runner]
+    targeted = bool(flags & selecting) or any(
+        p not in _WHOLE_SUITE for p in positional(runner, args)
+    )
     return "targeted" if targeted else "suite"
 
 
@@ -165,7 +234,7 @@ def _parse_pytest(text: str, args: list[str], run: TestRun) -> None:
                 run.failed += int(count)
     # pytest -q prints no per-test lines. When the command named exactly the
     # tests that ran, the summary settles each of them.
-    named = [a for a in args if "::" in a]
+    named = [a for a in positional("pytest", args) if "::" in a]
     if not run.cases and named and run.passed + run.failed == len(named):
         if run.failed == 0:
             run.cases = {n: "passed" for n in named}
@@ -199,7 +268,9 @@ _GO_STATUS: dict[str, TestStatus] = {"PASS": "passed", "FAIL": "failed", "SKIP":
 def _parse_go(text: str, run: TestRun) -> None:
     for status, name in _GO_CASE.findall(text):
         run.cases[name] = _GO_STATUS[status]
-    run.passed = len(run.passing())
+    # Without -v, go test prints one `ok  pkg` line per passing package and no
+    # per-test lines; `?  pkg [no test files]` counts as nothing.
+    run.passed = max(len(run.passing()), len(re.findall(r"^ok\s+\S+", text, re.M)))
     run.failed = len(run.failing()) + len(re.findall(r"^FAIL\s+\S+.*\[build failed\]", text, re.M))
 
 

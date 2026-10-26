@@ -113,3 +113,32 @@ def test_ledger_ignores_non_post_action_and_tracks_seq() -> None:
     assert ledger.seq == 1 and ledger.entries == []
     [entry] = ledger.add(_post("Write", files=["b.py"]), None)
     assert entry.kind == "change" and ledger.last_change() is entry
+
+
+FAIL_Q = (
+    "test",
+    "pytest tests/test_a.py",
+    "FAILED tests/test_a.py::test_b - boom\n1 failed, 1 passed in 0.1s",
+    "1",
+)
+
+
+def test_quiet_failure_then_quiet_pass_is_supported() -> None:
+    """pytest -q names failing tests only; the passing rerun of the same file names
+    none, and still settles them."""
+    passed = ("test", "pytest tests/test_a.py", "..\n2 passed in 0.1s", "0")
+    assert rules.test_failed_then_passed(_ledger(FAIL_Q, EDIT, passed)).status == "supported"
+
+
+def test_a_pass_of_another_file_does_not_settle_the_failure() -> None:
+    other = ("test", "pytest tests/test_other.py", ".\n1 passed in 0.1s", "0")
+    r = rules.test_failed_then_passed(_ledger(FAIL_Q, EDIT, other))
+    assert r.status == "uncertain" and "tests/test_a.py::test_b" in r.reason
+
+
+def test_a_renamed_test_does_not_still_fail() -> None:
+    """A run that lists every test and no longer has the old name drops it."""
+    old = ("test", "pytest -v", "t.py::test_old FAILED\n1 failed in 0.1s", "1")
+    new = ("test", "pytest -v", "t.py::test_new PASSED\n1 passed in 0.1s", "0")
+    r = rules.test_failed_then_passed(_ledger(old, EDIT, new))
+    assert r.status != "refuted" and "test_old" not in r.reason

@@ -74,6 +74,24 @@ def test_go() -> None:
 
 
 @pytest.mark.parametrize(
+    ("command", "output"),
+    [
+        ("go test ./...", "?   \texample.com/app\t[no test files]\n"),
+        ("pytest --collect-only -q", "2 tests collected in 0.01s\n"),
+        ("pytest -q 2>&1 | head -3", "..F\n"),  # the pipe exits 0, the summary is cut off
+    ],
+)
+def test_a_run_that_passed_no_tests_is_not_ok(command: str, output: str) -> None:
+    run = parse_test_run(command, output, 0)
+    assert run is not None and not run.ok
+
+
+def test_go_without_verbose_counts_ok_packages() -> None:
+    run = parse_test_run("go test ./...", "ok  \texample.com/app\t0.01s\n", 0)
+    assert run is not None and run.ok and run.passed == 1
+
+
+@pytest.mark.parametrize(
     ("command", "runner", "scope"),
     [
         ("pytest -q", "pytest", "suite"),
@@ -88,6 +106,11 @@ def test_go() -> None:
         ("uv run pytest -q", "pytest", "suite"),
         ("timeout 300 poetry run pytest tests/test_a.py", "pytest", "targeted"),
         ("git stash && pytest -q; git stash pop", "pytest", "suite"),
+        ("pytest tests/unit/payments/", "pytest", "targeted"),
+        ("python3 -m pytest -q -W error::RuntimeWarning", "pytest", "suite"),
+        ("pytest tests", "pytest", "suite"),
+        ("npx jest src/payments", "jest", "targeted"),
+        ("go test ./internal/payments/...", "go", "targeted"),
     ],
 )
 def test_detection_and_scope(command: str, runner: str, scope: str) -> None:
