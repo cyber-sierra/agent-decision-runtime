@@ -297,3 +297,35 @@ def test_adr_run_checks_use_the_task_workdir(runtime: Runtime, tmp_path: Path) -
     assert claim["status"] == "supported"  # allowed on evidence, not by a guardrail
     # The check's output is evidence in the record.
     assert any(e["kind"] == "check_output" for e in rt.store.evidence_for_run("w1"))
+
+
+def test_settlements_are_recorded_as_checks_once(runtime: Runtime) -> None:
+    s = Session(runtime)
+    s.send(
+        {
+            "checkpoint": "task_start",
+            "task": {"request": "Fix the crash in parse_date", "workdir": "/r"},
+        }
+    )
+    s.edit("lib/dates.py")
+    s.stop("Fixed.")
+    first = runtime.store.checks_for_run("s1")
+    # Nothing new: re-settling the same evidence adds no rows.
+    s.stop("Fixed, really.")
+    assert runtime.store.checks_for_run("s1") == first
+
+    rows = {c["claim_id"]: c for c in first}
+    check = rows["s1/original_failure_reproduced_then_passes"]
+    assert (check["tier"], check["method"], check["model"], check["model_version"]) == (
+        "ledger",
+        "ledger",
+        "reproduced_then_passes",
+        "det-2",
+    )
+    assert check["latency_ms"] >= 0 and check["cost_usd"] == 0.0
+    assert check["result"].startswith("uncertain: ")
+
+    # New evidence that changes the outcome is a new check.
+    s.bash("pytest -q", "48 passed in 1.0s", 0)
+    latest = {c["claim_id"]: c for c in runtime.store.checks_for_run("s1")[len(first) :]}
+    assert latest["s1/existing_tests_still_pass"]["result"].startswith("supported: ")

@@ -95,6 +95,9 @@ class _RunContext:
     templates: dict[str, ClaimTemplate] = field(default_factory=dict)  # by claim id
     ledger: Ledger = field(default_factory=Ledger)
     workdir: Path | None = None
+    # The last settlement recorded as a check, per claim, so a re-settlement
+    # that finds nothing new adds no row.
+    checked: dict[str, str] = field(default_factory=dict)
 
 
 class Runtime:
@@ -240,13 +243,43 @@ class Runtime:
         for claim in ctx.graph.leaves():
             if not claim.check_plan:
                 continue
+            started = time.perf_counter()
             s = router.settle(claim, check_ctx, ledger_only=ledger_only)
+            latency_ms = round((time.perf_counter() - started) * 1000)
             settlements[claim.id] = s
             if s.verifier.method == "none":  # every check was skipped; keep the status
                 continue
+            self._record_settlement(event.run_id, ctx, claim.id, s, latency_ms)
             for changed in ctx.graph.settle(claim.id, s.status, s.evidence, s.verifier):
                 self.store.record_claim(changed)
         return settlements
+
+    def _record_settlement(
+        self,
+        run_id: str,
+        ctx: _RunContext,
+        claim_id: str,
+        s: router.Settlement,
+        latency_ms: int,
+    ) -> None:
+        """Record a settlement as a check, unless it repeats the claim's last one."""
+        v = s.verifier
+        hashes = ",".join(sorted(e.artifact_hash for e in s.evidence))
+        key = f"{s.status}|{v.method}|{v.model}|{v.version}|{s.reason}|{hashes}"
+        if ctx.checked.get(claim_id) == key:
+            return
+        ctx.checked[claim_id] = key
+        self.store.record_check(
+            run_id=run_id,
+            claim_id=claim_id,
+            tier=v.method,
+            method=v.method,
+            model=v.model,
+            model_version=v.version,
+            latency_ms=latency_ms,
+            cost_usd=0.0,
+            result=f"{s.status}: {_clip(s.reason)}",
+        )
 
     # --- decisions ------------------------------------------------------
 
