@@ -1,4 +1,4 @@
-# ADR build plan: M0–M1 in detail, M2–M6 as a roadmap
+# ADR build plan: M0–M2 in detail, M3–M6 as a roadmap
 
 ## Context
 
@@ -101,17 +101,100 @@ Locked decisions honoured throughout:
 
 ---
 
-## M2–M6 roadmap
+## Closing M1 (before M2 starts)
+
+M1 is built across four PRs; what's left is merging it and passing its exit gate.
+
+- **Merge order.** #2 (`adr report`) and #3 (settlements as checks) into `m0-foundations`, then #4 (plugin, rebased if needed), then #1 into `main`. 1.8 (benchmark harness) follows as its own PR.
+- **Live exit-gate run.** Needs a valid Claude Code login on the machine. Install the plugin, run `async_upload` at gate and at advise, and confirm the checks in **Verification (M0–M1)** below.
+- **First paired run.** `adr eval --suite coding --arms off,advise,gate --seeds 1` on the 1.8 tasks.
+- **M1 results memo** (`docs/06-m1-results.md`): success per arm, paired deltas, harm, median added latency, false interventions. It ends with the M2 scope decision:
+  - The deterministic gate closes most of the gap: build M2 for evidence-validity claims only, the one kind deterministic checks can't settle, and move faster to M3.
+  - A gap remains: build M2 in full.
+  - The gate hurts (harm or false interventions outweigh gains): fix M1's policy before any model tier.
+
+---
+
+## M2: Model tiers and calibration
+
+Goal: settle the claims deterministic checks can't, such as "this test exercises completion, not just acceptance" (the blog's example), with a model tier whose "supported" can be trusted. The bar is precision on supported, not coverage: a claim kind whose verifier can't reach the target stays deterministic-only, and its gap goes to the agent as a required check, as in M1.
+
+Steps are ordered so the milestone can stop early with something useful: 2.1–2.5 alone give model-backed checks; 2.6–2.7 make them trustworthy and priced.
+
+### 2.0 Freeze the held-out manifest
+- Before any threshold is tuned, choose the SWE-bench Pro subset for M3 (stratified by repo and language, sized for budget) and the SWE-rebench window after the current model's cutoff.
+- `adr/eval/suites/heldout.yaml` lists task IDs; its sha256 goes in this doc and in every M3 report. Nothing in M2 runs on it.
+
+### 2.1 Model gateway, all roles (`adr/verify/gateway.py`, `adr/config.py`)
+- Roles: decomposer (exists), judge, critic (config only until M4) and the LLM fallback for decisions. Each role has its own model, effort, timeout and token cap.
+- Providers: Anthropic (exists) plus a generic OpenAI-compatible provider, so a judge from another model family is possible. The `anthropic:` only check in `ModelRole` goes.
+- A response cache keyed by (role, prompt version, model, sha256 of the evidence packet), stored in the artifact store. Replays and calibration runs reuse answers instead of paying again, and tests run on recorded answers (cassettes) with no network.
+- Every call is already recorded in `checks` (model, version, latency, cost); add the evidence-packet hash so a verdict can be reproduced.
+
+### 2.2 Evidence packets (`adr/verify/evidence.py`)
+- Builds what a model sees for one claim: the claim, its kind and the question; then selected artifacts as quoted, typed fields (test source read through the read-only runner, test output, diff hunks, file excerpts), each with its hash.
+- Selectors live in the policy per template, e.g. "the test the ledger saw fail, its source, and the diff of files it imports".
+- Size cap per packet and per artifact, with truncation marked rather than silent. Redaction runs before anything leaves the machine.
+- Evidence is data: models answer only through structured output, and the packet never sits in the system prompt.
+
+### 2.3 T2 decision models (`adr/verify/decision_models/`)
+- `base.py`: the design's `DecisionModel` protocol and `Decision` model (choice, score, latency, cost, model).
+- `llm_fallback.py` first: a gateway model forced to supported, refuted or uncertain plus a score. It unblocks everything else without vendor access.
+- `jev.py`: first vendor backend, built against Jev's API once we have access and docs. Contract tests run against recorded responses; one opt-in live test runs when `ADR_JEV_TOKEN` is set.
+- `openai_decisions.py`: second backend, same contract tests. Laya stays out until asked for.
+- Config per backend: endpoint or region, the env var holding the token, model ID, latency budget, abstain threshold. Tokens are read from the environment or OS keychain only.
+
+### 2.4 T3 judge (`adr/verify/judge.py`)
+- Structured output: choice, score, a one-sentence reason, and the evidence hashes it relied on. A verdict citing a hash not in its packet, or citing none, is uncertain.
+- Setup warns when the judge shares the agent's model family.
+- Prompt versions live in code next to the judge and are pinned in the record, like the decomposer's.
+
+### 2.5 Router ladder T0–T3 (`adr/verify/router.py`, catalog, policy v5)
+- New catalog kinds with `runs: "model"`: `decide` (T2) and `judge` (T3), taking a question template and evidence selectors.
+- The router climbs T0 → T1 → T2 → T3, and escalates only when the answer is uncertain and budget remains. Per claim kind, policy thresholds map scores to supported, refuted or uncertain (`router.thresholds`); until calibration exists the defaults keep model tiers at advise only.
+- Deadline-aware: pre-action stays at T0–T1 (1.5 s) unless the measured T2 p95 fits; pre-completion may go to T3 (60 s). Model cost counts against the run's cap, which the risk gate already honours.
+- Policy v5 adds evidence-validity templates for bugfix and feature runs, e.g. "the reproducing test exercises the reported failure, not just acceptance", with check plans `[ledger, decide, judge]`. Claim confidence and `resolved_by` are recorded for every model verdict.
+
+### 2.6 Labels and calibration (`adr/verify/calibration.py`, `adr/record/`, `adr/eval/`)
+- A `labels` table (new migration): claim, label, source (oracle, human, AgentRewardBench), labeller, time. Outcome labels are written automatically from hidden-test results after each benchmark run.
+- `adr label`: shows a claim and its evidence with the model's verdict hidden, takes one label, and keeps two labellers' answers apart. A third resolves disagreements. It reports Cohen's kappa per claim kind.
+- An AgentRewardBench importer turns its expert-annotated trajectories into judge questions, so the judge can be calibrated before our labels exist.
+- Calibration per (model, model version, claim kind): isotonic regression, or temperature scaling when data is thin; expected calibration error reported. Thresholds are chosen for 0.95 precision on supported, with a confidence interval. Calibration files are content-addressed and pinned per run like the policy.
+- A model version change marks its calibration stale; the runtime treats that tier as advise-only until it is recalibrated.
+
+### 2.7 Measured latency, cost and default budgets
+- `adr models bench`: replays a fixed set of claims through each configured backend and reports p50/p95 latency, cost per claim, and abstention rate.
+- Results in `docs/07-model-measurements.md`. Jev's 70–500 ms and OpenAI's 10× figures are checked here, not assumed.
+- Default per-run cost cap and per-checkpoint tier limits are set from these numbers, in policy and in the config setup writes.
+
+### 2.8 Full `/adr setup` (`plugin/commands/setup.md`, `adr/config.py`)
+- System 1 (T2): Jev, OpenAI Decisions, or the LLM fallback, with the inputs from 2.3.
+- System 2: decomposer, judge (with the same-family warning), critic (off until M4).
+- Intervention level and cost cap, as in M1.
+- One test call per model, showing its latency before saving; the config hash is pinned per run.
+
+### 2.9 Benchmark arms and metrics (`adr/eval/`)
+- New arms on the development set (our tasks): deterministic gate only (M1), plus T2, plus T2 and T3. Each runs at advise and at gate, at least 3 seeds.
+- New metrics from the labels: verifier precision on supported per tier and claim kind, expected calibration error, abstention rate, false intervention rate. `adr report` shows each model verdict with its calibrated score.
+
+**M2 exit gate:** in a live Claude Code session, an evidence-validity claim is settled by T2 or T3 with a calibrated score, and the async-upload run is blocked because its test checks acceptance, not completion. For each claim kind with a model tier, precision on supported is at least 0.95 on held-apart labels with its interval reported, or that tier ships off for that kind. Measured latencies and default budgets are documented. The held-out manifest is frozen. The paired development-set run shows whether the model tiers add success over the deterministic gate; if they don't beyond the interval, they ship off by default (the design's kill criterion).
+
+**Can run in parallel.** After 2.0: 2.1 with 2.2, and the labels table from 2.6. Then 2.3 (fallback first) with 2.4. 2.5 needs both. Jev's backend waits only on access, and the rest doesn't wait for it.
+
+**Needed from outside the code:** Jev API docs, access and data terms; OpenAI Decisions access; the names of two or three labellers; and a model-spend budget for calibration and the 3-seed arms.
+
+---
+
+## M3–M6 roadmap
 
 The milestone diagram in the doc is embedded content I couldn't see, so these are inferred from the doc's text. Each item needs to be checked against that diagram.
 
-- **M2: Model tiers and calibration.** Full model gateway, T2 decision-model interface (Jev, Laya, OpenAI Decisions, LLM fallback), T3 judge that must cite evidence hashes, `calibration.py` (isotonic/temperature scaling, ECE), measured vendor latencies, full `/adr setup`, AgentRewardBench judge calibration, start of the labelling protocol, default budgets set from measurements.
-- **M3: Coding benchmark and first report.** SWE-bench Pro, a SWE-rebench window and our own tasks. All arms from the blog, at least 3 seeds, McNemar's test and paired bootstrap, and a published report on success, harm, cost and latency.
+- **M3: Coding benchmark and first report.** Runs once on the held-out manifest frozen in 2.0 (SWE-bench Pro plus a SWE-rebench window), with our own tasks reported separately as the development set. All arms from the blog, at least 3 seeds, McNemar's test and paired bootstrap, and a published report on success, harm, cost and latency.
 - **M4: Critic, pentest and browsing.** `critic/` with the Objection contract and a single round, the SDK adapter (Strix, Jev Ultrafast), CVE-Bench, the WebArena-Verified hard subset through BrowserGym, the `adr ui` viewer, and OTel export to LangSmith and Langfuse.
 - **M5: Learning loop.** `policy/learner/` (mine, propose, try, gate, keep), held-out gating and a replay-based regression suite.
 - **M6: Further adapters and candidate suites.** DeepSeek Harness and Codex adapters per the spike, plus scoping for the compliance and infra suites.
 
-## Critical files (new)
+## Critical files (M0–M1)
 - `adr/core/{events,verdict,claims,session,capability}.py`
 - `adr/record/{store,artifacts,redact}.py`
 - `adr/gate/rules.py`, `adr/claims/{decompose,graph,reconcile}.py`
@@ -119,15 +202,16 @@ The milestone diagram in the doc is embedded content I couldn't see, so these ar
 - `adr/adapters/{claude_code,replay}/`, `plugin/`, `adr/cli.py`
 - `adr/policy/default.yaml`, `docs/05-adapter-capability-matrix.md`
 
-## Verification
+## Verification (M0–M1)
 - `uv run pytest`: model round-trips, downgrade matrix, graph propagation (property tests), guardrails, parsers, and replaying the fixtures against snapshot records.
 - `uv run lint-imports` enforces the adapter boundary.
 - Fail-open: kill the daemon, then run `echo '<fixture>' | adr hook pre_action`. It should return allow and record the event as unchecked.
 - End to end: install the plugin locally, run Claude Code on `eval/tasks/coding/async_upload`, and confirm that `/adr status` shows the graph, that a premature stop is blocked at gate level and only advised at advise level, and that `adr report` renders the run.
 - Benchmark smoke test: `adr eval --suite coding --arms off,advise,gate --seeds 1` on 3 tasks finishes and writes paired results.
 
-## Open items carried forward (not blocking M0–M1)
-- Who authors our own tasks.
-- Decision-model access and terms.
-- Who does the labelling.
-- Whether the IM8 code-fix eval set feeds the coding suite.
+## Decisions on the open items (2026-10-25)
+- **Own tasks.** We author them, and they are the development set: tuned against freely.
+- **Held-out set.** Public suites, not tasks we write: SWE-bench Pro as the primary held-out set, with SWE-rebench windows after each model's training cutoff as the contamination check. The held-out subset is chosen and frozen before any policy tuning, and its failures are never tuned against. Kaggle is not used; it has no repo-level coding tasks with hidden tests.
+- **Decision models.** End users bring their own: `/adr setup` takes the endpoint, the env var holding the token, and the model ID, and keys never reach config or the record. Jev is the first T2 backend; the OpenAI Decisions API follows as a second backend behind the same interface. We still need our own Jev access, with terms that allow sending benchmark trajectories and publishing results, to measure latency and calibrate. The LLM fallback is the backstop if access is slow.
+- **Labelling.** It is ground truth for calibrating the T2 and T3 verifiers. Outcome claims are labelled automatically by hidden tests. Evidence-validity and assumption claims are labelled blind by two engineers, with a third settling disagreements (Cohen's kappa reported), about 200 claims per kind. AgentRewardBench calibrates the judge until our own labels exist. Who the labellers are is still open; it is not needed before M2's calibration step.
+- **IM8 code-fix eval set.** Not in the coding suite for now.
