@@ -162,3 +162,23 @@ def test_a_heredoc_body_is_not_a_command() -> None:
     command = "pytest -q\npython3 - <<'EOF'\nassert 1 > 0\nEOF"
     script = ("test", command, "..\n2 passed in 0.1s", "0")
     assert rules.suite_passes_after_last_change(_ledger(EDIT, script)).status == "supported"
+
+
+def test_failing_with_the_fix_stashed_counts_as_before_the_change() -> None:
+    """Tested with the fix, then stash, fail, pop with no rerun: the stashed run saw
+    the old code, and the run before it already covers the restored code."""
+    stash = (
+        "test",
+        "git stash -q -- app && pytest -q; git stash pop -q",
+        "FAILED t.py::test_t - boom\n1 failed, 1 passed in 0.1s",
+        "0",
+    )
+    ledger = _ledger(EDIT, SUITE_OK, stash)
+    assert rules.test_failed_then_passed(ledger).status == "supported"
+    assert rules.suite_passes_after_last_change(ledger).status == "supported"
+
+
+def test_a_stash_never_popped_is_a_change() -> None:
+    stash = ("test", "git stash -q && pytest -q", "FAILED t.py::test_t - x\n1 failed in 0.1s", "1")
+    r = rules.test_failed_then_passed(_ledger(EDIT, SUITE_OK, stash))
+    assert r.status == "refuted"

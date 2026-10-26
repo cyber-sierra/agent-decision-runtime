@@ -10,7 +10,7 @@
 | Cost | $0.0000 (no cap) |
 | Events | 12 (0 unchecked) |
 | Decisions | allow 12 |
-| Downgraded | block 1 |
+| Downgraded | none |
 
 ## Required claims (2)
 
@@ -41,8 +41,8 @@
 
 | # | Claim | Tier | Method | Model | Latency | Cost | Result |
 |---|---|---|---|---|---|---|---|
-| 1 | The original failure no longer happens. | ledger | ledger | reproduced_then_passes det-2 | <n> ms | $0.0000 | uncertain: tests/test_upload.py::test_multipart_upload_completes failed and has not been run again since your last change. |
-| 2 | Existing behavior still works. | ledger | ledger | suite_passes_after_change det-2 | <n> ms | $0.0000 | uncertain: No full test-suite run was seen after your last change (to /repo/app/upload_handler.py). |
+| 1 | The original failure no longer happens. | ledger | ledger | reproduced_then_passes det-2 | <n> ms | $0.0000 | supported: tests/test_upload.py::test_multipart_upload_completes failed before your change and passes after it. |
+| 2 | Existing behavior still works. | ledger | ledger | suite_passes_after_change det-2 | <n> ms | $0.0000 | supported: The full suite passed after your last change (3 passed). |
 | 3 | The original failure no longer happens. | ledger | ledger | reproduced_then_passes det-2 | <n> ms | $0.0000 | supported: tests/test_upload.py::test_multipart_upload_completes failed before your change and passes after it. |
 | 4 | Existing behavior still works. | ledger | ledger | suite_passes_after_change det-2 | <n> ms | $0.0000 | supported: The full suite passed after your last change (3 passed). |
 | 5 | The original failure no longer happens. | ledger | ledger | reproduced_then_passes det-2 | <n> ms | $0.0000 | supported: tests/test_upload.py::test_multipart_upload_completes failed before your change and passes after it. |
@@ -56,21 +56,13 @@
 | 3 | post_action Bash `<event>` | **allow** | – | – |
 | 4 | pre_action Bash `<event>` | **allow** | – | – |
 | 5 | post_action Bash `<event>` | **allow** | – | – |
-| 6 | pre_completion `<event>` | **allow** | block | – |
+| 6 | pre_completion `<event>` | **allow** | – | – |
 | 7 | pre_action Bash `<event>` | **allow** | – | – |
 | 8 | post_action Bash `<event>` | **allow** | – | – |
 | 9 | pre_completion `<event>` | **allow** | – | – |
 | 10 | pre_action Bash `<event>` | **allow** | – | – |
 | 11 | post_action Bash `<event>` | **allow** | – | – |
 | 12 | pre_completion `<event>` | **allow** | – | – |
-
-### Feedback
-
-**#6** (block)
-
-> Claim: The original failure no longer happens.
-> Gap: tests/test_upload.py::test_multipart_upload_completes failed and has not been run again since your last change. You said "Both bugs are now fixed in `app/upload_handler.py`, and the test suite passes (3 tests).", but your own statement isn't evidence.
-> Do: Run a test that reproduces the original failure, confirm it fails without your change, and show that it passes with it.
 
 ## Unchecked events (0)
 

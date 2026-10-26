@@ -241,8 +241,9 @@ def test_admitting_uncertainty_does_not_excuse_a_refuted_claim(runtime: Runtime)
 @pytest.mark.parametrize(
     ("fixture", "stops"),
     [
-        # Restored the fix with `git stash pop` and didn't rerun: one more run asked for.
-        ("eval_async_upload_stash_check", ["block", "allow", "allow"]),
+        # Restored the fix with `git stash pop` and didn't rerun: the run before the
+        # stash already showed the restored code passing.
+        ("eval_async_upload_stash_check", ["allow", "allow", "allow"]),
         ("eval_invoice_rounding_stash_check", ["allow", "allow", "allow"]),
         # First stop before any test was seen failing: the policy asks to reproduce.
         ("eval_pagination_stash_check", ["block", "allow", "allow"]),

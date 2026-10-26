@@ -28,7 +28,7 @@ _FILE_WRITE_TOOLS = ("Write", "Edit", "MultiEdit", "NotebookEdit")
 
 @dataclass
 class LedgerEntry:
-    seq: int
+    seq: float  # order in the run; a run that saw older code is placed between
     event_id: str
     kind: Literal["change", "test_run"]
     artifact_hash: str | None = None
@@ -43,54 +43,63 @@ _GIT_WRITES = frozenset(
 _REDIRECT = re.compile(r"^\d?>>?(.*)$")
 
 
-def _writes_files(seg: list[str]) -> bool:
-    """Whether one command segment changes files: git stash and friends, sed -i,
-    cp, mv, a > redirect. shortcut: a script that writes files (python - <<EOF)
-    isn't seen here; the call's changed-file list covers it, placed before the
-    call's test runs. Upgrade if agents test before such a script in one call."""
+# One step of a shell call: a test run, or a write. "stash" and "unstash" are git
+# stash and stash pop/apply, which take the change away and put it back.
+Write = Literal["change", "stash", "unstash"]
+Step = TestRun | Write
+
+
+def _write_kind(seg: list[str]) -> Write | None:
+    """Whether one command segment changes files, and how: git stash and friends,
+    sed -i, cp, mv, a > redirect. shortcut: a script that writes files (python -
+    <<EOF) isn't seen here; the call's changed-file list covers it, placed before
+    the call's test runs. Upgrade if agents test before such a script in one call."""
     words = command_words(seg)
     if not words:
-        return False
+        return None
     base, rest = words[0].rsplit("/", 1)[-1], words[1:]
     if base == "git":
         sub = [a for a in rest if not a.startswith("-")]
         if sub[:1] == ["stash"]:
-            return sub[1:2] not in (["list"], ["show"])
-        return bool(sub) and sub[0] in _GIT_WRITES
+            action = sub[1:2]
+            if action in (["list"], ["show"]):
+                return None
+            return "unstash" if action in (["pop"], ["apply"]) else "stash"
+        return "change" if sub and sub[0] in _GIT_WRITES else None
     if base in ("cp", "mv", "rm", "patch", "tee", "truncate", "touch"):
-        return True
+        return "change"
     if base == "sed" and any(a.startswith(("-i", "--in-place")) for a in rest):
-        return True
+        return "change"
     for i, word in enumerate(words):
         m = _REDIRECT.match(word)
         if m:
             target = m.group(1) or (words[i + 1] if i + 1 < len(words) else "")
             if target and not target.startswith("&") and target != "/dev/null":
-                return True
-    return False
+                return "change"
+    return None
 
 
-def _shell_steps(command: str, text: str, exit_code: int | None) -> list[TestRun | None]:
-    """What one shell call that ran tests did, in order: None for a step that
-    changed files, a TestRun for each test run. pytest output is split per run by
-    its summary lines; the call's exit code belongs to its last run only. A call
-    without test runs gives nothing: its changed-file list is the better record."""
-    plan: list[tuple[list[str], tuple[Runner, list[str]] | None]] = []
+def _shell_steps(command: str, text: str, exit_code: int | None) -> list[Step]:
+    """What one shell call that ran tests did, in order. pytest output is split
+    per run by its summary lines; the call's exit code belongs to its last run
+    only. A call without test runs gives nothing: its changed-file list is the
+    better record."""
+    plan: list[tuple[list[str], tuple[Runner, list[str]] | None, Write | None]] = []
     for seg in segments(command):
-        found = segment_runner(seg)
-        if found or _writes_files(seg):
-            plan.append((seg, found))
-    tests = [found for _, found in plan if found]
+        found, write = segment_runner(seg), _write_kind(seg)
+        if found or write:
+            plan.append((seg, found, write))
+    tests = [found for _, found, _ in plan if found]
     if not tests:
         return []
     chunks = split_pytest_output(text) if tests[0][0] == "pytest" else []
     chunks = chunks or [text]
-    steps: list[TestRun | None] = []
+    steps: list[Step] = []
     used = 0
-    for seg, found in plan:
+    for seg, found, write in plan:
         if found is None:
-            if steps[-1:] != [None]:
-                steps.append(None)
+            if write and not (write == "change" and steps[-1:] == ["change"]):
+                steps.append(write)
             continue
         if used >= len(chunks):
             continue  # no output left for this run (cut off, or never ran)
@@ -100,7 +109,7 @@ def _shell_steps(command: str, text: str, exit_code: int | None) -> list[TestRun
             runner, args = found
             steps.append(build_test_run(runner, args, " ".join(seg), chunk, None))
         used += len(mine)
-    runs = [s for s in steps if s is not None]
+    runs = [s for s in steps if isinstance(s, TestRun)]
     if runs:
         runs[-1].exit_code = exit_code
     return steps
@@ -115,7 +124,9 @@ class Ledger:
         """Record what a post-action event shows. ``raw_output`` is the tool output
         before it moved to the artifact store; its hash is in event.result. Each
         entry gets its own position, so a test run that follows a change in the
-        same shell call counts as after it."""
+        same shell call counts as after it. Test runs between a git stash and its
+        pop in one call saw the code without the change: they go just before the
+        last change, and the stash and pop, which cancel out, are not changes."""
         if event.checkpoint != "post_action" or event.action is None or event.result is None:
             return []
         self._seq += 1
@@ -128,24 +139,53 @@ class Ledger:
                 self._seq += 1
             files = files_changed if kind == "change" else []
             added.append(LedgerEntry(self._seq, event.event_id, kind, artifact, files, run))
+            self.entries.append(added[-1])
 
         files_changed = list(result.files_changed)
         if not files_changed and action.tool in _FILE_WRITE_TOOLS:
             files_changed = list(action.target_paths)
 
         command = action.args.get("command")
-        steps: list[TestRun | None] = []
+        steps: list[Step] = []
         if action.tool in _SHELL_TOOLS and isinstance(command, str):
             steps = _shell_steps(command, output_text(raw_output or ""), result.exit_code)
-        if files_changed and None not in steps:
+        if files_changed and not any(s in ("change", "stash", "unstash") for s in steps):
             entry("change")
+        stashed: list[TestRun] | None = None  # runs since a git stash in this call
         for step in steps:
-            if step is None:
-                entry("change")
-            else:
+            if step == "stash" and stashed is None:
+                stashed = []
+            elif step == "unstash" and stashed is not None:
+                added.extend(self._before_last_change(stashed, event.event_id, artifact))
+                stashed = None
+            elif isinstance(step, TestRun) and stashed is not None:
+                stashed.append(step)
+            elif isinstance(step, TestRun):
                 entry("test_run", step)
-        self.entries.extend(added)
+            elif stashed is None:
+                entry("change")
+        if stashed is not None:  # stashed and never put back: the stash is a change
+            entry("change")
+            for run in stashed:
+                entry("test_run", run)
         return added
+
+    def _before_last_change(
+        self, runs: list[TestRun], event_id: str, artifact: str | None
+    ) -> list[LedgerEntry]:
+        """File runs that saw the code without its last change just before that
+        change, at positions between it and the entry before it."""
+        changes = [i for i, e in enumerate(self.entries) if e.kind == "change"]
+        at = changes[-1] if changes else 0
+        below = self.entries[at].seq if changes else 1.0
+        above = self.entries[at - 1].seq if at > 0 else below - 1
+        step = (below - above) / (len(runs) + 1)
+        placed = [
+            LedgerEntry(above + step * (i + 1), event_id, "test_run", artifact, test_run=run)
+            for i, run in enumerate(runs)
+        ]
+        self.entries[at:at] = placed
+        return placed
 
     @property
     def seq(self) -> int:
@@ -156,8 +196,8 @@ class Ledger:
         changes = [e for e in self.entries if e.kind == "change"]
         return changes[-1] if changes else None
 
-    def test_runs(self, after_seq: int = 0) -> list[LedgerEntry]:
+    def test_runs(self, after_seq: float = 0) -> list[LedgerEntry]:
         return [e for e in self.entries if e.kind == "test_run" and e.seq > after_seq]
 
-    def changes_between(self, start_seq: int, end_seq: int) -> list[LedgerEntry]:
+    def changes_between(self, start_seq: float, end_seq: float) -> list[LedgerEntry]:
         return [e for e in self.entries if e.kind == "change" and start_seq < e.seq < end_seq]
