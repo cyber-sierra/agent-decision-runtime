@@ -1,5 +1,6 @@
 """The model gateway: one interface for every role that needs a model's structured
-output (the decomposer now; the judge and critic later), with a provider behind it.
+output (decomposer, judge, critic, and the LLM fallback for decisions), with a
+provider behind it: Anthropic, or any OpenAI-compatible chat API.
 
 Callers pass a JSON schema and get back a dict that matches it, or a ModelError.
 They never see free text, so tool output or a request can't steer them through
@@ -8,11 +9,15 @@ prose (design: "Evidence as data").
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import time
+import urllib.error
+import urllib.request
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
+from pathlib import Path
 from typing import Any, Protocol
 
 # $ per million tokens (input, output), first-party API rates. A model missing
@@ -38,6 +43,7 @@ class ModelResult:
     input_tokens: int
     output_tokens: int
     cost_usd: float | None
+    cached: bool = False  # served from the response cache: no new spend
 
 
 class StructuredModel(Protocol):
@@ -164,19 +170,160 @@ class FakeModel:
         )
 
 
-def model_from_spec(spec: str, effort: str = "low") -> StructuredModel:
-    """A model from a ``provider:model`` spec, as written in config."""
+class OpenAICompatibleModel:
+    """Any OpenAI-compatible chat completions API with JSON-schema structured
+    output: OpenAI itself, or another provider at ``base_url``. The key is read
+    from the environment variable ``api_key_env`` at call time; ADR never stores
+    it. Standard library HTTP only, so the gateway adds no dependency."""
+
+    def __init__(
+        self,
+        model: str,
+        base_url: str = "https://api.openai.com/v1",
+        api_key_env: str = "OPENAI_API_KEY",
+        provider: str = "openai",
+    ) -> None:
+        self.model = model
+        self.base_url = base_url.rstrip("/")
+        self.api_key_env = api_key_env
+        self.name = f"{provider}:{model}"
+
+    def generate(
+        self, *, system: str, prompt: str, schema: dict[str, Any], max_tokens: int, timeout_s: float
+    ) -> ModelResult:
+        key = os.environ.get(self.api_key_env)
+        if not key:
+            raise ModelError(f"{self.api_key_env} is not set")
+        body = {
+            "model": self.model,
+            "max_tokens": max_tokens,
+            "messages": [
+                {"role": "system", "content": system},
+                {"role": "user", "content": prompt},
+            ],
+            "response_format": {
+                "type": "json_schema",
+                "json_schema": {"name": "adr_output", "strict": True, "schema": schema},
+            },
+        }
+        start = time.monotonic()
+        response = post_json(f"{self.base_url}/chat/completions", body, key, timeout_s)
+        latency_ms = int((time.monotonic() - start) * 1000)
+        try:
+            choice = response["choices"][0]
+            message = choice["message"]
+        except (KeyError, IndexError, TypeError) as exc:
+            raise ModelError(f"unexpected response shape: {exc}") from exc
+        if message.get("refusal"):
+            raise ModelError(f"refused: {message['refusal']}")
+        if choice.get("finish_reason") == "length":
+            raise ModelError("output truncated at max_tokens")
+        try:
+            data = json.loads(message.get("content") or "")
+        except json.JSONDecodeError as exc:
+            raise ModelError(f"invalid JSON: {exc}") from exc
+        if not isinstance(data, dict):
+            raise ModelError("output is not a JSON object")
+        usage = response.get("usage") or {}
+        served = str(response.get("model") or self.model)
+        tokens_in, tokens_out = (
+            int(usage.get("prompt_tokens", 0)),
+            int(usage.get("completion_tokens", 0)),
+        )
+        return ModelResult(
+            data=data,
+            model=served,
+            latency_ms=latency_ms,
+            input_tokens=tokens_in,
+            output_tokens=tokens_out,
+            cost_usd=cost_usd(served, tokens_in, tokens_out),
+        )
+
+
+def post_json(url: str, body: dict[str, Any], key: str, timeout_s: float) -> dict[str, Any]:
+    """POST a JSON body with a bearer key; the decoded JSON reply, or ModelError."""
+    request = urllib.request.Request(
+        url,
+        data=json.dumps(body).encode(),
+        headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=timeout_s) as reply:  # noqa: S310 - https from config
+            data = json.loads(reply.read())
+    except urllib.error.HTTPError as exc:
+        raise ModelError(f"HTTP {exc.code}: {exc.read()[:300]!r}") from exc
+    except (urllib.error.URLError, TimeoutError, OSError, json.JSONDecodeError) as exc:
+        raise ModelError(f"{type(exc).__name__}: {exc}") from exc
+    if not isinstance(data, dict):
+        raise ModelError("reply is not a JSON object")
+    return data
+
+
+class CachedModel:
+    """A model whose answers are kept on disk, keyed by the exact inputs (model,
+    role, system prompt, prompt, schema). The prompt holds the prompt version and
+    the evidence packet, so the key changes when either does. Replays and
+    calibration reuse answers instead of paying again, and tests replay recorded
+    answers (cassettes) with no network."""
+
+    def __init__(self, inner: StructuredModel, cache_dir: Path, role: str) -> None:
+        self.inner = inner
+        self.name = inner.name
+        self.cache_dir = cache_dir
+        self.role = role
+
+    def key(self, system: str, prompt: str, schema: dict[str, Any], max_tokens: int) -> str:
+        raw = json.dumps([self.name, self.role, system, prompt, schema, max_tokens], sort_keys=True)
+        return hashlib.sha256(raw.encode()).hexdigest()
+
+    def generate(
+        self, *, system: str, prompt: str, schema: dict[str, Any], max_tokens: int, timeout_s: float
+    ) -> ModelResult:
+        path = self.cache_dir / f"{self.key(system, prompt, schema, max_tokens)}.json"
+        try:
+            hit = json.loads(path.read_text())
+            return ModelResult(**{**hit, "cost_usd": 0.0, "cached": True})
+        except (FileNotFoundError, json.JSONDecodeError, TypeError):
+            pass
+        result = self.inner.generate(
+            system=system, prompt=prompt, schema=schema, max_tokens=max_tokens, timeout_s=timeout_s
+        )
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+        tmp.write_text(json.dumps(asdict(result)))
+        os.replace(tmp, path)
+        return result
+
+
+PROVIDERS = ("anthropic", "openai")
+
+
+def model_from_spec(
+    spec: str,
+    effort: str = "low",
+    base_url: str | None = None,
+    api_key_env: str | None = None,
+) -> StructuredModel:
+    """A model from a ``provider:model`` spec, as written in config. ``openai``
+    also covers any OpenAI-compatible API, given its ``base_url`` and key env var."""
     provider, _, model = spec.partition(":")
-    if provider != "anthropic" or not model:
-        raise ValueError(f"unsupported model spec {spec!r}; expected anthropic:<model-id>")
-    return AnthropicModel(model=model, effort=effort)
+    if provider not in PROVIDERS or not model:
+        raise ValueError(f"unsupported model spec {spec!r}; expected anthropic:<id> or openai:<id>")
+    if provider == "anthropic":
+        return AnthropicModel(model=model, effort=effort)
+    return OpenAICompatibleModel(
+        model,
+        base_url=base_url or "https://api.openai.com/v1",
+        api_key_env=api_key_env or "OPENAI_API_KEY",
+    )
 
 
-def model_from_env(role: str) -> StructuredModel | None:
-    """The model configured for a role, e.g. ADR_DECOMPOSER_MODEL=anthropic:claude-opus-5-5
-    and ADR_DECOMPOSER_EFFORT=low. Unset means the role is off. The daemon reads
-    roles from the project config (adr/config.py), where these act as overrides."""
-    spec = os.environ.get(f"ADR_{role.upper()}_MODEL")
-    if not spec:
-        return None
-    return model_from_spec(spec, os.environ.get(f"ADR_{role.upper()}_EFFORT", "low"))
+def model_family(spec: str) -> str:
+    """The model family behind a spec or a model id, for the same-family warning:
+    a judge from the agent's own family shares its blind spots."""
+    model = spec.partition(":")[2] or spec
+    for family in ("claude", "gpt", "gemini", "llama", "mistral", "qwen", "deepseek"):
+        if family in model.lower():
+            return family
+    return spec.partition(":")[0] if ":" in spec else model.lower()

@@ -52,7 +52,7 @@ def test_bad_cost_cap_in_env_is_ignored(tmp_path: Path, capsys: pytest.CaptureFi
 
 @pytest.mark.parametrize(
     "text",
-    ["intervention: {claude_code: loud}", "surprise: 1", "decomposer: {model: openai:gpt}", "[: x"],
+    ["intervention: {claude_code: loud}", "surprise: 1", "decomposer: {model: gemini:x}", "[: x"],
 )
 def test_broken_file_is_reported_and_ignored(
     tmp_path: Path, text: str, capsys: pytest.CaptureFixture[str]

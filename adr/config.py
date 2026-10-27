@@ -1,11 +1,12 @@
 """Project config: ``.adr/adr.yaml``.
 
 What the user chose, as opposed to what the policy says: the intervention level
-per harness, the decomposer model and the per-run cost cap. ``/adr setup`` and
-``adr level`` write it; the daemon reads it and reloads it when it changes, so a
-level change reaches a running session. The environment still wins for the model
-and the cap (ADR_DECOMPOSER_MODEL, ADR_DECOMPOSER_EFFORT, ADR_COST_CAP_USD), so CI
-and one-off runs need no file.
+per harness, a model per role (decomposer, judge, critic), the T2 decision model
+and the per-run cost cap. ``/adr setup`` and ``adr level`` write it; the daemon
+reads it and reloads it when it changes, so a level change reaches a running
+session. The environment still wins for the model roles and the cap
+(ADR_<ROLE>_MODEL, ADR_<ROLE>_EFFORT, ADR_COST_CAP_USD), so CI and one-off runs
+need no file. API keys are only ever named by their environment variable.
 """
 
 from __future__ import annotations
@@ -14,16 +15,18 @@ import hashlib
 import os
 import sys
 from pathlib import Path
-from typing import Any, get_args
+from typing import Any, Literal, get_args
 
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
 from adr.core import paths
 from adr.core.events import Capability
+from adr.verify.gateway import PROVIDERS
 
 LEVELS: tuple[Capability, ...] = get_args(Capability)
 DEFAULT_DECOMPOSER_EFFORT = "low"
+MODEL_ROLES = ("decomposer", "judge", "critic")
 
 
 def config_path(project: Path) -> Path:
@@ -33,15 +36,45 @@ def config_path(project: Path) -> Path:
 class ModelRole(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    model: str  # provider:model, e.g. anthropic:claude-opus-5-5
+    model: str  # provider:model, e.g. anthropic:claude-opus-5-5 or openai:gpt-6
     effort: str = DEFAULT_DECOMPOSER_EFFORT
+    # For an OpenAI-compatible provider other than OpenAI itself.
+    base_url: str | None = None
+    api_key_env: str | None = None  # the variable holding the key, never the key
+    timeout_s: float | None = Field(default=None, gt=0)  # None: the policy's
+    max_tokens: int | None = Field(default=None, gt=0)
 
     @field_validator("model")
     @classmethod
     def _provider_model(cls, v: str) -> str:
         provider, _, model = v.partition(":")
-        if provider != "anthropic" or not model:
-            raise ValueError(f"unsupported model spec {v!r}; expected anthropic:<model-id>")
+        if provider not in PROVIDERS or not model:
+            raise ValueError(
+                f"unsupported model spec {v!r}; expected anthropic:<id> or openai:<id>"
+            )
+        return v
+
+
+class DecisionRole(BaseModel):
+    """The T2 decision model ("System 1"): a vendor decision API, or a gateway
+    model forced to a choice and a score (the LLM fallback)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    backend: Literal["llm_fallback", "jev", "openai_decisions"]
+    # llm_fallback: a provider:model spec. jev, openai_decisions: the vendor's model id.
+    model: str
+    endpoint: str | None = None  # the API base URL; jev has no public default
+    api_key_env: str | None = None
+    latency_budget_ms: int = Field(default=1000, gt=0)
+    # A probability within this distance of 0.5 is an abstention.
+    abstain_threshold: float = Field(default=0.1, ge=0, le=0.5)
+
+    @field_validator("endpoint")
+    @classmethod
+    def _https(cls, v: str | None) -> str | None:
+        if v is not None and not v.startswith(("https://", "http://127.0.0.1", "http://localhost")):
+            raise ValueError("endpoint must be https (or a local test server)")
         return v
 
 
@@ -51,6 +84,9 @@ class Config(BaseModel):
     # By harness name. A harness missing here gets the runtime's default (advise).
     intervention: dict[str, Capability] = Field(default_factory=dict)
     decomposer: ModelRole | None = None
+    judge: ModelRole | None = None  # T3
+    critic: ModelRole | None = None  # M4; configured only, not run yet
+    decision: DecisionRole | None = None  # T2
     cost_cap_usd: float | None = Field(default=None, ge=0)
 
     def to_yaml(self) -> str:
@@ -92,15 +128,18 @@ def write_file(project: Path, config: Config) -> Path:
 
 def _env_overrides(config: Config, env: dict[str, str]) -> Config:
     update: dict[str, Any] = {}
-    model = env.get("ADR_DECOMPOSER_MODEL")
-    effort = env.get("ADR_DECOMPOSER_EFFORT")
-    if model:
-        update["decomposer"] = ModelRole(
-            model=model,
-            effort=effort or (config.decomposer.effort if config.decomposer else "low"),
-        )
-    elif effort and config.decomposer is not None:
-        update["decomposer"] = config.decomposer.model_copy(update={"effort": effort})
+    for role in MODEL_ROLES:
+        current: ModelRole | None = getattr(config, role)
+        model = env.get(f"ADR_{role.upper()}_MODEL")
+        effort = env.get(f"ADR_{role.upper()}_EFFORT")
+        if model in ("off", "none"):
+            update[role] = None
+        elif model:
+            update[role] = ModelRole(
+                model=model, effort=effort or (current.effort if current else "low")
+            )
+        elif effort and current is not None:
+            update[role] = current.model_copy(update={"effort": effort})
     cap = env.get("ADR_COST_CAP_USD")
     if cap:
         try:

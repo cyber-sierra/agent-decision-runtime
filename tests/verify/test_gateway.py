@@ -1,12 +1,25 @@
 from __future__ import annotations
 
+import http.server
 import json
+import threading
+from collections.abc import Iterator
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
 import pytest
 
-from adr.verify.gateway import AnthropicModel, FakeModel, ModelError, cost_usd, model_from_env
+from adr.verify.gateway import (
+    AnthropicModel,
+    CachedModel,
+    FakeModel,
+    ModelError,
+    OpenAICompatibleModel,
+    cost_usd,
+    model_family,
+    model_from_spec,
+)
 
 SCHEMA = {"type": "object", "additionalProperties": False, "properties": {}, "required": []}
 
@@ -112,18 +125,88 @@ def test_fake_model() -> None:
     assert len(fake.calls) == 4
 
 
-def test_model_from_env(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.delenv("ADR_DECOMPOSER_MODEL", raising=False)
-    assert model_from_env("decomposer") is None
-    monkeypatch.setenv("ADR_DECOMPOSER_MODEL", "anthropic:claude-sonnet-5-5")
-    monkeypatch.setenv("ADR_DECOMPOSER_EFFORT", "medium")
-    model = model_from_env("decomposer")
+def test_model_from_spec() -> None:
+    model = model_from_spec("anthropic:claude-sonnet-5-5", "medium")
     assert isinstance(model, AnthropicModel)
     assert (model.model, model.effort, model.name) == (
         "claude-sonnet-5-5",
         "medium",
         "anthropic:claude-sonnet-5-5",
     )
-    monkeypatch.setenv("ADR_DECOMPOSER_MODEL", "openai:gpt")
+    other = model_from_spec("openai:gpt-6", base_url="http://local/v1", api_key_env="K")
+    assert isinstance(other, OpenAICompatibleModel)
+    assert (other.base_url, other.api_key_env, other.name) == (
+        "http://local/v1",
+        "K",
+        "openai:gpt-6",
+    )
     with pytest.raises(ValueError, match="unsupported"):
-        model_from_env("decomposer")
+        model_from_spec("gemini:x")
+
+
+class _Stub(http.server.BaseHTTPRequestHandler):
+    reply: dict[str, Any] = {}
+    seen: list[dict[str, Any]] = []
+
+    def do_POST(self) -> None:  # noqa: N802 - http.server's name
+        body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        type(self).seen.append({"path": self.path, "auth": self.headers["Authorization"], **body})
+        out = json.dumps(type(self).reply).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.end_headers()
+        self.wfile.write(out)
+
+    def log_message(self, *args: Any) -> None:
+        pass
+
+
+@pytest.fixture
+def stub_server() -> Iterator[str]:
+    server = http.server.HTTPServer(("127.0.0.1", 0), _Stub)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    _Stub.seen = []
+    yield f"http://127.0.0.1:{server.server_port}/v1"
+    server.shutdown()
+
+
+def test_openai_compatible_model(stub_server: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("TEST_KEY", "sk-test")
+    _Stub.reply = {
+        "model": "gpt-6",
+        "choices": [{"finish_reason": "stop", "message": {"content": '{"choice": "supported"}'}}],
+        "usage": {"prompt_tokens": 10, "completion_tokens": 3},
+    }
+    model = OpenAICompatibleModel("gpt-6", base_url=stub_server, api_key_env="TEST_KEY")
+    result = model.generate(
+        system="s", prompt="p", schema={"type": "object"}, max_tokens=50, timeout_s=5
+    )
+    assert result.data == {"choice": "supported"}
+    assert (result.input_tokens, result.output_tokens, result.cost_usd) == (10, 3, None)
+    sent = _Stub.seen[0]
+    assert sent["path"] == "/v1/chat/completions" and sent["auth"] == "Bearer sk-test"
+    assert sent["response_format"]["json_schema"]["schema"] == {"type": "object"}
+    _Stub.reply = {"choices": [{"message": {"refusal": "no"}}]}
+    with pytest.raises(ModelError, match="refused"):
+        model.generate(system="s", prompt="p", schema={}, max_tokens=50, timeout_s=5)
+    monkeypatch.delenv("TEST_KEY")
+    with pytest.raises(ModelError, match="TEST_KEY is not set"):
+        model.generate(system="s", prompt="p", schema={}, max_tokens=50, timeout_s=5)
+
+
+def test_cached_model_pays_once(tmp_path: Path) -> None:
+    inner = FakeModel({"a": 1})
+    cached = CachedModel(inner, tmp_path, role="judge")
+    first = cached.generate(system="s", prompt="p", schema={}, max_tokens=10, timeout_s=1)
+    again = cached.generate(system="s", prompt="p", schema={}, max_tokens=10, timeout_s=1)
+    assert first.data == again.data == {"a": 1}
+    assert not first.cached and again.cached and again.cost_usd == 0.0
+    assert len(inner.calls) == 1  # the fake had one answer; the second came from disk
+    with pytest.raises(ModelError):  # a different prompt is a different key
+        cached.generate(system="s", prompt="other", schema={}, max_tokens=10, timeout_s=1)
+
+
+def test_model_family() -> None:
+    assert model_family("anthropic:claude-opus-5-5") == model_family("claude-opus-5") == "claude"
+    assert model_family("openai:gpt-6-luna") == "gpt"
