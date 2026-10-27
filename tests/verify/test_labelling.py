@@ -72,10 +72,11 @@ def _store_with_verdicts(tmp_path: Path, n: int) -> RecordStore:
 
 def test_calibrate_record_and_kappa(tmp_path: Path) -> None:
     store = _store_with_verdicts(tmp_path, 600)
-    cal = calibrate_record(store, {"evidence_validity": 0.95})
+    cal = calibrate_record(store, {"evidence_validity": (0.95, 0.8)})
     entry = cal.entries["judge:m|judge-1|evidence_validity"]
     assert entry.enabled and entry.method == "isotonic"
-    assert cal.calibrate("judge:m", "judge-1", "evidence_validity", 0.98) == pytest.approx(1.0)
+    result = cal.calibrate("judge:m", "judge-1", "evidence_validity", 0.98)
+    assert result is not None and result[0] == pytest.approx(1.0) and result[1]
     assert kappa_by_kind(store) == {"evidence_validity": (1.0, 600)}
 
 
@@ -153,3 +154,67 @@ def test_calibrate_judge_on_arb(tmp_path: Path) -> None:
 
     entry, failed = calibrate_judge_on_arb(Judge(FakeModel(answer, answer)), tmp_path, "judge-1")
     assert failed == 0 and entry.kind == "outcome" and entry.model.startswith("judge:")
+
+
+def test_repeat_verdicts_count_once_and_stale_labels_are_dropped(tmp_path: Path) -> None:
+    """Three stops re-ask the same claim: one sample, its last. A label on an
+    earlier packet doesn't carry over to the final one."""
+    store = RecordStore(tmp_path / "r.sqlite")
+    claim = Claim(
+        id="r/c",
+        run_id="r",
+        text="t",
+        kind="evidence_validity",
+        source="policy",
+        required=False,
+        risk="high",
+        template_key="k",
+    )
+    store.record_claim(claim)
+    for i, (score, packet) in enumerate([(0.2, "p1"), (0.9, "p2"), (0.9, "p2")]):
+        store.record_check(
+            run_id="r",
+            claim_id=claim.id,
+            tier="T3",
+            method="judge",
+            model="judge:m",
+            model_version="judge-1",
+            result=str(i),
+            score=score,
+            evidence_hash=packet,
+        )
+    store.add_label(claim.id, "r", "refuted", "human", "alice", "p1")  # stale: the old packet
+    store.add_label(claim.id, "r", "refuted", "human", "bob", "p1")
+    [last] = __import__("adr.verify.labelling", fromlist=["x"]).last_verdicts(store)
+    assert last["evidence_hash"] == "p2" and last["score"] == 0.9
+    assert calibrate_record(store, {}).entries == {}  # the only labels are stale
+    store.add_label(claim.id, "r", "supported", "human", "alice", "p2")
+    store.add_label(claim.id, "r", "supported", "human", "bob", "p2")
+    entry = calibrate_record(store, {}).entries["judge:m|judge-1|evidence_validity"]
+    assert entry.n + 0 <= 1  # one claim, one sample, wherever split puts it
+
+
+def test_a_failed_oracle_refutes_evidence_validity(tmp_path: Path) -> None:
+    store = RecordStore(tmp_path / "r.sqlite")
+    for kind, source in (
+        ("outcome", "policy"),
+        ("evidence_validity", "policy"),
+        ("outcome", "request"),
+    ):
+        store.record_claim(
+            Claim(
+                id=f"r/{kind}-{source}",
+                run_id="r",
+                text="t",
+                kind=kind,  # type: ignore[arg-type]
+                source=source,
+                required=True,
+                risk="high",
+                template_key="k",  # type: ignore[arg-type]
+            )
+        )
+    assert label_outcomes_from_oracle(store, "r", passed=True) == 1  # outcome only
+    assert label_outcomes_from_oracle(store, "r", passed=False) == 2
+    labelled = {(r["claim_id"], r["label"]) for r in store.labels()}
+    assert ("r/evidence_validity-policy", "refuted") in labelled
+    assert not any(c == "r/outcome-request" for c, _ in labelled)  # decomposer claims: no

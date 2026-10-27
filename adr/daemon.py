@@ -71,6 +71,7 @@ def apply_config(runtime: Runtime, config: Config, project: Path) -> None:
         if judge_model is not None and config.judge is not None
         else None,
         calibrate=calibration.calibrate if calibration else None,
+        calibration_id=calibration.id if calibration else None,
     )
     if config.decision is not None:
         runtime.decision_timeout_s = config.decision.latency_budget_ms / 1000

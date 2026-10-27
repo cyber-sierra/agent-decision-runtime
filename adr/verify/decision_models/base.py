@@ -62,7 +62,8 @@ class CachedDecisions:
         self.cache_dir = cache_dir
 
     def decide(self, packet: Packet, timeout_s: float) -> Decision:
-        key = hashlib.sha256(f"{self.name}|{packet.hash}".encode()).hexdigest()
+        model = getattr(self.inner, "cache_id", self.name)
+        key = hashlib.sha256(f"{model}|{packet.hash}".encode()).hexdigest()
         path = self.cache_dir / f"{key}.json"
         try:
             hit = json.loads(path.read_text())

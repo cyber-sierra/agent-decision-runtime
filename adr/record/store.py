@@ -123,6 +123,7 @@ MIGRATIONS: tuple[str, ...] = (
     """
     ALTER TABLE checks ADD COLUMN score REAL;
     ALTER TABLE checks ADD COLUMN evidence_hash TEXT;
+    ALTER TABLE checks ADD COLUMN cost_unknown INTEGER NOT NULL DEFAULT 0;
     CREATE TABLE labels (
         label_id TEXT PRIMARY KEY,
         claim_id TEXT NOT NULL,
@@ -130,7 +131,8 @@ MIGRATIONS: tuple[str, ...] = (
         label TEXT NOT NULL,
         source TEXT NOT NULL,
         labeller TEXT NOT NULL,
-        created_at TEXT NOT NULL
+        created_at TEXT NOT NULL,
+        evidence_hash TEXT  -- the packet a person labelled; the oracle's has none
     );
     CREATE INDEX labels_claim ON labels (claim_id);
     """,
@@ -269,15 +271,15 @@ class RecordStore:
         model: str | None = None,
         model_version: str | None = None,
         latency_ms: int | None = None,
-        cost_usd: float = 0.0,
+        cost_usd: float | None = 0.0,  # None: a paid call whose cost is unknown
         score: float | None = None,
         evidence_hash: str | None = None,
     ) -> str:
         check_id = uuid.uuid4().hex
         self._exec(
             "INSERT INTO checks (check_id, run_id, claim_id, tier, method, model, model_version,"
-            " latency_ms, cost_usd, result, recorded_at, score, evidence_hash)"
-            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            " latency_ms, cost_usd, result, recorded_at, score, evidence_hash, cost_unknown)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (
                 check_id,
                 run_id,
@@ -287,11 +289,12 @@ class RecordStore:
                 model,
                 model_version,
                 latency_ms,
-                cost_usd,
+                cost_usd or 0.0,
                 self._redact(result),
                 _now(),
                 score,
                 evidence_hash,
+                int(cost_usd is None),
             ),
         )
         return check_id
@@ -358,12 +361,21 @@ class RecordStore:
             (run_id,),
         )
 
-    def add_label(self, claim_id: str, run_id: str, label: str, source: str, labeller: str) -> None:
-        """One labeller's answer for a claim: supported, refuted or uncertain."""
+    def add_label(
+        self,
+        claim_id: str,
+        run_id: str,
+        label: str,
+        source: str,
+        labeller: str,
+        evidence_hash: str | None = None,
+    ) -> None:
+        """One labeller's answer for a claim: supported, refuted or uncertain. A
+        person's label names the evidence packet they saw."""
         self._exec(
-            "INSERT INTO labels (label_id, claim_id, run_id, label, source, labeller, created_at)"
-            " VALUES (?, ?, ?, ?, ?, ?, ?)",
-            (uuid.uuid4().hex, claim_id, run_id, label, source, labeller, _now()),
+            "INSERT INTO labels (label_id, claim_id, run_id, label, source, labeller, created_at,"
+            " evidence_hash) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            (uuid.uuid4().hex, claim_id, run_id, label, source, labeller, _now(), evidence_hash),
         )
 
     def labels(self) -> list[dict[str, Any]]:

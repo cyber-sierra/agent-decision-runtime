@@ -147,6 +147,7 @@ class Runtime:
         decision_model: DecisionModel | None = None,
         judge: Judge | None = None,
         calibrate: router.Calibrate | None = None,
+        calibration_id: str | None = None,
     ) -> None:
         """Apply the user's config. Called again when it changes: a higher level
         applies to running runs from their next event; a lower level, the
@@ -158,6 +159,7 @@ class Runtime:
         self.calibrate = calibrate
         self.decision_timeout_s = 2.0
         self.judge_timeout_s = 30.0
+        self.calibration_id = calibration_id
         self._cost_cap_usd = cost_cap_usd
         self._config_hash = config_hash
         limits = self.policy.policy.decomposer
@@ -223,7 +225,7 @@ class Runtime:
             ctx.templates[claim.id] = templates[claim.id.rsplit("/", 1)[1]]
             self.store.record_claim(claim)
         ctx.request = task.request if task is not None else None
-        if self.decomposer is not None and task is not None and not run.budget_exhausted:
+        if self.decomposer is not None and task is not None and run.paid_calls_allowed:
             self._decompose(event, run, ctx, task.request, [t.text for t in templates.values()])
 
     def _decompose(
@@ -261,7 +263,7 @@ class Runtime:
             model=result.model,
             model_version=PROMPT_VERSION,
             latency_ms=result.latency_ms,
-            cost_usd=result.cost_usd or 0.0,
+            cost_usd=result.cost_usd if result.fallback_reason is None else result.cost_usd or 0.0,
             result=outcome,
         )
 
@@ -290,7 +292,7 @@ class Runtime:
                 for kind, t in self.policy.policy.router.thresholds.items()
             },
             calibrate=self.calibrate,
-            budget_allows=lambda: not run.budget_exhausted,
+            budget_allows=lambda: run.paid_calls_allowed,
             spend=run.spend,
             decision_timeout_s=self.decision_timeout_s,
             judge_timeout_s=self.judge_timeout_s,
@@ -304,6 +306,11 @@ class Runtime:
             latency_ms = round((time.perf_counter() - started) * 1000)
             settlements[claim.id] = s
             for call in s.model_calls:
+                # Each stop re-asks; the same answer on the same evidence is one verdict.
+                seen = f"{call.packet_hash}|{call.score}|{call.status}"
+                if ctx.checked.get(f"{claim.id}|{call.tier}") == seen:
+                    continue
+                ctx.checked[f"{claim.id}|{call.tier}"] = seen
                 self.store.record_check(
                     run_id=event.run_id,
                     claim_id=claim.id,
@@ -312,8 +319,13 @@ class Runtime:
                     model=call.verifier.model,
                     model_version=call.verifier.version,
                     latency_ms=call.latency_ms,
-                    cost_usd=call.cost_usd or 0.0,
-                    result=f"{call.status}: {_clip(call.reason, 300)}",
+                    cost_usd=call.cost_usd,
+                    result=f"{call.status}: {_clip(call.reason, 300)}"
+                    + (
+                        f" [calibration {self.calibration_id[:12]}]"
+                        if call.calibrated is not None and self.calibration_id
+                        else ""
+                    ),
                     score=call.score,
                     evidence_hash=call.packet_hash,
                 )

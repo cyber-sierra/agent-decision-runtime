@@ -22,6 +22,9 @@ from adr.verify.catalog import CATALOG, SLOTS, UnknownCheck, validate_spec
 from adr.verify.gateway import ModelError, StructuredModel
 
 PROMPT_VERSION = "decompose-1"
+# The checks the decomposer may pick. Model tiers are left out: they only advise
+# until calibrated, so a required claim resting on them could block on advice.
+DECOMPOSER_KINDS = {name: kind for name, kind in CATALOG.items() if kind.runs != "model"}
 _MAX_LISTING = 60
 
 SYSTEM = """\
@@ -53,7 +56,7 @@ def output_schema() -> dict[str, Any]:
         "additionalProperties": False,
         "required": ["kind", "params_json"],
         "properties": {
-            "kind": {"type": "string", "enum": sorted(CATALOG)},
+            "kind": {"type": "string", "enum": sorted(DECOMPOSER_KINDS)},
             "params_json": {"type": "string", "description": "JSON object of the check's params"},
         },
     }
@@ -95,7 +98,7 @@ def output_schema() -> dict[str, Any]:
 
 def _catalog_text() -> str:
     lines = []
-    for kind in CATALOG.values():
+    for kind in DECOMPOSER_KINDS.values():
         params = kind.params.model_json_schema().get("properties", {})
         shown = ", ".join(
             f"{name}: {p.get('type') or 'string or null'}" for name, p in params.items()
@@ -154,6 +157,8 @@ def _parse_checks(raw: list[dict[str, Any]], label: str, dropped: list[str]) -> 
             params = json.loads(c.get("params_json") or "{}")
             if not isinstance(params, dict):
                 raise UnknownCheck("params_json is not an object")
+            if c.get("kind") in CATALOG and c.get("kind") not in DECOMPOSER_KINDS:
+                raise UnknownCheck(f"the decomposer can't use check kind {c.get('kind')!r}")
             validate_spec(CheckSpec(kind=c.get("kind", ""), params=params, description=""))
         except (json.JSONDecodeError, UnknownCheck) as exc:
             dropped.append(f"{label} check {i}: {exc}")

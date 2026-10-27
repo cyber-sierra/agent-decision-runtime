@@ -24,14 +24,14 @@ from adr.verify.catalog import CATALOG, CheckContext, ModelCheckParams, evaluate
 from adr.verify.decision_models import DecisionModel
 from adr.verify.decision_models.llm_fallback import PROMPT_VERSION as T2_PROMPT_VERSION
 from adr.verify.evidence import EvidenceSource, Packet, build_packet
-from adr.verify.gateway import ModelError
 from adr.verify.judge import PROMPT_VERSION as JUDGE_PROMPT_VERSION
 from adr.verify.judge import Judge
 
 DETERMINISTIC_VERSION = "det-2"
-# (model name, prompt version, claim kind, raw score) -> calibrated probability,
-# or None when there is no current calibration for that model and kind.
-Calibrate = Callable[[str, str, str, float], float | None]
+# (model name, prompt version, claim kind, raw score) -> (calibrated probability,
+# may settle supported, may settle refuted), or None when there is no current
+# calibration for that model and kind. Each direction has its own precision bar.
+Calibrate = Callable[[str, str, str, float], tuple[float, bool, bool] | None]
 
 
 @dataclass
@@ -46,6 +46,7 @@ class ModelCall:
     packet_hash: str
     latency_ms: int
     cost_usd: float | None
+    calibrated: float | None = None  # the probability the router judged by
 
 
 @dataclass
@@ -72,14 +73,17 @@ class Settlement:
 
 
 def _status(
-    claim_kind: str, p: float | None, thresholds: dict[str, tuple[float, float]]
+    claim_kind: str,
+    calibrated: tuple[float, bool, bool] | None,
+    thresholds: dict[str, tuple[float, float]],
 ) -> ClaimStatus:
-    if p is None or claim_kind not in thresholds:
+    if calibrated is None or claim_kind not in thresholds:
         return "uncertain"
+    p, may_support, may_refute = calibrated
     supported, refuted = thresholds[claim_kind]
-    if p >= supported:
+    if p >= supported and may_support:
         return "supported"
-    if 1 - p >= refuted:
+    if 1 - p >= refuted and may_refute:
         return "refuted"
     return "uncertain"
 
@@ -118,25 +122,32 @@ def _run_model(
             d = model.decide(packet, tiers.decision_timeout_s)
             choice, score, said = d.choice, d.score, ""
             latency, cost = d.latency_ms, d.cost_usd
-    except ModelError as exc:
+    except Exception as exc:  # noqa: BLE001 - a bad reply must not take the settlement down
+        billed = getattr(exc, "maybe_billed", False)
+        if billed:
+            tiers.spend(None)  # a timeout may still be billed: stop further paid calls
         reason = f"{tier} failed: {exc}"
-        return ModelCall(tier, verifier, "uncertain", reason, None, packet_hash, 0, None), reason
+        cost = None if billed else 0.0
+        return ModelCall(tier, verifier, "uncertain", reason, None, packet_hash, 0, cost), reason
     tiers.spend(cost)
     calibrated = (
         tiers.calibrate(model.name, version, claim.kind, score) if tiers.calibrate else None
     )
-    status = (
-        _status(claim.kind, calibrated, tiers.thresholds) if choice != "uncertain" else "uncertain"
-    )
-    shown = f"{score:.2f}" if calibrated is None else f"{calibrated:.2f} calibrated"
+    status = _status(claim.kind, calibrated, tiers.thresholds)
+    if status != choice:
+        status = "uncertain"  # the model's own choice and its probability must agree
+    shown = f"{score:.2f}" if calibrated is None else f"{calibrated[0]:.2f} calibrated"
     reason = f"{tier} says {choice} (p={shown})" + (f": {said}" if said else ".")
     if status == "uncertain" and choice != "uncertain":
-        reason += (
-            " Not yet calibrated, so this is advice only."
-            if calibrated is None
-            else " Below the threshold to settle the claim."
-        )
-    return ModelCall(tier, verifier, status, reason, score, packet_hash, latency, cost), reason
+        if calibrated is None:
+            reason += " Not yet calibrated, so this is advice only."
+        elif claim.kind not in tiers.thresholds:
+            reason += f" The policy sets no threshold for {claim.kind} claims, so this is advice."
+        else:
+            reason += " Not enough to settle the claim at its calibrated precision."
+    p = calibrated[0] if calibrated else None
+    call = ModelCall(tier, verifier, status, reason, score, packet_hash, latency, cost, p)
+    return call, reason
 
 
 def settle(
@@ -176,7 +187,7 @@ def settle(
                     reason,
                     [ref],
                     call.verifier,
-                    confidence=call.score,
+                    confidence=call.calibrated,
                     model_calls=calls,
                 )
             if first_uncertain is None:

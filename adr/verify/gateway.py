@@ -32,7 +32,17 @@ PRICES_PER_MTOK: dict[str, tuple[float, float]] = {
 
 class ModelError(Exception):
     """The model call failed or its output can't be used: transport error,
-    timeout, refusal, truncation or invalid JSON. Callers fall back."""
+    timeout, refusal, truncation or invalid JSON. Callers fall back.
+    ``maybe_billed``: the request may have been charged (a timeout), so the
+    run's spend is no longer known."""
+
+    def __init__(self, message: str, maybe_billed: bool = False) -> None:
+        super().__init__(message)
+        self.maybe_billed = maybe_billed
+
+
+# Reply-shape errors from parsing a provider's JSON; each becomes a ModelError.
+SHAPE_ERRORS = (AttributeError, TypeError, KeyError, IndexError, ValueError)
 
 
 @dataclass(frozen=True)
@@ -82,6 +92,8 @@ class AnthropicModel:
         self.effort = effort
         self.fallbacks = fallbacks
         self.name = f"anthropic:{model}"
+        # What changes the answer, for the response cache's key.
+        self.cache_id = f"{self.name}|effort={effort}|fallbacks={fallbacks}"
         self._client = client
 
     def _get_client(self) -> Any:
@@ -115,7 +127,8 @@ class AnthropicModel:
         try:
             response = client.with_options(timeout=timeout_s).beta.messages.create(**kwargs)
         except Exception as exc:  # noqa: BLE001 - any SDK or transport failure falls back
-            raise ModelError(f"{type(exc).__name__}: {exc}") from exc
+            name = type(exc).__name__
+            raise ModelError(f"{name}: {exc}", maybe_billed="Timeout" in name) from exc
         latency_ms = int((time.monotonic() - start) * 1000)
         if response.stop_reason == "refusal":
             details = getattr(response, "stop_details", None)
@@ -187,6 +200,7 @@ class OpenAICompatibleModel:
         self.base_url = base_url.rstrip("/")
         self.api_key_env = api_key_env
         self.name = f"{provider}:{model}"
+        self.cache_id = f"{self.name}|{self.base_url}"
 
     def generate(
         self, *, system: str, prompt: str, schema: dict[str, Any], max_tokens: int, timeout_s: float
@@ -210,33 +224,39 @@ class OpenAICompatibleModel:
         response = post_json(f"{self.base_url}/chat/completions", body, key, timeout_s)
         latency_ms = int((time.monotonic() - start) * 1000)
         try:
-            choice = response["choices"][0]
-            message = choice["message"]
-        except (KeyError, IndexError, TypeError) as exc:
-            raise ModelError(f"unexpected response shape: {exc}") from exc
+            return self._parse(response, latency_ms)
+        except SHAPE_ERRORS as exc:
+            raise ModelError(f"unexpected response shape: {exc!r}") from exc
+
+    def _parse(self, response: dict[str, Any], latency_ms: int) -> ModelResult:
+        choice = response["choices"][0]
+        message = choice["message"]
         if message.get("refusal"):
             raise ModelError(f"refused: {message['refusal']}")
         if choice.get("finish_reason") == "length":
             raise ModelError("output truncated at max_tokens")
-        try:
-            data = json.loads(message.get("content") or "")
-        except json.JSONDecodeError as exc:
-            raise ModelError(f"invalid JSON: {exc}") from exc
+        data = json.loads(message.get("content") or "")
         if not isinstance(data, dict):
             raise ModelError("output is not a JSON object")
-        usage = response.get("usage") or {}
+        usage = response.get("usage")
+        usage = usage if isinstance(usage, dict) else {}
         served = str(response.get("model") or self.model)
-        tokens_in, tokens_out = (
-            int(usage.get("prompt_tokens", 0)),
-            int(usage.get("completion_tokens", 0)),
+        raw_in, raw_out = usage.get("prompt_tokens"), usage.get("completion_tokens")
+        tokens_in = raw_in if isinstance(raw_in, int) and not isinstance(raw_in, bool) else None
+        tokens_out = raw_out if isinstance(raw_out, int) and not isinstance(raw_out, bool) else None
+        # Odd usage data keeps the answer; the cost is then unknown, not $0.
+        cost = (
+            cost_usd(served, tokens_in, tokens_out)
+            if tokens_in is not None and tokens_out is not None
+            else None
         )
         return ModelResult(
             data=data,
             model=served,
             latency_ms=latency_ms,
-            input_tokens=tokens_in,
-            output_tokens=tokens_out,
-            cost_usd=cost_usd(served, tokens_in, tokens_out),
+            input_tokens=tokens_in or 0,
+            output_tokens=tokens_out or 0,
+            cost_usd=cost,
         )
 
 
@@ -253,8 +273,11 @@ def post_json(url: str, body: dict[str, Any], key: str, timeout_s: float) -> dic
             data = json.loads(reply.read())
     except urllib.error.HTTPError as exc:
         raise ModelError(f"HTTP {exc.code}: {exc.read()[:300]!r}") from exc
-    except (urllib.error.URLError, TimeoutError, OSError, json.JSONDecodeError) as exc:
-        raise ModelError(f"{type(exc).__name__}: {exc}") from exc
+    except TimeoutError as exc:
+        raise ModelError(f"timed out after {timeout_s}s", maybe_billed=True) from exc
+    except (urllib.error.URLError, OSError, json.JSONDecodeError) as exc:
+        timed_out = isinstance(getattr(exc, "reason", None), TimeoutError)
+        raise ModelError(f"{type(exc).__name__}: {exc}", maybe_billed=timed_out) from exc
     if not isinstance(data, dict):
         raise ModelError("reply is not a JSON object")
     return data
@@ -274,7 +297,8 @@ class CachedModel:
         self.role = role
 
     def key(self, system: str, prompt: str, schema: dict[str, Any], max_tokens: int) -> str:
-        raw = json.dumps([self.name, self.role, system, prompt, schema, max_tokens], sort_keys=True)
+        model = getattr(self.inner, "cache_id", self.name)
+        raw = json.dumps([model, self.role, system, prompt, schema, max_tokens], sort_keys=True)
         return hashlib.sha256(raw.encode()).hexdigest()
 
     def generate(

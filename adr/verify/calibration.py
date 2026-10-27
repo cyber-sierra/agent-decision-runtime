@@ -38,7 +38,13 @@ class Entry:
     precision: float | None  # precision on supported at the threshold
     precision_low: float | None  # Wilson lower bound
     supported_n: int  # verdicts at or above the threshold
-    enabled: bool  # the lower bound clears PRECISION_BAR
+    enabled: bool  # the supported lower bound clears PRECISION_BAR
+    # The same for refuted: 1 - p at or above the policy's refuted threshold.
+    refuted_threshold: float = 0.8
+    refuted_precision: float | None = None
+    refuted_precision_low: float | None = None
+    refuted_n: int = 0
+    refuted_enabled: bool = False
 
     def apply(self, raw: float) -> float:
         if self.method == "isotonic":
@@ -65,11 +71,16 @@ class Calibration:
         raw = json.dumps({k: asdict(e) for k, e in sorted(self.entries.items())}, sort_keys=True)
         return hashlib.sha256(raw.encode()).hexdigest()
 
-    def calibrate(self, model: str, version: str, kind: str, raw: float) -> float | None:
-        """The calibrated probability, or None when this model, version and kind
-        have no enabled calibration (advise only)."""
+    def calibrate(
+        self, model: str, version: str, kind: str, raw: float
+    ) -> tuple[float, bool, bool] | None:
+        """The calibrated probability and whether it may settle supported and
+        refuted, or None when this model, version and kind have no calibration
+        enabled in either direction (advise only)."""
         entry = self.entries.get(_key(model, version, kind))
-        return entry.apply(raw) if entry is not None and entry.enabled else None
+        if entry is None or not (entry.enabled or entry.refuted_enabled):
+            return None
+        return entry.apply(raw), entry.enabled, entry.refuted_enabled
 
     def save(self, directory: Path) -> Path:
         """Write the file under its content hash and point ``current`` at it."""
@@ -103,10 +114,16 @@ def _sigmoid(x: float) -> float:
 
 def fit_isotonic(points: list[tuple[float, int]]) -> tuple[list[float], list[float]]:
     """Pool adjacent violators: a non-decreasing step function from score to the
-    observed rate of label 1. Returns the step starts and their values."""
+    observed rate of label 1. Returns the step starts and their values. Equal
+    scores are one block from the start, so a tie can't split into steps."""
+    grouped: dict[float, list[float]] = {}
+    for score, label in points:
+        total = grouped.setdefault(score, [0.0, 0.0])
+        total[0] += label
+        total[1] += 1
     blocks: list[list[float]] = []  # [start score, sum of labels, count]
-    for score, label in sorted(points):
-        blocks.append([score, float(label), 1.0])
+    for score in sorted(grouped):
+        blocks.append([score, grouped[score][0], grouped[score][1]])
         while len(blocks) > 1 and blocks[-2][1] / blocks[-2][2] > blocks[-1][1] / blocks[-1][2]:
             start, s, n = blocks[-2]
             blocks[-2:] = [[start, s + blocks[-1][1], n + blocks[-1][2]]]
@@ -174,6 +191,7 @@ def fit(
     fit_points: list[tuple[float, int]],
     eval_points: list[tuple[float, int]],
     threshold: float,
+    refuted_threshold: float = 0.8,
     bar: float = PRECISION_BAR,
 ) -> Entry:
     """Fit one entry on (raw score, label) pairs, where label 1 means the claim
@@ -195,4 +213,15 @@ def fit(
         entry.precision = sum(chosen) / len(chosen)
         entry.precision_low = wilson_low(sum(chosen), len(chosen))
         entry.enabled = entry.precision_low >= bar
+    entry.refuted_threshold = refuted_threshold
+    rejected = [
+        1 - y
+        for q, (_, y) in zip(calibrated, eval_points, strict=True)
+        if 1 - q >= refuted_threshold
+    ]
+    entry.refuted_n = len(rejected)
+    if rejected:
+        entry.refuted_precision = sum(rejected) / len(rejected)
+        entry.refuted_precision_low = wilson_low(sum(rejected), len(rejected))
+        entry.refuted_enabled = entry.refuted_precision_low >= bar
     return entry

@@ -34,7 +34,7 @@ def final_label(rows: list[dict[str, Any]]) -> int | None:
         return 1 if oracle[-1] == "supported" else 0
     latest: dict[str, str] = {}
     for r in rows:
-        if r["source"] in ("human", "agentrewardbench"):
+        if r["source"] == "human":
             latest[r["labeller"]] = r["label"]
     votes = Counter(v for v in latest.values() if v != "uncertain")
     if not votes:
@@ -72,27 +72,58 @@ def kappa_by_kind(store: RecordStore) -> dict[str, tuple[float | None, int]]:
 
 
 def label_outcomes_from_oracle(store: RecordStore, run_id: str, passed: bool) -> int:
-    """Label the run's outcome claims with the hidden tests' result. Returns how many."""
+    """Label the run's policy claims from the hidden tests. Returns how many.
+
+    Outcome claims get the oracle's result. A failed oracle also refutes the
+    evidence-validity claims: a proof test that passed while the hidden tests
+    still fail did not exercise the reported failure. A pass says nothing about
+    them, so they get no label then."""
     count = 0
     for row in store.latest_claims(run_id):
         claim = json.loads(row["claim_json"])
-        if claim["kind"] == "outcome" and claim["source"] != "agent":
+        if claim["source"] != "policy":
+            continue  # decomposer and agent claims are about more than the outcome
+        if claim["kind"] == "outcome":
             label = "supported" if passed else "refuted"
-            store.add_label(row["claim_id"], run_id, label, "oracle", "oracle")
-            count += 1
+        elif claim["kind"] == "evidence_validity" and not passed:
+            label = "refuted"
+        else:
+            continue
+        store.add_label(row["claim_id"], run_id, label, "oracle", "oracle")
+        count += 1
     return count
 
 
+def last_verdicts(store: RecordStore) -> list[dict[str, Any]]:
+    """Each claim's last verdict per model and prompt version: the run's final
+    state. Earlier stops' verdicts are on evidence the run moved past."""
+    last: dict[tuple[str, str, str], dict[str, Any]] = {}
+    for v in store.model_verdicts():
+        last[(v["claim_id"], v["model"], v["model_version"])] = v
+    return list(last.values())
+
+
 def calibrate_record(
-    store: RecordStore, thresholds: dict[str, float], base: Calibration | None = None
+    store: RecordStore,
+    thresholds: dict[str, tuple[float, float]],
+    base: Calibration | None = None,
 ) -> Calibration:
-    """Fit an entry per (model, prompt version, claim kind) from recorded verdicts
-    and their final labels, on top of ``base`` (e.g. AgentRewardBench entries)."""
+    """Fit an entry per (model, prompt version, claim kind) from each claim's last
+    verdict and its final label, on top of ``base`` (e.g. AgentRewardBench).
+    ``thresholds`` maps a claim kind to its (supported, refuted) thresholds.
+
+    A person's label counts only for the evidence they saw: a label on a packet
+    that is no longer a claim's last is stale and left out."""
+    verdicts = last_verdicts(store)
+    current: dict[str, set[str]] = defaultdict(set)
+    for v in verdicts:
+        current[v["claim_id"]].add(v["evidence_hash"])
     labels: dict[str, list[dict[str, Any]]] = defaultdict(list)
     for r in store.labels():
-        labels[r["claim_id"]].append(r)
+        if r["evidence_hash"] is None or r["evidence_hash"] in current[r["claim_id"]]:
+            labels[r["claim_id"]].append(r)
     groups: dict[tuple[str, str, str], list[tuple[str, float, int]]] = defaultdict(list)
-    for v in store.model_verdicts():
+    for v in verdicts:
         label = final_label(labels.get(v["claim_id"], []))
         if label is not None:
             kind = json.loads(v["claim_json"])["kind"]
@@ -101,7 +132,10 @@ def calibrate_record(
             )
     entries = dict(base.entries) if base else {}
     for (model, version, kind), items in groups.items():
-        entry = fit(model, version, kind, *split(items), threshold=thresholds.get(kind, 0.95))
+        supported, refuted = thresholds.get(kind, (0.95, 0.8))
+        entry = fit(
+            model, version, kind, *split(items), threshold=supported, refuted_threshold=refuted
+        )
         entries[f"{model}|{version}|{kind}"] = entry
     return Calibration(entries)
 

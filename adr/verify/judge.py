@@ -69,7 +69,7 @@ class Judge:
         choice, p = data.get("choice"), data.get("probability")
         if choice not in ("supported", "refuted", "uncertain"):
             raise ModelError(f"bad choice {choice!r}")
-        if not isinstance(p, int | float) or not 0 <= p <= 1:
+        if isinstance(p, bool) or not isinstance(p, int | float) or not 0 <= p <= 1:
             raise ModelError(f"bad probability {p!r}")
         cited = [h for h in data.get("evidence_hashes") or [] if isinstance(h, str)]
         reason = str(data.get("reason") or "").strip()

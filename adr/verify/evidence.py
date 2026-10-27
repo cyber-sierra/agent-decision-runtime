@@ -83,7 +83,7 @@ class EvidenceSource:
 
 
 def evidence_item(kind: str, label: str, text: str, cap: int) -> EvidenceItem:
-    text = default_redactor(text)
+    label, text = default_redactor(label), default_redactor(text)
     truncated = len(text) > cap
     if truncated:
         text = text[:cap] + f"\n[truncated: {len(text) - cap} more characters]"
@@ -178,7 +178,10 @@ def validate_selector(selector: str) -> None:
 def build_packet(
     claim: str, claim_kind: str, question: str, selectors: list[str], source: EvidenceSource
 ) -> Packet:
-    packet = Packet(claim=claim, claim_kind=claim_kind, question=question)
+    # Claim text can copy the request, so it is redacted like the evidence.
+    packet = Packet(
+        claim=default_redactor(claim), claim_kind=claim_kind, question=default_redactor(question)
+    )
     budget = PACKET_CAP
     for selector in selectors:
         found = _select(source, selector)

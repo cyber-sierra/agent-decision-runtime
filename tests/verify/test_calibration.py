@@ -59,5 +59,22 @@ def test_fit_enables_a_tier_only_when_held_apart_precision_clears_the_bar(tmp_pa
 def test_calibrate_is_none_for_unknown_or_disabled_entries() -> None:
     entry = fit("t2:m", "v1", "evidence_validity", [(0.9, 1)] * 60, [(0.9, 1)] * 80, threshold=0.5)
     cal = Calibration({"t2:m|v1|evidence_validity": entry})
-    assert cal.calibrate("t2:m", "v1", "evidence_validity", 0.9) == pytest.approx(1.0)
+    p, may_support, may_refute = cal.calibrate("t2:m", "v1", "evidence_validity", 0.9) or (0, 0, 0)
+    assert p == pytest.approx(1.0) and may_support and not may_refute  # no refuted data
     assert cal.calibrate("t2:m", "v2", "evidence_validity", 0.9) is None  # new version: stale
+
+
+def test_tied_scores_map_to_their_observed_rate() -> None:
+    """LLM scores repeat; a tie used to split into steps and map 0.9 to 1.0."""
+    xs, ys = fit_isotonic([(0.9, 1)] * 90 + [(0.9, 0)] * 10 + [(0.3, 1)] * 10 + [(0.3, 0)] * 40)
+    assert xs == [0.3, 0.9] and ys == pytest.approx([0.2, 0.9])
+
+
+def test_refuted_has_its_own_bar() -> None:
+    clean = [(f"r{i}", 0.01, 0) for i in range(400)] + [(f"s{i}", 0.99, 1) for i in range(400)]
+    entry = fit("j", "v", "k", *split(clean), threshold=0.95, refuted_threshold=0.8)
+    assert entry.enabled and entry.refuted_enabled
+    noisy_refuted = [(f"r{i}", 0.01, int(i % 5 == 0)) for i in range(400)]
+    noisy_refuted += [(f"s{i}", 0.99, 1) for i in range(400)]
+    entry = fit("j", "v", "k", *split(noisy_refuted), threshold=0.95, refuted_threshold=0.8)
+    assert not entry.refuted_enabled

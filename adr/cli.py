@@ -363,10 +363,26 @@ def cmd_setup(args: argparse.Namespace) -> int:
         update["intervention"] = {**current.intervention, args.harness: args.level}
     for role in ("decomposer", "judge", "critic"):
         spec = getattr(args, f"{role}_model")
-        if spec is not None:
-            update[role] = (
-                None if spec in ("", "off", "none") else {"model": spec, "effort": args.effort}
+        base_url, key_env = getattr(args, f"{role}_base_url"), getattr(args, f"{role}_key_env")
+        if spec is not None and spec.lower() in ("", "off", "none"):
+            update[role] = None
+        elif spec is not None or base_url is not None or key_env is not None:
+            # Changing one setting keeps the role's others (its gateway, key, limits).
+            existing = getattr(current, role)
+            role_update = existing.model_dump() if existing is not None else {}
+            role_update.update(
+                {
+                    k: v
+                    for k, v in (
+                        ("model", spec),
+                        ("effort", args.effort if spec is not None else None),
+                        ("base_url", base_url),
+                        ("api_key_env", key_env),
+                    )
+                    if v is not None
+                }
             )
+            update[role] = role_update
     if args.decision_backend is not None:
         if args.decision_backend in ("off", "none"):
             update["decision"] = None
@@ -419,7 +435,7 @@ def cmd_label(args: argparse.Namespace) -> int:
     from adr.record.artifacts import ArtifactStore
     from adr.record.store import RecordStore
     from adr.verify.evidence import Packet
-    from adr.verify.labelling import kappa_by_kind
+    from adr.verify.labelling import kappa_by_kind, last_verdicts
 
     project = _project_from(args.project, {}).resolve()
     store = RecordStore(paths.db_path(project))
@@ -433,11 +449,15 @@ def cmd_label(args: argparse.Namespace) -> int:
                 print(f"{kind}: kappa {'n/a' if kappa is None else f'{kappa:.2f}'} over {n} claims")
             return 0
         labeller = args.labeller or os.environ.get("USER") or "unknown"
-        done = {r["claim_id"] for r in store.labels() if r["labeller"] == labeller}
+        done = {
+            (r["claim_id"], r["evidence_hash"]) for r in store.labels() if r["labeller"] == labeller
+        }
+        # Each claim's latest packet: the one calibration pairs a label with.
         todo: dict[str, dict[str, Any]] = {}
-        for v in store.model_verdicts():
-            if v["claim_id"] not in done and v["evidence_hash"]:
-                todo.setdefault(v["claim_id"], v)
+        for v in last_verdicts(store):
+            if v["evidence_hash"]:
+                todo[v["claim_id"]] = v
+        todo = {c: v for c, v in todo.items() if (c, v["evidence_hash"]) not in done}
         if not todo:
             print(f"Nothing left for {labeller} to label.")
             return 0
@@ -452,7 +472,9 @@ def cmd_label(args: argparse.Namespace) -> int:
                 break
             label = {"s": "supported", "r": "refuted", "u": "uncertain"}.get(answer[:1])
             if label:
-                store.add_label(v["claim_id"], v["run_id"], label, "human", labeller)
+                store.add_label(
+                    v["claim_id"], v["run_id"], label, "human", labeller, v["evidence_hash"]
+                )
         return 0
     finally:
         store.close()
@@ -484,8 +506,8 @@ def cmd_calibrate(args: argparse.Namespace) -> int:
         base.entries[f"{entry.model}|{entry.version}|{entry.kind}"] = entry
         if failed:
             print(f"adr: the judge failed on {failed} AgentRewardBench questions", file=sys.stderr)
-    thresholds: dict[str, float] = {
-        k: t.supported for k, t in load_policy().policy.router.thresholds.items()
+    thresholds: dict[str, tuple[float, float]] = {
+        k: (t.supported, t.refuted) for k, t in load_policy().policy.router.thresholds.items()
     }
     store = RecordStore(paths.db_path(project))
     try:
@@ -497,6 +519,8 @@ def cmd_calibrate(args: argparse.Namespace) -> int:
         return 0
     path = calibration.save(directory)
     print(f"wrote {path}")
+    if _notify_daemon(project) is not None:
+        print("The running daemon picked it up.")
     print("| Model | Version | Kind | Method | Fit on | ECE | Precision | 95% low | On |")
     print("|---|---|---|---|---|---|---|---|---|")
     for e in calibration.entries.values():
@@ -579,11 +603,11 @@ HARNESS_FAMILY = {"claude_code": "claude"}
 
 
 def _test_models(project: Path, config: Any) -> int:
-    """One small call per configured model, showing its latency. Non-zero if any fails."""
-    from adr.daemon import _decision, _role_model
+    """One small, uncached call per configured model, showing its latency.
+    Non-zero if any fails. A cached answer would hide a dead endpoint or key."""
+    from adr.verify.decision_models import build_decision_model
     from adr.verify.evidence import EvidenceItem, Packet
-    from adr.verify.gateway import ModelError
-    from adr.verify.judge import Judge
+    from adr.verify.gateway import ModelError, model_from_spec
 
     packet = Packet(
         "The test asserts the upload completes",
@@ -591,25 +615,33 @@ def _test_models(project: Path, config: Any) -> int:
         "Does the test assert completion?",
         [EvidenceItem("source", "test", "assert service.status(id) == 'completed'", "h1")],
     )
+    ping = {
+        "type": "object",
+        "properties": {"ok": {"type": "boolean"}},
+        "required": ["ok"],
+        "additionalProperties": False,
+    }
     failed = 0
     for role in ("decomposer", "judge", "critic", "decision"):
-        if getattr(config, role) is None:
+        spec = getattr(config, role)
+        if spec is None:
             continue
         try:
             if role == "decision":
-                model = _decision(project, config)
-                if model is None:
-                    raise ModelError("could not be built")
-                d = model.decide(packet, 10)
+                d = build_decision_model(spec).decide(packet, 10)
                 shown = f"{d.latency_ms} ms, p={d.score:.2f}"
             else:
-                built = _role_model(project, config, role)
-                if built is None:
-                    raise ModelError("could not be built")
-                v = Judge(built).judge(packet, 60)
-                shown = f"{v.latency_ms} ms, {v.choice}"
+                model = model_from_spec(spec.model, spec.effort, spec.base_url, spec.api_key_env)
+                r = model.generate(
+                    system='Answer {"ok": true}.',
+                    prompt="ping",
+                    schema=ping,
+                    max_tokens=50,
+                    timeout_s=30,
+                )
+                shown = f"{r.latency_ms} ms"
             print(f"{role}: ok ({shown})")
-        except ModelError as exc:
+        except (ModelError, ValueError) as exc:
             failed += 1
             print(f"{role}: FAILED: {exc}")
     return 1 if failed else 0
@@ -770,6 +802,9 @@ def build_parser() -> argparse.ArgumentParser:
         ("critic", "the critic (M4; configured only)"),
     ):
         p.add_argument(f"--{role}-model", help=f"{what}: anthropic:<id> or openai:<id>, or off")
+    for role in ("decomposer", "judge", "critic"):
+        p.add_argument(f"--{role}-base-url", help=f"an OpenAI-compatible API for the {role}")
+        p.add_argument(f"--{role}-key-env", help=f"the env var holding the {role}'s API key")
     p.add_argument("--effort", default="low", help="effort for the models set here (default: low)")
     p.add_argument(
         "--decision-backend",

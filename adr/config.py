@@ -13,9 +13,11 @@ from __future__ import annotations
 
 import hashlib
 import os
+import re
 import sys
 from pathlib import Path
 from typing import Any, Literal, get_args
+from urllib.parse import urlparse
 
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
@@ -27,6 +29,27 @@ from adr.verify.gateway import PROVIDERS
 LEVELS: tuple[Capability, ...] = get_args(Capability)
 DEFAULT_DECOMPOSER_EFFORT = "low"
 MODEL_ROLES = ("decomposer", "judge", "critic")
+# A key variable must look like one, so a committed adr.yaml can't send, say,
+# GITHUB_TOKEN or AWS_SECRET_ACCESS_KEY to a model endpoint.
+_KEY_ENV = re.compile(r"ADR_[A-Z0-9_]+|[A-Z0-9_]*API_KEY")
+
+
+def safe_url(v: str | None) -> str | None:
+    """An API base URL: https, or plain http to this machine only, with no
+    credentials in it. Evidence and a key go to this URL."""
+    if v is None:
+        return v
+    url = urlparse(v)
+    local = url.scheme == "http" and url.hostname in ("127.0.0.1", "localhost", "::1")
+    if not (url.scheme == "https" or local) or not url.hostname or url.username or url.password:
+        raise ValueError(f"{v!r}: must be https (or http to localhost), with no credentials")
+    return v
+
+
+def safe_key_env(v: str | None) -> str | None:
+    if v is not None and not _KEY_ENV.fullmatch(v):
+        raise ValueError(f"{v!r}: a key variable must start with ADR_ or end in API_KEY")
+    return v
 
 
 def config_path(project: Path) -> Path:
@@ -43,6 +66,9 @@ class ModelRole(BaseModel):
     api_key_env: str | None = None  # the variable holding the key, never the key
     timeout_s: float | None = Field(default=None, gt=0)  # None: the policy's
     max_tokens: int | None = Field(default=None, gt=0)
+
+    _base_url = field_validator("base_url")(classmethod(lambda cls, v: safe_url(v)))
+    _key_env = field_validator("api_key_env")(classmethod(lambda cls, v: safe_key_env(v)))
 
     @field_validator("model")
     @classmethod
@@ -71,19 +97,17 @@ class DecisionRole(BaseModel):
     abstain_threshold: float = Field(default=0.1, ge=0, le=0.5)
 
     @model_validator(mode="after")
-    def _jev_needs_endpoint(self) -> DecisionRole:
+    def _backend_fields(self) -> DecisionRole:
         if self.backend == "jev" and not self.endpoint:
             raise ValueError("jev needs an endpoint: TypeSafe's API, or a gateway that routes it")
         if not self.model:
             raise ValueError("the decision model needs a model")
+        if self.backend == "llm_fallback":
+            ModelRole(model=self.model)  # the fallback's model is a provider:model spec
         return self
 
-    @field_validator("endpoint")
-    @classmethod
-    def _https(cls, v: str | None) -> str | None:
-        if v is not None and not v.startswith(("https://", "http://127.0.0.1", "http://localhost")):
-            raise ValueError("endpoint must be https (or a local test server)")
-        return v
+    _endpoint = field_validator("endpoint")(classmethod(lambda cls, v: safe_url(v)))
+    _key_env = field_validator("api_key_env")(classmethod(lambda cls, v: safe_key_env(v)))
 
 
 class Config(BaseModel):
@@ -140,14 +164,19 @@ def _env_overrides(config: Config, env: dict[str, str]) -> Config:
         current: ModelRole | None = getattr(config, role)
         model = env.get(f"ADR_{role.upper()}_MODEL")
         effort = env.get(f"ADR_{role.upper()}_EFFORT")
-        if model in ("off", "none"):
+        if model and model.lower() in ("off", "none"):
             update[role] = None
-        elif model:
-            update[role] = ModelRole(
-                model=model, effort=effort or (current.effort if current else "low")
-            )
-        elif effort and current is not None:
-            update[role] = current.model_copy(update={"effort": effort})
+            continue
+        if not (model or (effort and current is not None)):
+            continue
+        # An override changes the model or effort only: the role's base URL, key
+        # variable and limits stay.
+        changes = {k: v for k, v in (("model", model), ("effort", effort)) if v}
+        base = current.model_dump() if current is not None else {"effort": "low"}
+        try:
+            update[role] = ModelRole.model_validate({**base, **changes})
+        except ValidationError as exc:
+            print(f"adr: ignoring ADR_{role.upper()}_* override: {exc}", file=sys.stderr)
     cap = env.get("ADR_COST_CAP_USD")
     if cap:
         try:
@@ -174,17 +203,26 @@ class ConfigWatcher:
 
     def __init__(self, project: Path) -> None:
         self.project = project
-        self._stamp: tuple[int, int, int] | None = None
+        self._stamp: tuple[tuple[int, int, int] | None, ...] | None = None
         self.config = load(project)
         self._stamp = self._current_stamp()
 
-    def _current_stamp(self) -> tuple[int, int, int] | None:
-        try:
-            st = config_path(self.project).stat()
-        except FileNotFoundError:
-            return None
-        # The inode too: write_file replaces the file, and mtimes can be coarse.
-        return (st.st_ino, st.st_mtime_ns, st.st_size)
+    def _current_stamp(self) -> tuple[tuple[int, int, int] | None, ...]:
+        """The config file's stamp, and the current calibration's: a new
+        calibration from `adr calibrate` reloads the model tiers too."""
+        stamps: list[tuple[int, int, int] | None] = []
+        for path in (
+            config_path(self.project),
+            paths.adr_dir(self.project) / "calibration" / "current",
+        ):
+            try:
+                st = path.stat()
+            except FileNotFoundError:
+                stamps.append(None)
+                continue
+            # The inode too: files are replaced, and mtimes can be coarse.
+            stamps.append((st.st_ino, st.st_mtime_ns, st.st_size))
+        return tuple(stamps)
 
     def poll(self) -> Config | None:
         """The new config if the file changed since the last call, else None."""

@@ -78,7 +78,11 @@ def test_calibrate_from_labels(tmp_path: Path, capsys: pytest.CaptureFixture[str
     out = capsys.readouterr().out
     assert "| judge:m | judge-1 | evidence_validity | isotonic |" in out and "| yes |" in out
     cal = Calibration.load(paths.adr_dir(tmp_path) / "calibration")
-    assert cal is not None and cal.calibrate("judge:m", "judge-1", "evidence_validity", 0.99) == 1.0
+    assert cal is not None and cal.calibrate("judge:m", "judge-1", "evidence_validity", 0.99) == (
+        1.0,
+        True,
+        True,
+    )
     assert main(["label", "--kappa", "--project", str(tmp_path)]) == 0
     assert "evidence_validity: kappa 1.00 over 600 claims" in capsys.readouterr().out
 
@@ -157,3 +161,54 @@ def test_setup_test_call_failing_saves_nothing(
     out = capsys.readouterr()
     assert rc == 1 and "decision: FAILED: OPENAI_API_KEY is not set" in out.out
     assert "not saved" in out.err and cfg.read_file(tmp_path).decision is None
+
+
+def test_setup_keeps_a_roles_other_settings(tmp_path: Path) -> None:
+    from adr import config as cfg
+
+    args = ["setup", "--project", str(tmp_path)]
+    assert (
+        main(
+            [
+                *args,
+                "--judge-model",
+                "openai:llama-3",
+                "--judge-base-url",
+                "https://gw.example/v1",
+                "--judge-key-env",
+                "GW_API_KEY",
+            ]
+        )
+        == 0
+    )
+    assert main([*args, "--judge-model", "openai:llama-3.1"]) == 0
+    judge = cfg.read_file(tmp_path).judge
+    assert judge is not None and judge.model == "openai:llama-3.1"
+    assert (judge.base_url, judge.api_key_env) == ("https://gw.example/v1", "GW_API_KEY")
+
+
+def test_setup_test_calls_are_never_served_from_the_cache(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from adr import config as cfg
+    from adr.cli import _test_models
+
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    config = cfg.Config(judge=cfg.ModelRole(model="openai:gpt-6"))
+    cache = paths.adr_dir(tmp_path) / "cache" / "models"
+    cache.mkdir(parents=True)
+    (cache / "anything.json").write_text("{}")
+    assert _test_models(tmp_path, config) == 1  # no key: a real call, which fails
+    assert "judge: FAILED: OPENAI_API_KEY is not set" in capsys.readouterr().out
+
+
+def test_unknown_model_cost_is_unknown_in_the_eval(tmp_path: Path) -> None:
+    from adr.eval.runner import record_metrics
+
+    store = RecordStore(paths.db_path(tmp_path))
+    store.record_check(
+        run_id="r", claim_id="c", tier="T3", method="judge", result="x", cost_usd=None
+    )
+    store.close()
+    metrics = record_metrics(paths.db_path(tmp_path), "r")
+    assert metrics is not None and metrics.cost_usd is None and metrics.model_calls == 1

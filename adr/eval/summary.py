@@ -86,8 +86,8 @@ def arm_stats(results: list[RunResult]) -> list[ArmStats]:
                 advises=sum(r.advises for r in runs),
                 would_block=sum(r.would_block for r in runs),
                 agent_errors=sum(r.agent_timed_out or r.agent_is_error for r in runs),
-                cost_usd=round(sum(costs) + sum(r.adr_cost_usd for r in runs), 4)
-                if costs
+                cost_usd=round(sum(costs) + sum(r.adr_cost_usd or 0.0 for r in runs), 4)
+                if costs and all(r.adr_cost_usd is not None for r in runs)
                 else None,
                 model_calls=sum(r.model_calls for r in runs),
             )

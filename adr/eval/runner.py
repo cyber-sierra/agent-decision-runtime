@@ -71,7 +71,7 @@ class RunResult(BaseModel):
     adr_added_ms: float = 0.0
     adr_ms_by_call: dict[str, float] = Field(default_factory=dict)
     adr_decision_ms: float = 0.0
-    adr_cost_usd: float = 0.0
+    adr_cost_usd: float | None = 0.0  # None: a model call's cost was unknown
     model_calls: int = 0  # T2 and T3 checks
     verdicts: dict[str, int] = Field(default_factory=dict)
     blocks: int = 0
@@ -91,7 +91,7 @@ class RecordMetrics:
     blocks_by_checkpoint: dict[str, int]
     decision_ms: float
     unchecked: int
-    cost_usd: float
+    cost_usd: float | None
     model_calls: int = 0
 
 
@@ -132,8 +132,8 @@ def record_metrics(db: Path, run_id: str) -> RecordMetrics | None:
         ).fetchone()[0]
         # What ADR spent on model calls, from the checks themselves.
         spend = conn.execute(
-            "SELECT COALESCE(SUM(cost_usd), 0), COUNT(CASE WHEN tier IN ('T2', 'T3') THEN 1 END)"
-            " FROM checks WHERE run_id = ?",
+            "SELECT COALESCE(SUM(cost_usd), 0), COUNT(CASE WHEN tier IN ('T2', 'T3') THEN 1 END),"
+            " COALESCE(MAX(cost_unknown), 0) FROM checks WHERE run_id = ?",
             (run_id,),
         ).fetchone()
     finally:
@@ -159,7 +159,7 @@ def record_metrics(db: Path, run_id: str) -> RecordMetrics | None:
         blocks_by_checkpoint=dict(by_checkpoint),
         decision_ms=round(decision_ms, 1),
         unchecked=int(unchecked),
-        cost_usd=float(spend[0]),
+        cost_usd=None if spend[2] else float(spend[0]),
         model_calls=int(spend[1]),
     )
 

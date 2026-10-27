@@ -36,7 +36,7 @@ def _run(
         user_levels={"replay": "observe"},
         cost_cap_usd=cap,
         decision_model=LLMFallback(model),
-        calibrate=(lambda m, v, k, raw: raw) if calibrated else None,
+        calibrate=(lambda m, v, k, raw: (raw, True, True)) if calibrated else None,
     )
     for step in read_trajectory(TRAJ):
         rt.handle(rt_event(step))
@@ -84,4 +84,34 @@ def test_cost_cap_stops_paid_calls(tmp_path: Path) -> None:
 def test_unknown_cost_stops_paid_calls_under_a_cap(tmp_path: Path) -> None:
     rt = _run(tmp_path, _Priced(0.6, None), cap=5.0)
     run = rt._runs["run1"]
-    assert run.cost_unknown and run.budget_exhausted
+    assert run.cost_unknown and not run.paid_calls_allowed
+    # The free gate keeps checking: the cap is not spent, only unknown.
+    assert not run.budget_exhausted
+
+
+def test_unknown_cost_leaves_the_pre_action_gate_on() -> None:
+    from adr.core.session import RunState
+    from adr.gate import risk
+    from adr.gate.rules import Classification
+    from adr.policy.store import load_policy
+
+    run = RunState(
+        run_id="r", harness="h", adapter_version="0", capability="gate", cost_cap_usd=5.0
+    )
+    run.spend(None)
+    push = Classification("external", False, "pushes to a remote", "git push")
+    assert risk.assess(push, run, load_policy().policy.gate.risk).check
+
+
+def test_repeated_stops_record_one_verdict(tmp_path: Path) -> None:
+    from adr.adapters.replay import ReplayAdapter
+
+    rt = _run(tmp_path, _Priced(0.97, 0.0))
+    for _ in range(2):  # stop twice more with nothing new
+        rt.handle(
+            ReplayAdapter().translate(
+                {"checkpoint": "pre_completion", "agent_message": "Done.", "run_id": "run1"},
+                "pre_completion",
+            )
+        )
+    assert len(_t2_checks(rt)) == 1

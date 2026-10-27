@@ -28,6 +28,9 @@ class LLMFallback:
         self.abstain = abstain
         self.max_tokens = max_tokens
         self.name = f"llm_fallback:{model.name}"
+        # The cached choice depends on the abstain threshold and the prompt too.
+        inner = getattr(model, "cache_id", model.name)
+        self.cache_id = f"{self.name}|{inner}|{PROMPT_VERSION}|abstain={abstain}"
 
     def decide(self, packet: Packet, timeout_s: float) -> Decision:
         result = self.model.generate(
@@ -38,7 +41,7 @@ class LLMFallback:
             timeout_s=timeout_s,
         )
         p = result.data.get("probability")
-        if not isinstance(p, int | float) or not 0 <= p <= 1:
+        if isinstance(p, bool) or not isinstance(p, int | float) or not 0 <= p <= 1:
             raise ModelError(f"bad probability {p!r}")
         return Decision(
             choice_from(float(p), self.abstain),

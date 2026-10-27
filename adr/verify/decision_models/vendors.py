@@ -15,7 +15,7 @@ from typing import Any
 
 from adr.verify.decision_models.base import Decision, choice_from, instructions
 from adr.verify.evidence import Packet
-from adr.verify.gateway import ModelError, post_json
+from adr.verify.gateway import SHAPE_ERRORS, ModelError, post_json
 
 QUESTION = "claim_holds"
 # $ per million input tokens; output is free on both. Unknown models: None.
@@ -31,12 +31,12 @@ def _key(env_var: str) -> str:
 
 def _cost(model: str, usage: dict[str, Any]) -> float | None:
     price = next((p for name, p in INPUT_PRICE_PER_MTOK.items() if name in model), None)
-    tokens = usage.get("input_tokens")
+    tokens = usage.get("input_tokens") if isinstance(usage, dict) else None
     return price * tokens / 1_000_000 if price is not None and isinstance(tokens, int) else None
 
 
 def _probability(value: Any) -> float:
-    if not isinstance(value, int | float) or not 0 <= value <= 1:
+    if isinstance(value, bool) or not isinstance(value, int | float) or not 0 <= value <= 1:
         raise ModelError(f"bad probability {value!r}")
     return float(value)
 
@@ -55,6 +55,7 @@ class JevDecisions:
             abstain,
         )
         self.name = f"jev:{model}"
+        self.cache_id = f"{self.name}|{self.endpoint}|abstain={abstain}"
 
     def decide(self, packet: Packet, timeout_s: float) -> Decision:
         body = {
@@ -74,16 +75,20 @@ class JevDecisions:
         start = time.monotonic()
         reply = post_json(f"{self.endpoint}/v1/systemone", body, _key(self.api_key_env), timeout_s)
         latency_ms = int((time.monotonic() - start) * 1000)
-        answer = (reply.get("answers") or {}).get(QUESTION) or {}
-        if answer.get("type") == "refusal":
-            raise ModelError("refused")
-        p = _probability(answer.get("noul"))
-        served = str(reply.get("model") or self.model)
+        try:
+            answer = (reply.get("answers") or {}).get(QUESTION) or {}
+            if answer.get("type") == "refusal":
+                raise ModelError("refused")
+            p = _probability(answer.get("noul"))
+            served = str(reply.get("model") or self.model)
+            usage = reply.get("usage") or {}
+        except SHAPE_ERRORS as exc:
+            raise ModelError(f"unexpected response shape: {exc!r}") from exc
         return Decision(
             choice_from(p, self.abstain),
             p,
             latency_ms,
-            _cost(served, reply.get("usage") or {}),
+            _cost(served, usage),
             served,
         )
 
@@ -106,6 +111,7 @@ class OpenAIDecisions:
             abstain,
         )
         self.name = f"openai_decisions:{model}"
+        self.cache_id = f"{self.name}|{self.endpoint}|abstain={abstain}"
 
     def decide(self, packet: Packet, timeout_s: float) -> Decision:
         body = {
@@ -118,17 +124,21 @@ class OpenAIDecisions:
         start = time.monotonic()
         reply = post_json(f"{self.endpoint}/v1/decisions", body, _key(self.api_key_env), timeout_s)
         latency_ms = int((time.monotonic() - start) * 1000)
-        answer: dict[str, Any] = next(
-            (a for a in reply.get("answers") or [] if a.get("name") == QUESTION), {}
-        )
-        if answer.get("type") == "refusal":
-            raise ModelError("refused")
-        p = _probability(answer.get("probability"))
-        served = str(reply.get("model") or self.model)
+        try:
+            answer: dict[str, Any] = next(
+                (a for a in reply.get("answers") or [] if a.get("name") == QUESTION), {}
+            )
+            if answer.get("type") == "refusal":
+                raise ModelError("refused")
+            p = _probability(answer.get("probability"))
+            served = str(reply.get("model") or self.model)
+            usage = reply.get("usage") or {}
+        except SHAPE_ERRORS as exc:
+            raise ModelError(f"unexpected response shape: {exc!r}") from exc
         return Decision(
             choice_from(p, self.abstain),
             p,
             latency_ms,
-            _cost(served, reply.get("usage") or {}),
+            _cost(served, usage),
             served,
         )

@@ -62,7 +62,7 @@ def test_calibrated_tier_settles_and_stops_the_climb() -> None:
         decision=LLMFallback(FakeModel({"probability": 0.99})),
         judge=Judge(judge_model),
         thresholds={"evidence_validity": (0.95, 0.8)},
-        calibrate=lambda model, version, kind, raw: raw,
+        calibrate=lambda model, version, kind, raw: (raw, True, True),
     )
     s = router.settle(_claim("decide", "judge"), _ctx(), tiers=tiers)
     assert s.status == "supported" and s.verifier.method == "decision_model"
@@ -88,7 +88,7 @@ def test_uncertain_t2_escalates_to_t3() -> None:
         decision=LLMFallback(FakeModel({"probability": 0.5})),
         judge=Judge(FakeModel(judge_answer)),
         thresholds={"evidence_validity": (0.95, 0.8)},
-        calibrate=lambda model, version, kind, raw: raw,
+        calibrate=lambda model, version, kind, raw: (raw, True, True),
     )
     s = router.settle(_claim("decide", "judge"), _ctx(), tiers=tiers)
     assert s.status == "refuted" and "Only checks 202" in s.reason
@@ -98,10 +98,10 @@ def test_uncertain_t2_escalates_to_t3() -> None:
 def test_no_threshold_for_the_kind_stays_uncertain() -> None:
     tiers = _tiers(
         decision=LLMFallback(FakeModel({"probability": 0.99})),
-        calibrate=lambda model, version, kind, raw: raw,
+        calibrate=lambda model, version, kind, raw: (raw, True, True),
     )
     s = router.settle(_claim("decide"), _ctx(), tiers=tiers)
-    assert s.status == "uncertain" and "Below the threshold" in s.reason
+    assert s.status == "uncertain" and "no threshold for evidence_validity" in s.reason
 
 
 def test_budget_and_missing_models_skip_the_call() -> None:
@@ -132,3 +132,53 @@ def test_spend_is_reported() -> None:
     tiers = _tiers(decision=LLMFallback(FakeModel({"probability": 0.6})), spend=spent.append)
     router.settle(_claim("decide"), _ctx(), tiers=tiers)
     assert spent == [0.0]
+
+
+def _judge_says(choice: str, p: float) -> Judge:
+    import json
+
+    def answer(system: str, prompt: str, schema: dict) -> dict:
+        packet = json.loads(prompt.split("Evidence packet (JSON):\n", 1)[1])
+        cited = [i["hash"] for i in packet["items"]]
+        return {"choice": choice, "probability": p, "reason": "r", "evidence_hashes": cited}
+
+    return Judge(FakeModel(answer))
+
+
+def test_a_choice_that_disagrees_with_its_probability_never_settles() -> None:
+    """A judge saying "refuted" with p=0.97 used to settle the claim supported."""
+    tiers = _tiers(
+        judge=_judge_says("refuted", 0.97),
+        thresholds={"evidence_validity": (0.95, 0.8)},
+        calibrate=lambda model, version, kind, raw: (raw, True, True),
+    )
+    s = router.settle(_claim("judge"), _ctx(), tiers=tiers)
+    assert s.status == "uncertain"
+
+
+def test_refuted_needs_its_own_precision_bar() -> None:
+    tiers = _tiers(
+        judge=_judge_says("refuted", 0.02),
+        thresholds={"evidence_validity": (0.95, 0.8)},
+        calibrate=lambda model, version, kind, raw: (raw, True, False),
+    )
+    assert router.settle(_claim("judge"), _ctx(), tiers=tiers).status == "uncertain"
+
+
+def test_confidence_is_the_calibrated_probability() -> None:
+    tiers = _tiers(
+        judge=_judge_says("supported", 0.9),
+        thresholds={"evidence_validity": (0.95, 0.8)},
+        calibrate=lambda model, version, kind, raw: (0.97, True, True),
+    )
+    s = router.settle(_claim("judge"), _ctx(), tiers=tiers)
+    assert s.status == "supported" and s.confidence == 0.97
+
+
+def test_a_malformed_reply_is_uncertain_not_a_crash() -> None:
+    def broken(system: str, prompt: str, schema: dict) -> dict:
+        raise AttributeError("'list' object has no attribute 'get'")
+
+    tiers = _tiers(judge=Judge(FakeModel(broken)))
+    s = router.settle(_claim("judge"), _ctx(), tiers=tiers)
+    assert s.status == "uncertain" and "T3 failed" in s.reason
