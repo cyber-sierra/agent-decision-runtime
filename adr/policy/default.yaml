@@ -1,8 +1,8 @@
 # ADR default policy. Hand-written rules for M1; the learning loop proposes later
 # versions as diffs against this file. Check kinds are listed in
 # adr/verify/catalog.py.
-version: "5"
-parent: "4"  # v5: curl and wget write flags are caught in any position
+version: "6"
+parent: "5"  # v6: sort -o, yq -i and sed's e and w commands are not read-only
 
 task_types:
   default: feature
@@ -103,11 +103,13 @@ gate:
 
   commands:
     read_only:
-      - '(cd|pwd|ls|ll|cat|bat|head|tail|less|more|wc|file|stat|du|df|tree|which|whereis|type|echo|printf|true|false|test|\[|sleep|date|whoami|id|uname|hostname|env|printenv|export|unset|set|diff|cmp|comm|sort|uniq|cut|tr|column|jq|yq|realpath|readlink|basename|dirname|md5|md5sum|shasum|sha256sum|ps|top|lsof)( .*)?'
+      - '(cd|pwd|ls|ll|cat|bat|head|tail|less|more|wc|file|stat|du|df|tree|which|whereis|type|echo|printf|true|false|test|\[|sleep|date|whoami|id|uname|hostname|env|printenv|export|unset|set|diff|cmp|comm|uniq|cut|tr|column|jq|realpath|readlink|basename|dirname|md5|md5sum|shasum|sha256sum|ps|top|lsof)( .*)?'
       - 'command -[vV]( .*)?'
       - '(grep|egrep|fgrep|rg|ag|ack)( .*)?'
       - 'find(?!.*\s-(delete|exec|execdir|ok|okdir|fprint\w*|fls)\b)( .*)?'
-      - 'sed(?!.*\s(-[a-zA-Z]*i|--in-place))( .*)?'
+      - 'sed(?!.*\s(-[a-zA-Z]*i|--in-place))(?!.*[\d$/]\s*[ew](\s|$|[''"]))( .*)?'
+      - 'sort(?!.*\s(-[a-zA-Z]*o|--output))( .*)?'
+      - 'yq(?!.*\s(-[a-zA-Z]*i|--inplace))( .*)?'
       - 'git (status|diff|log|show|blame|annotate|ls-files|ls-tree|ls-remote|rev-parse|rev-list|describe|shortlog|grep|reflog|cat-file|merge-base|name-rev|whatchanged|check-ignore|count-objects)( .*)?'
       - 'git branch( (-a|-r|-v|-vv|-l|--list|--all|--remotes|--show-current|--merged|--no-merged|--contains)( \S+)?)*'
       - 'git (tag( (-l|--list|-n\d*)( \S+)?)?|remote( -v| show \S+| get-url \S+)?|stash (list|show)( .*)?|config (--get\S*|--list|-l)( .*)?)'

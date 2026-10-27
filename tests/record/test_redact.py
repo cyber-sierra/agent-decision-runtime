@@ -17,6 +17,9 @@ from adr.record.redact import REDACTED, Redactor, default_redactor
         "xoxb-1234567890-abcdef",
         "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U",
         "-----BEGIN RSA PRIVATE KEY-----\nMIIabc\n-----END RSA PRIVATE KEY-----",
+        "glpat-" + "d" * 20,
+        "npm_" + "e" * 36,
+        "sk_live_" + "f" * 24,
     ],
 )
 def test_builtin_patterns(secret: str) -> None:
@@ -57,3 +60,45 @@ def test_dumps_keeps_json_valid_and_hides_quoted_secrets() -> None:
     command = json.loads(out)["command"]
     assert "abcd1234" not in command and "s3cretpw" not in command
     assert command.startswith('curl -H "api_key=')
+
+
+@pytest.mark.parametrize(
+    ("text", "secret", "kept"),
+    [
+        ("Authorization: Bearer abcdef0123456789abcdef", "abcdef0123456789abcdef", "Bearer "),
+        ("Authorization: Basic dXNlcjpwYXNzd29yZA==", "dXNlcjpwYXNzd29yZA==", "Basic "),
+        ("export GITLAB_TOKEN=glpatlike0123abcd", "glpatlike0123abcd", "GITLAB_TOKEN="),
+        ("export NPM_TOKEN=abcd1234efgh", "abcd1234efgh", "NPM_TOKEN="),
+        ("DATABASE_URL=postgres://app:hunter2pass@db/prod", "hunter2pass", "postgres://app:"),
+        ("mysql --password hunter22 -u root", "hunter22", "--password "),
+        ('DB_PASSWORD="s3cretpw"', "s3cretpw", 'DB_PASSWORD="'),
+        ('{"password": "correct horse battery staple"}', "horse battery", '"password": "'),
+        ('{"access_token": "abcd1234efgh"}', "abcd1234efgh", '"access_token": "'),
+        ('{"auth_token": "tok12345"}', "tok12345", '"auth_token": "'),
+        ('"token": "abc12345xyz"', "abc12345xyz", '"token": "'),
+        ("Authorization: Bearer abcdefghijklmnop", "abcdefghijklmnop", "Bearer "),
+        ("curl -u admin:s3cretpass https://x", "s3cretpass", "-u admin:"),
+        ("redis://:p4ssw0rd@host:6379", "p4ssw0rd", "redis://:"),
+    ],
+)
+def test_more_secret_shapes(text: str, secret: str, kept: str) -> None:
+    out = default_redactor(text)
+    assert secret not in out and REDACTED in out, out
+    assert kept in out
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "max_tokens=1024",
+        "max_tokens: 4096",
+        "token_count: 1234",
+        "Use tokenizer=cl100k_base",
+        '{"input_tokens": 22, "output_tokens": 6409}',
+        "Use a bearer token in basic authentication.",
+        "token counting is slow",
+        "https://example.com/path:8080/x",
+    ],
+)
+def test_ordinary_text_with_secret_words_stays(text: str) -> None:
+    assert default_redactor(text) == text

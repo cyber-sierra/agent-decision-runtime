@@ -35,9 +35,19 @@ _WRAPPERS = {"sudo", "env", "time", "nohup", "nice", "timeout", "command", "exec
 _WRAPPER_ARG_FLAGS = {"-u", "-g", "-n", "-s", "-k", "--signal", "--kill-after", "--user"}
 _GIT_GLOBAL_ARG = {"-C", "-c", "--git-dir", "--work-tree", "--namespace"}
 _GIT_GLOBAL_FLAG = {"--no-pager", "-P", "--no-optional-locks", "--bare", "--paginate", "-p"}
+_UV_ARG_FLAGS = {"--from", "--with", "-w", "--python", "-p", "--with-requirements", "--index"}
 _XARGS_ARG_FLAGS = {"-I", "-n", "-P", "-L", "-d", "-s", "-E", "-a"}
 _ASSIGNMENT = re.compile(r"\A[A-Za-z_][A-Za-z0-9_]*=")
-_SUBSTITUTION = re.compile(r"\$\(([^()]*)\)|`([^`]*)`")
+# $(...), backticks, and process substitution <(...) and >(...).
+_SUBSTITUTION = re.compile(r"\$\(([^()]*)\)|`([^`]*)`|[<>]\(([^()]*)\)")
+# A shell's -c, alone or bundled with other flags: -c, -lc, -ec.
+_SHELL_C = re.compile(r"-[a-zA-Z]*c[a-zA-Z]*")
+# git config keys whose value git runs as a command, set with `git -c key=value`.
+_GIT_COMMAND_CONFIG = re.compile(
+    r"(?i)(core\.(fsmonitor|sshcommand|pager|editor|hookspath|askpass|gitproxy)"
+    r"|diff\.external|sequence\.editor|gpg\.\w*program|uploadpack\.\w+"
+    r"|(alias|pager|credential|filter)\..+|.+\.(textconv|command|cmd|program|helper|process))"
+)
 _HEREDOC = re.compile(r"<<-?\s*(['\"]?)([A-Za-z_][A-Za-z0-9_]*)\1")
 # A path segment named .adr (the project's ADR directory), anywhere in a word or a
 # command: `.adr/adr.yaml`, `/repo/.adr`, `--config=./.adr/x`; not `.adr-notes.md`.
@@ -125,7 +135,7 @@ def classify_command(command: str, gate: GatePolicy, _depth: int = 0) -> Classif
         found.append(classify_command(inner, gate, _depth + 1))
 
     def substitute(match: re.Match[str]) -> str:
-        inner = match.group(1) or match.group(2) or ""
+        inner = match.group(1) or match.group(2) or match.group(3) or ""
         found.append(classify_command(inner, gate, _depth + 1))
         # Keep whether the substitution reads ADR's state, as in `kill $(cat .adr/daemon.pid)`.
         return f" {_ADR_STATE_TOKEN} " if touches_adr_state(inner) else " __subst__ "
@@ -136,8 +146,14 @@ def classify_command(command: str, gate: GatePolicy, _depth: int = 0) -> Classif
     except ValueError:
         cls = gate.commands.unparsable
         return Classification(cls, cls != "external", "could not be parsed", subject)
+    in_adr_dir = False  # after `cd .adr`, a relative write lands in ADR's state
     for argv, targets in segments:
-        found.append(_classify_simple(argv, targets, gate, _depth))
+        judged = _classify_simple(argv, targets, gate, _depth)
+        if argv[:1] in (["cd"], ["pushd"]):
+            in_adr_dir = len(argv) > 1 and touches_adr_state(argv[1])
+        elif in_adr_dir and judged.side_effect_class != "read_only" and not judged.protected:
+            judged = _protected("changes ADR's own config or record", " ".join(argv))
+        found.append(judged)
     worst = _worst(found, Classification("read_only", True, "only reads", subject))
     return Classification(
         worst.side_effect_class, worst.reversible, worst.why, subject, worst.protected
@@ -211,6 +227,11 @@ def _unwrap(argv: list[str]) -> list[str]:
             argv = argv[1:]
         elif head == "command" and argv[1:2] in (["-v"], ["-V"]):
             break  # a lookup, not a run
+        elif head == "uvx" or (head == "uv" and argv[1:3] == ["tool", "run"]):
+            rest = argv[1:] if head == "uvx" else argv[3:]
+            while rest and rest[0].startswith("-"):  # uvx --from adr adr level ...
+                rest = rest[2:] if rest[0] in _UV_ARG_FLAGS else rest[1:]
+            argv = rest
         elif head in _RUNNERS and argv[1:2] == ["run"]:
             argv = argv[2:]
         elif head in _WRAPPERS or head == "xargs":
@@ -224,6 +245,24 @@ def _unwrap(argv: list[str]) -> list[str]:
         else:
             break
     return argv
+
+
+def _git_runs_a_command(argv: list[str]) -> bool:
+    """git told to run an arbitrary command: a -c or --config-env override of a
+    key git executes (core.fsmonitor, diff.external, a textconv), or
+    `git grep -O<cmd>`, which opens matches in that command."""
+    for i, arg in enumerate(argv[1:], start=1):
+        value = None
+        if arg in ("-c", "--config-env") and i + 1 < len(argv):
+            value = argv[i + 1]
+        elif arg.startswith(("--config-env=", "-c")) and arg not in ("-c", "--config-env"):
+            value = arg.split("=", 1)[1] if arg.startswith("--") else arg[2:]
+        if value and _GIT_COMMAND_CONFIG.match(value.split("=", 1)[0]):
+            return True
+    sub = _strip_git_globals(argv)[1:]
+    return sub[:1] == ["grep"] and any(
+        a.startswith(("-O", "--open-files-in-pager")) for a in sub[1:]
+    )
 
 
 def _strip_git_globals(argv: list[str]) -> list[str]:
@@ -250,6 +289,10 @@ def _classify_simple(
     if cls.protected or not argv:
         return cls
     head, line = argv[0].rsplit("/", 1)[-1], " ".join(argv)
+    if head.startswith("python") and argv[1:2] == ["-m"] and argv[2:3] in (["adr"], ["adr.cli"]):
+        head, argv = "adr", ["adr", *argv[3:]]
+    elif head == "run.sh" and ("CLAUDE_PLUGIN_ROOT" in argv[0] or "plugin/scripts" in argv[0]):
+        head = "adr"  # the plugin's wrapper: `run.sh level observe` runs `adr level observe`
     if head == "adr" and argv[1:2] and argv[1] in _ADR_STATE_SUBCOMMANDS:
         return _protected("changes ADR's own settings or stops it", line)
     if head in _PROCESS_KILLERS and any(re.search(r"\badr\b", a) for a in argv[1:]):
@@ -294,12 +337,15 @@ def _classify_plain(
     head = argv[0].rsplit("/", 1)[-1]
     argv = [head, *argv[1:]]
     # Commands handed to another shell are judged themselves.
-    if head in _SHELLS and "-c" in argv[1:]:
-        idx = argv.index("-c")
-        if idx + 1 < len(argv):
-            return classify_command(argv[idx + 1], gate, depth + 1)
+    flag = next((a for a in argv[1:] if _SHELL_C.fullmatch(a)), None)
+    if head in _SHELLS and flag:
+        # The command is the first word after -c that isn't itself a flag: bash -c -l 'cmd'.
+        command = next((a for a in argv[argv.index(flag) + 1 :] if not a.startswith("-")), None)
+        if command is not None:
+            return classify_command(command, gate, depth + 1)
     if head == "eval":
         return classify_command(" ".join(argv[1:]), gate, depth + 1)
+    raw_git = argv
     if head == "git":
         argv = _strip_git_globals(argv)
     line = " ".join(argv)
@@ -307,6 +353,8 @@ def _classify_plain(
     for rule in gate.commands.external:
         if re.match(rule.match, line):
             return Classification("external", rule.reversible, rule.why, line)
+    if head == "git" and _git_runs_a_command(raw_git):
+        return Classification("external", False, "makes git run a command it is given", line)
     if head == "find" and any(a in _FIND_EXECS for a in argv):
         # find -exec runs a command per file: judge that command, not find.
         base, commands = _split_find_execs(argv)
