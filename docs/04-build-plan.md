@@ -232,6 +232,20 @@ Steps are ordered so the milestone can stop early with something useful: 2.1–2
 - New arms on the development set (our tasks): the learned deterministic gate (M5), plus T2, plus T2 and T3. Each runs at advise and at gate, at least 3 seeds.
 - New metrics from the labels: verifier precision on supported per tier and claim kind, expected calibration error, abstention rate, false intervention rate. `adr report` shows each model verdict with its calibrated score.
 
+**M2 status (2026-10-27).** The M2 code was built ahead of M5, by decision on 2026-10-27; M5 still comes before M2's exit gate.
+
+| Step | Built | Still needed |
+|---|---|---|
+| 2.1 Gateway | Anthropic and OpenAI-compatible providers, a role per model (decomposer, judge, critic) with its own effort, timeout and token cap, a response cache, the evidence-packet hash on every check | – |
+| 2.2 Evidence packets | Selectors, caps with marked truncation, redaction before anything leaves | – |
+| 2.3 T2 decision models | LLM fallback; Jev (System One) and OpenAI Decisions backends built to their documented request shapes, with contract tests on recorded replies | A live call to each: Jev access and terms; OpenAI Decisions beta access. Opt-in live tests run with ADR_JEV_TOKEN + ADR_JEV_ENDPOINT, or ADR_OPENAI_DECISIONS_TOKEN |
+| 2.4 T3 judge | Cited-evidence rule, pinned prompt version, same-family warning in setup | – |
+| 2.5 Router ladder | T0 → T3 within the budget at pre-completion, advise-only until calibrated; policy v7 evidence-validity claims, not required | Making them required once calibrated, for the exit gate's async-upload block |
+| 2.6 Labels and calibration | Labels table, `adr label` (blind, kappa), oracle labels from the eval, AgentRewardBench importer, isotonic/temperature calibration measured on held-apart labels, content-addressed and pinned per run | The labels themselves: two or three labellers and about 200 claims per kind. Clearing 0.95 on the interval's lower bound takes about 73 correct held-apart "supported" verdicts per kind |
+| 2.7 Measurements | `adr models bench` | Running it with real models (a spend budget), writing `docs/07-model-measurements.md`, and setting default budgets from it |
+| 2.8 Setup | Every role, the decision backend, `--test` latency calls | – |
+| 2.9 Eval | Tier arms, oracle labels, model spend and calls in the summary | The paired development-set run, which needs the public tasks from 5.1 |
+
 **M2 exit gate:** in a live Claude Code session, an evidence-validity claim is settled by T2 or T3 with a calibrated score, and the async-upload run is blocked because its test checks acceptance, not completion. For each claim kind with a model tier, precision on supported is at least 0.95 on held-apart labels with its interval reported, or that tier ships off for that kind. Measured latencies and default budgets are documented. The held-out manifest is frozen. The paired development-set run shows whether the model tiers add success over the learned deterministic gate; if they don't beyond the interval, they ship off by default (the design's kill criterion).
 
 **Can run in parallel.** 2.1 with 2.2, and the labels table from 2.6. Then 2.3 (fallback first) with 2.4. 2.5 needs both. Jev's backend waits only on access, and the rest doesn't wait for it.
