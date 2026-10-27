@@ -156,6 +156,8 @@ class Runtime:
         self.decision_model = decision_model
         self.judge = judge
         self.calibrate = calibrate
+        self.decision_timeout_s = 2.0
+        self.judge_timeout_s = 30.0
         self._cost_cap_usd = cost_cap_usd
         self._config_hash = config_hash
         limits = self.policy.policy.decomposer
@@ -290,6 +292,8 @@ class Runtime:
             calibrate=self.calibrate,
             budget_allows=lambda: not run.budget_exhausted,
             spend=run.spend,
+            decision_timeout_s=self.decision_timeout_s,
+            judge_timeout_s=self.judge_timeout_s,
         )
         settlements = {}
         for claim in ctx.graph.leaves():

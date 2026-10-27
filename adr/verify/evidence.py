@@ -57,6 +57,12 @@ class Packet:
     def to_json(self) -> str:
         return json.dumps(asdict(self), sort_keys=True)
 
+    @classmethod
+    def from_json(cls, text: str) -> Packet:
+        data = json.loads(text)
+        data["items"] = [EvidenceItem(**i) for i in data.get("items", [])]
+        return cls(**data)
+
     @property
     def hash(self) -> str:
         return hashlib.sha256(self.to_json().encode()).hexdigest()
@@ -76,7 +82,7 @@ class EvidenceSource:
     read_artifact: Callable[[str], str] | None = None
 
 
-def _item(kind: str, label: str, text: str, cap: int) -> EvidenceItem:
+def evidence_item(kind: str, label: str, text: str, cap: int) -> EvidenceItem:
     text = default_redactor(text)
     truncated = len(text) > cap
     if truncated:
@@ -182,7 +188,7 @@ def build_packet(
         if budget <= 0:
             packet.missing.append(f"{selector} (packet size cap reached)")
             continue
-        item = _item(selector, found[0], found[1], min(ITEM_CAP, budget))
+        item = evidence_item(selector, found[0], found[1], min(ITEM_CAP, budget))
         packet.items.append(item)
         budget -= len(item.text)
     return packet

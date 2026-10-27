@@ -358,5 +358,26 @@ class RecordStore:
             (run_id,),
         )
 
+    def add_label(self, claim_id: str, run_id: str, label: str, source: str, labeller: str) -> None:
+        """One labeller's answer for a claim: supported, refuted or uncertain."""
+        self._exec(
+            "INSERT INTO labels (label_id, claim_id, run_id, label, source, labeller, created_at)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (uuid.uuid4().hex, claim_id, run_id, label, source, labeller, _now()),
+        )
+
+    def labels(self) -> list[dict[str, Any]]:
+        return self._all("SELECT * FROM labels ORDER BY rowid")
+
+    def model_verdicts(self) -> list[dict[str, Any]]:
+        """Every T2 and T3 verdict with a score, with its claim's text and kind."""
+        return self._all(
+            "SELECT k.check_id, k.run_id, k.claim_id, k.tier, k.model, k.model_version,"
+            " k.score, k.evidence_hash, k.recorded_at, c.claim_json FROM checks k"
+            " JOIN claims c ON c.claim_id = k.claim_id AND c.seq = ("
+            "   SELECT MAX(seq) FROM claims WHERE claim_id = k.claim_id)"
+            " WHERE k.tier IN ('T2', 'T3') AND k.score IS NOT NULL ORDER BY k.rowid"
+        )
+
     def evidence_for_run(self, run_id: str) -> list[dict[str, Any]]:
         return self._all("SELECT * FROM evidence WHERE run_id = ? ORDER BY rowid", (run_id,))

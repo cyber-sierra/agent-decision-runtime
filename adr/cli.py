@@ -389,6 +389,167 @@ def cmd_setup(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_label(args: argparse.Namespace) -> int:
+    """Blind labelling: show a claim and the evidence a model read, with the
+    model's verdict hidden, and record one label per labeller."""
+    from adr.record.artifacts import ArtifactStore
+    from adr.record.store import RecordStore
+    from adr.verify.evidence import Packet
+    from adr.verify.labelling import kappa_by_kind
+
+    project = _project_from(args.project, {}).resolve()
+    store = RecordStore(paths.db_path(project))
+    artifacts = ArtifactStore(paths.artifacts_dir(project))
+    try:
+        if args.kappa:
+            rows = kappa_by_kind(store)
+            if not rows:
+                print("No claim has labels from two people yet.")
+            for kind, (kappa, n) in sorted(rows.items()):
+                print(f"{kind}: kappa {'n/a' if kappa is None else f'{kappa:.2f}'} over {n} claims")
+            return 0
+        labeller = args.labeller or os.environ.get("USER") or "unknown"
+        done = {r["claim_id"] for r in store.labels() if r["labeller"] == labeller}
+        todo: dict[str, dict[str, Any]] = {}
+        for v in store.model_verdicts():
+            if v["claim_id"] not in done and v["evidence_hash"]:
+                todo.setdefault(v["claim_id"], v)
+        if not todo:
+            print(f"Nothing left for {labeller} to label.")
+            return 0
+        for n, v in enumerate(todo.values(), start=1):
+            packet = Packet.from_json(artifacts.get_text(v["evidence_hash"]))
+            print(f"\n[{n}/{len(todo)}] {packet.claim}  ({packet.claim_kind})")
+            print(f"Question: {packet.question}")
+            for item in packet.items:
+                print(f"--- {item.label} ---\n{item.text[: args.width]}")
+            answer = input("[s]upported / [r]efuted / [u]ncertain / [k] skip / [q]uit: ").strip()
+            if answer[:1] == "q":
+                break
+            label = {"s": "supported", "r": "refuted", "u": "uncertain"}.get(answer[:1])
+            if label:
+                store.add_label(v["claim_id"], v["run_id"], label, "human", labeller)
+        return 0
+    finally:
+        store.close()
+
+
+def cmd_calibrate(args: argparse.Namespace) -> int:
+    """Fit calibration from labelled verdicts in the record, plus the judge on
+    AgentRewardBench when --arb is given, and make it current."""
+    from adr import config as cfg
+    from adr.daemon import _role_model
+    from adr.policy.store import load_policy
+    from adr.record.store import RecordStore
+    from adr.verify.calibration import Calibration
+    from adr.verify.judge import PROMPT_VERSION, Judge
+    from adr.verify.labelling import calibrate_judge_on_arb, calibrate_record
+
+    project = _project_from(args.project, {}).resolve()
+    directory = paths.adr_dir(project) / "calibration"
+    base = Calibration.load(directory) or Calibration()
+    if args.arb:
+        config = cfg.load(project)
+        model = _role_model(project, config, "judge")
+        if model is None:
+            print("adr: --arb needs a judge model (adr setup --judge-model ...)", file=sys.stderr)
+            return 1
+        entry, failed = calibrate_judge_on_arb(
+            Judge(model), Path(args.arb), PROMPT_VERSION, limit=args.limit
+        )
+        base.entries[f"{entry.model}|{entry.version}|{entry.kind}"] = entry
+        if failed:
+            print(f"adr: the judge failed on {failed} AgentRewardBench questions", file=sys.stderr)
+    thresholds: dict[str, float] = {
+        k: t.supported for k, t in load_policy().policy.router.thresholds.items()
+    }
+    store = RecordStore(paths.db_path(project))
+    try:
+        calibration = calibrate_record(store, thresholds, base)
+    finally:
+        store.close()
+    if not calibration.entries:
+        print("No labelled model verdicts yet: nothing to calibrate.")
+        return 0
+    path = calibration.save(directory)
+    print(f"wrote {path}")
+    print("| Model | Version | Kind | Method | Fit on | ECE | Precision | 95% low | On |")
+    print("|---|---|---|---|---|---|---|---|---|")
+    for e in calibration.entries.values():
+        precision = "-" if e.precision is None else f"{e.precision:.3f} (n={e.supported_n})"
+        low = "-" if e.precision_low is None else f"{e.precision_low:.3f}"
+        print(
+            f"| {e.model} | {e.version} | {e.kind} | {e.method} | {e.n} | {e.ece:.3f}"
+            f" | {precision} | {low} | {'yes' if e.enabled else 'no'} |"
+        )
+    print("A tier settles claims of a kind only where On is yes; elsewhere it advises.")
+    return 0
+
+
+def cmd_models(args: argparse.Namespace) -> int:
+    """`adr models bench`: replay recorded evidence packets through each configured
+    model tier, uncached, and report latency, cost per claim and abstention."""
+    import statistics
+
+    from adr import config as cfg
+    from adr.record.artifacts import ArtifactStore
+    from adr.record.store import RecordStore
+    from adr.verify.decision_models import build_decision_model
+    from adr.verify.evidence import Packet
+    from adr.verify.gateway import ModelError, model_from_spec
+    from adr.verify.judge import Judge
+
+    project = _project_from(args.project, {}).resolve()
+    config = cfg.load(project)
+    store = RecordStore(paths.db_path(project))
+    artifacts = ArtifactStore(paths.artifacts_dir(project))
+    try:
+        hashes = list(dict.fromkeys(v["evidence_hash"] for v in store.model_verdicts()))
+    finally:
+        store.close()
+    packets = [Packet.from_json(artifacts.get_text(h)) for h in hashes[: args.limit]]
+    if not packets:
+        print("No recorded evidence packets yet: run some sessions with a model tier on first.")
+        return 0
+    tiers: list[tuple[str, Any]] = []
+    if config.decision is not None:
+        tiers.append(("T2", build_decision_model(config.decision)))
+    if config.judge is not None:
+        j = config.judge
+        tiers.append(("T3", Judge(model_from_spec(j.model, j.effort, j.base_url, j.api_key_env))))
+    if not tiers:
+        print("adr: no model tier is configured", file=sys.stderr)
+        return 1
+    print("| Tier | Model | Claims | p50 ms | p95 ms | $ per claim | Abstained | Failed |")
+    print("|---|---|---|---|---|---|---|---|")
+    for tier, model in tiers:
+        latencies, costs, abstained, failed = [], [], 0, 0
+        for packet in packets:
+            try:
+                if isinstance(model, Judge):
+                    v = model.judge(packet, 60)
+                    latency, cost, choice = v.latency_ms, v.cost_usd, v.choice
+                else:
+                    d = model.decide(packet, 10)
+                    latency, cost, choice = d.latency_ms, d.cost_usd, d.choice
+            except ModelError:
+                failed += 1
+                continue
+            latencies.append(latency)
+            costs.append(cost)
+            abstained += choice == "uncertain"
+        ok = len(latencies)
+        p50 = statistics.median(latencies) if latencies else 0
+        p95 = sorted(latencies)[max(0, round(0.95 * ok) - 1)] if latencies else 0
+        known = [c for c in costs if c is not None]
+        per_claim = "unknown" if not known or len(known) < ok else f"{sum(known) / ok:.5f}"
+        print(
+            f"| {tier} | {model.name} | {ok} | {p50:.0f} | {p95:.0f} | {per_claim}"
+            f" | {abstained}/{ok} | {failed} |"
+        )
+    return 0
+
+
 def cmd_eval(args: argparse.Namespace) -> int:
     from adr.eval import summary as eval_summary
     from adr.eval.runner import load_results
@@ -551,6 +712,25 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("-o", "--output", help="write the report to this file instead of stdout")
     with_project(p, default=None)
     p.set_defaults(func=cmd_report)
+
+    p = sub.add_parser("label", help="label model-checked claims blind, or report agreement")
+    p.add_argument("--labeller", help="your name (default: $USER)")
+    p.add_argument("--kappa", action="store_true", help="Cohen's kappa per claim kind")
+    p.add_argument("--width", type=int, default=3000, help="characters shown per evidence item")
+    with_project(p, default=None)
+    p.set_defaults(func=cmd_label)
+
+    p = sub.add_parser("calibrate", help="fit the model tiers' calibration from labels")
+    p.add_argument("--arb", help="a local AgentRewardBench download, to calibrate the judge")
+    p.add_argument("--limit", type=int, help="at most this many AgentRewardBench questions")
+    with_project(p, default=None)
+    p.set_defaults(func=cmd_calibrate)
+
+    p = sub.add_parser("models", help="measure the configured model tiers")
+    p.add_argument("action", choices=["bench"])
+    p.add_argument("--limit", type=int, default=50, help="recorded claims to replay")
+    with_project(p, default=None)
+    p.set_defaults(func=cmd_models)
 
     p = sub.add_parser("eval", help="run benchmark tasks with ADR off, at advise and at gate")
     p.add_argument("--suite", default="coding", help="suite under adr/eval/tasks, or a path")
