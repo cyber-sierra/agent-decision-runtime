@@ -73,6 +73,12 @@ def test_dumps_keeps_json_valid_and_hides_quoted_secrets() -> None:
         ("mysql --password hunter22 -u root", "hunter22", "--password "),
         ('DB_PASSWORD="s3cretpw"', "s3cretpw", 'DB_PASSWORD="'),
         ('{"password": "correct horse battery staple"}', "horse battery", '"password": "'),
+        ('{"access_token": "abcd1234efgh"}', "abcd1234efgh", '"access_token": "'),
+        ('{"auth_token": "tok12345"}', "tok12345", '"auth_token": "'),
+        ('"token": "abc12345xyz"', "abc12345xyz", '"token": "'),
+        ("Authorization: Bearer abcdefghijklmnop", "abcdefghijklmnop", "Bearer "),
+        ("curl -u admin:s3cretpass https://x", "s3cretpass", "-u admin:"),
+        ("redis://:p4ssw0rd@host:6379", "p4ssw0rd", "redis://:"),
     ],
 )
 def test_more_secret_shapes(text: str, secret: str, kept: str) -> None:
@@ -85,6 +91,9 @@ def test_more_secret_shapes(text: str, secret: str, kept: str) -> None:
     "text",
     [
         "max_tokens=1024",
+        "max_tokens: 4096",
+        "token_count: 1234",
+        "Use tokenizer=cl100k_base",
         '{"input_tokens": 22, "output_tokens": 6409}',
         "Use a bearer token in basic authentication.",
         "token counting is slow",

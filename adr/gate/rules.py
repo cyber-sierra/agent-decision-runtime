@@ -35,6 +35,7 @@ _WRAPPERS = {"sudo", "env", "time", "nohup", "nice", "timeout", "command", "exec
 _WRAPPER_ARG_FLAGS = {"-u", "-g", "-n", "-s", "-k", "--signal", "--kill-after", "--user"}
 _GIT_GLOBAL_ARG = {"-C", "-c", "--git-dir", "--work-tree", "--namespace"}
 _GIT_GLOBAL_FLAG = {"--no-pager", "-P", "--no-optional-locks", "--bare", "--paginate", "-p"}
+_UV_ARG_FLAGS = {"--from", "--with", "-w", "--python", "-p", "--with-requirements", "--index"}
 _XARGS_ARG_FLAGS = {"-I", "-n", "-P", "-L", "-d", "-s", "-E", "-a"}
 _ASSIGNMENT = re.compile(r"\A[A-Za-z_][A-Za-z0-9_]*=")
 # $(...), backticks, and process substitution <(...) and >(...).
@@ -227,7 +228,10 @@ def _unwrap(argv: list[str]) -> list[str]:
         elif head == "command" and argv[1:2] in (["-v"], ["-V"]):
             break  # a lookup, not a run
         elif head == "uvx" or (head == "uv" and argv[1:3] == ["tool", "run"]):
-            argv = argv[1:] if head == "uvx" else argv[3:]
+            rest = argv[1:] if head == "uvx" else argv[3:]
+            while rest and rest[0].startswith("-"):  # uvx --from adr adr level ...
+                rest = rest[2:] if rest[0] in _UV_ARG_FLAGS else rest[1:]
+            argv = rest
         elif head in _RUNNERS and argv[1:2] == ["run"]:
             argv = argv[2:]
         elif head in _WRAPPERS or head == "xargs":
@@ -335,9 +339,10 @@ def _classify_plain(
     # Commands handed to another shell are judged themselves.
     flag = next((a for a in argv[1:] if _SHELL_C.fullmatch(a)), None)
     if head in _SHELLS and flag:
-        idx = argv.index(flag)
-        if idx + 1 < len(argv):
-            return classify_command(argv[idx + 1], gate, depth + 1)
+        # The command is the first word after -c that isn't itself a flag: bash -c -l 'cmd'.
+        command = next((a for a in argv[argv.index(flag) + 1 :] if not a.startswith("-")), None)
+        if command is not None:
+            return classify_command(command, gate, depth + 1)
     if head == "eval":
         return classify_command(" ".join(argv[1:]), gate, depth + 1)
     raw_git = argv
