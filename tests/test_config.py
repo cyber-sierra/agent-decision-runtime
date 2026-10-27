@@ -52,7 +52,7 @@ def test_bad_cost_cap_in_env_is_ignored(tmp_path: Path, capsys: pytest.CaptureFi
 
 @pytest.mark.parametrize(
     "text",
-    ["intervention: {claude_code: loud}", "surprise: 1", "decomposer: {model: openai:gpt}", "[: x"],
+    ["intervention: {claude_code: loud}", "surprise: 1", "decomposer: {model: gemini:x}", "[: x"],
 )
 def test_broken_file_is_reported_and_ignored(
     tmp_path: Path, text: str, capsys: pytest.CaptureFixture[str]
@@ -94,3 +94,56 @@ def test_open_runtime_uses_the_config(tmp_path: Path, monkeypatch: pytest.Monkey
         assert runtime.decomposer is not None
     finally:
         runtime.store.close()
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "http://localhost.evil.example",
+        "http://localhost@evil.example/",
+        "http://127.0.0.1.nip.io/",
+        "https://u:p@x.example",
+        "http://evil.example/v1",
+        "ftp://x.example",
+    ],
+)
+def test_model_urls_must_be_https_or_local(url: str) -> None:
+    with pytest.raises(ValueError):
+        cfg.ModelRole(model="openai:gpt-6", base_url=url)
+    with pytest.raises(ValueError):
+        cfg.DecisionRole(backend="openai_decisions", model="m", endpoint=url)
+
+
+def test_key_variables_must_look_like_keys() -> None:
+    assert cfg.ModelRole(model="openai:x", api_key_env="GW_API_KEY").api_key_env == "GW_API_KEY"
+    for name in ("GITHUB_TOKEN", "AWS_SECRET_ACCESS_KEY", "HOME"):
+        with pytest.raises(ValueError):
+            cfg.ModelRole(model="openai:x", api_key_env=name)
+
+
+def test_role_overrides_keep_the_role_and_never_crash(capsys: pytest.CaptureFixture[str]) -> None:
+    judge = cfg.ModelRole(
+        model="openai:llama-3",
+        base_url="https://gw.example/v1",
+        api_key_env="GW_API_KEY",
+        max_tokens=900,
+    )
+    config = cfg.Config(judge=judge)
+    moved = cfg._env_overrides(config, {"ADR_JUDGE_MODEL": "openai:llama-3.1"}).judge
+    assert moved is not None and moved.model == "openai:llama-3.1"
+    assert (moved.base_url, moved.api_key_env, moved.max_tokens) == (
+        judge.base_url,
+        judge.api_key_env,
+        900,
+    )
+    assert cfg._env_overrides(config, {"ADR_JUDGE_MODEL": "OFF"}).judge is None
+    assert cfg._env_overrides(config, {"ADR_JUDGE_MODEL": "anthropic"}).judge == judge
+    assert "ignoring ADR_JUDGE_*" in capsys.readouterr().err
+
+
+def test_the_watcher_reloads_on_a_new_calibration(tmp_path: Path) -> None:
+    watcher = cfg.ConfigWatcher(tmp_path)
+    assert watcher.poll() is None
+    (tmp_path / ".adr" / "calibration").mkdir(parents=True)
+    (tmp_path / ".adr" / "calibration" / "current").write_text("abc\n")
+    assert watcher.poll() is not None

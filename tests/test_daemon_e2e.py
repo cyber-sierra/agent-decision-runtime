@@ -110,9 +110,8 @@ def test_round_trip_and_spool_ingest(daemon: Path) -> None:
 
     status = client.request(sock, "GET", f"/status/{RUN}")
     assert status["events"] == 4 and status["verdicts"] == {"allow": 3, "advise": 1}
-    assert {c["status"] for c in status["claims"] if "/agent/" not in c["claim_id"]} == {
-        "uncertain"
-    }
+    required = [c for c in status["claims"] if json.loads(c["claim_json"])["required"]]
+    assert {c["status"] for c in required if "/agent/" not in c["claim_id"]} == {"uncertain"}
     assert status["run"]["capability"] == "advise"
     assert status["unchecked"] == 0
 

@@ -25,6 +25,7 @@ class ArmStats:
     would_block: int
     agent_errors: int  # timeouts and agent-side errors, still scored
     cost_usd: float | None
+    model_calls: int = 0  # T2 and T3 checks
 
     @property
     def success(self) -> float:
@@ -85,9 +86,10 @@ def arm_stats(results: list[RunResult]) -> list[ArmStats]:
                 advises=sum(r.advises for r in runs),
                 would_block=sum(r.would_block for r in runs),
                 agent_errors=sum(r.agent_timed_out or r.agent_is_error for r in runs),
-                cost_usd=round(sum(costs) + sum(r.adr_cost_usd for r in runs), 4)
-                if costs
+                cost_usd=round(sum(costs) + sum(r.adr_cost_usd or 0.0 for r in runs), 4)
+                if costs and all(r.adr_cost_usd is not None for r in runs)
                 else None,
+                model_calls=sum(r.model_calls for r in runs),
             )
         )
     return stats
@@ -161,14 +163,16 @@ def render_markdown(results: list[RunResult], title: str = "ADR eval") -> str:
         "## Success per arm",
         "",
         "| Arm | Runs | Passed | Success | Median wall (s) | Median ADR-added (ms)"
-        " | Median adr calls | Blocks | Advises | Would-block | Agent errors | Cost ($) |",
-        "|---|---|---|---|---|---|---|---|---|---|---|---|",
+        " | Median adr calls | Blocks | Advises | Would-block | Model calls | Agent errors"
+        " | Cost ($) |",
+        "|---|---|---|---|---|---|---|---|---|---|---|---|---|",
     ]
     for s in arm_stats(results):
         lines.append(
             f"| {s.arm} | {s.runs} | {s.passed} | {s.success:.0%} | {_fmt(s.median_wall_s)}"
             f" | {_fmt(s.median_added_ms)} | {_fmt(s.median_adr_calls)} | {s.blocks}"
-            f" | {s.advises} | {s.would_block} | {s.agent_errors} | {_fmt(s.cost_usd)} |"
+            f" | {s.advises} | {s.would_block} | {s.model_calls} | {s.agent_errors}"
+            f" | {_fmt(s.cost_usd)} |"
         )
     paired = pair_stats(results)
     if paired:

@@ -18,6 +18,7 @@ from adr.eval.runner import (
 )
 from adr.eval.summary import arm_stats, pair, pair_stats, render_markdown
 from adr.eval.tasks import discover
+from adr.record.store import RecordStore
 
 from .conftest import FakeAgent, apply_fix, write_record
 
@@ -171,6 +172,23 @@ def test_record_metrics_and_timing_log(tmp_path: Path) -> None:
     assert metrics.blocks_by_checkpoint == {"pre_action": 1, "pre_completion": 1}
     assert metrics.decision_ms >= 0
     assert record_metrics(tmp_path / "missing.sqlite", "run1") is None
+
+    store = RecordStore(tmp_path / ".adr" / "record.sqlite")
+    store.record_check(
+        run_id="run1", claim_id="c", tier="T2", method="decision_model", result="x", cost_usd=0.01
+    )
+    store.record_check(
+        run_id="run1",
+        claim_id="c",
+        tier="decompose",
+        method="decomposer",
+        result="x",
+        cost_usd=0.02,
+    )
+    store.close()
+    metrics = record_metrics(tmp_path / ".adr" / "record.sqlite", "run1")
+    assert metrics is not None
+    assert metrics.cost_usd == pytest.approx(0.03) and metrics.model_calls == 1
 
     log = tmp_path / "calls.log"
     log.write_text("hook pre_action 10.5\nhook pre_action 4.5\nlevel - 30\ngarbage\n")

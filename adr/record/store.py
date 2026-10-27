@@ -117,6 +117,25 @@ MIGRATIONS: tuple[str, ...] = (
     """
     ALTER TABLE runs ADD COLUMN cost_cap_usd REAL;
     """,
+    # M2: a model verdict's raw score and the hash of the evidence packet it read,
+    # so the verdict can be reproduced; and labels, the ground truth calibration
+    # fits against.
+    """
+    ALTER TABLE checks ADD COLUMN score REAL;
+    ALTER TABLE checks ADD COLUMN evidence_hash TEXT;
+    ALTER TABLE checks ADD COLUMN cost_unknown INTEGER NOT NULL DEFAULT 0;
+    CREATE TABLE labels (
+        label_id TEXT PRIMARY KEY,
+        claim_id TEXT NOT NULL,
+        run_id TEXT NOT NULL,
+        label TEXT NOT NULL,
+        source TEXT NOT NULL,
+        labeller TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        evidence_hash TEXT  -- the packet a person labelled; the oracle's has none
+    );
+    CREATE INDEX labels_claim ON labels (claim_id);
+    """,
 )
 
 
@@ -252,12 +271,15 @@ class RecordStore:
         model: str | None = None,
         model_version: str | None = None,
         latency_ms: int | None = None,
-        cost_usd: float = 0.0,
+        cost_usd: float | None = 0.0,  # None: a paid call whose cost is unknown
+        score: float | None = None,
+        evidence_hash: str | None = None,
     ) -> str:
         check_id = uuid.uuid4().hex
         self._exec(
             "INSERT INTO checks (check_id, run_id, claim_id, tier, method, model, model_version,"
-            " latency_ms, cost_usd, result, recorded_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            " latency_ms, cost_usd, result, recorded_at, score, evidence_hash, cost_unknown)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (
                 check_id,
                 run_id,
@@ -267,9 +289,12 @@ class RecordStore:
                 model,
                 model_version,
                 latency_ms,
-                cost_usd,
+                cost_usd or 0.0,
                 self._redact(result),
                 _now(),
+                score,
+                evidence_hash,
+                int(cost_usd is None),
             ),
         )
         return check_id
@@ -334,6 +359,36 @@ class RecordStore:
             " FROM claims WHERE run_id = ? GROUP BY claim_id) l"
             " ON c.claim_id = l.claim_id AND c.seq = l.seq ORDER BY l.first",
             (run_id,),
+        )
+
+    def add_label(
+        self,
+        claim_id: str,
+        run_id: str,
+        label: str,
+        source: str,
+        labeller: str,
+        evidence_hash: str | None = None,
+    ) -> None:
+        """One labeller's answer for a claim: supported, refuted or uncertain. A
+        person's label names the evidence packet they saw."""
+        self._exec(
+            "INSERT INTO labels (label_id, claim_id, run_id, label, source, labeller, created_at,"
+            " evidence_hash) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            (uuid.uuid4().hex, claim_id, run_id, label, source, labeller, _now(), evidence_hash),
+        )
+
+    def labels(self) -> list[dict[str, Any]]:
+        return self._all("SELECT * FROM labels ORDER BY rowid")
+
+    def model_verdicts(self) -> list[dict[str, Any]]:
+        """Every T2 and T3 verdict with a score, with its claim's text and kind."""
+        return self._all(
+            "SELECT k.check_id, k.run_id, k.claim_id, k.tier, k.model, k.model_version,"
+            " k.score, k.evidence_hash, k.recorded_at, c.claim_json FROM checks k"
+            " JOIN claims c ON c.claim_id = k.claim_id AND c.seq = ("
+            "   SELECT MAX(seq) FROM claims WHERE claim_id = k.claim_id)"
+            " WHERE k.tier IN ('T2', 'T3') AND k.score IS NOT NULL ORDER BY k.rowid"
         )
 
     def evidence_for_run(self, run_id: str) -> list[dict[str, Any]]:

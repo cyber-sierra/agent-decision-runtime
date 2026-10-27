@@ -67,6 +67,8 @@ def test_catalog_kinds_are_documented() -> None:
         "file_exists",
         "file_contains",
         "changes_within",
+        "decide",
+        "judge",
     }
     assert all(k.summary for k in CATALOG.values())
 

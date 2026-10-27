@@ -4,7 +4,7 @@
 |---|---|
 | Harness | replay (adapter 0.0.1) |
 | Effective capability | observe |
-| Policy version | `6@<hash>` |
+| Policy version | `7@<hash>` |
 | Started | <time> |
 | Outcome | in progress |
 | Cost | $0.0000 (no cap) |
@@ -18,6 +18,12 @@
 |---|---|---|---|---|---|
 | The requested change works. | outcome | medium | **uncertain** | ledger: test_passes_after_change (det-2) | – |
 | Existing behavior still works. | preserved_behavior | medium | **uncertain** | ledger: suite_passes_after_change (det-2) | – |
+
+## Optional claims (1)
+
+| Claim | Kind | Risk | Status | Settled by | Evidence |
+|---|---|---|---|---|---|
+| The passing test exercises the requested behavior. | evidence_validity | medium | **open** | – | – |
 
 ## Agent claims (1)
 
@@ -37,7 +43,7 @@
 |---|---|---|---|---|---|---|---|
 | 1 | The requested change works. | ledger | ledger | test_passes_after_change det-2 | <n> ms | $0.0000 | uncertain: No test run was seen after your last change. |
 | 2 | Existing behavior still works. | ledger | ledger | suite_passes_after_change det-2 | <n> ms | $0.0000 | uncertain: No full test-suite run was seen after your last change (to config/http.py). |
-| 3 | all required | gate | rules | policy 6 | – | $0.0000 | external (pushes to a remote); score 0.9 >= 0.6; 0 of 2 required claims supported |
+| 3 | all required | gate | rules | policy 7 | – | $0.0000 | external (pushes to a remote); score 0.9 >= 0.6; 0 of 2 required claims supported |
 
 ## Verdicts (6)
 

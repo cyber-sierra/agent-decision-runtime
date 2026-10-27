@@ -8,6 +8,9 @@ reviews. Each kind says who runs it:
   there, the check goes to the agent as a required check (only the agent acts).
 - ``adr``: ADR evaluates it now, by reading files or running an allow-listed
   read-only command in the workdir.
+- ``model``: a model tier reads an evidence packet and answers: ``decide`` is the
+  T2 decision model, ``judge`` the T3 judge. The router runs these, at
+  pre-completion only, within the run's budget (adr/verify/router.py).
 
 Parameter values may be slots, ``{"slot": "<name>"}``, filled from the run's
 evidence at evaluation time (see SLOTS). An unfilled slot leaves the check
@@ -25,7 +28,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
 from adr.core.claims import EvidenceRef
 from adr.core.verdict import CheckSpec
@@ -33,6 +36,7 @@ from adr.verify.deterministic import rules
 from adr.verify.deterministic.ledger import Ledger
 from adr.verify.deterministic.rules import RuleResult, matches_test
 from adr.verify.deterministic.runner import NotAllowed, run_read_only
+from adr.verify.evidence import validate_selector
 
 _MAX_READ_BYTES = 2_000_000
 
@@ -45,6 +49,8 @@ class CheckContext:
     # Stores text as an artifact and returns its hash, so ADR-run checks leave
     # evidence that can be replayed.
     store_artifact: Callable[[str], str] | None = None
+    read_artifact: Callable[[str], str] | None = None
+    request: str | None = None  # the task request, for evidence packets
 
     def artifact(self, text: str) -> str:
         return self.store_artifact(text) if self.store_artifact else "unstored"
@@ -76,10 +82,22 @@ class ChangesWithinParams(_Params):
     globs: list[str] = Field(min_length=1)  # relative to the workdir
 
 
+class ModelCheckParams(_Params):
+    question: str  # what the model answers about the claim
+    evidence: list[str] = Field(min_length=1)  # evidence selectors (adr/verify/evidence.py)
+
+    @field_validator("evidence")
+    @classmethod
+    def _selectors(cls, evidence: list[str]) -> list[str]:
+        for selector in evidence:
+            validate_selector(selector)
+        return evidence
+
+
 @dataclass(frozen=True)
 class CheckKind:
     name: str
-    runs: Literal["ledger", "adr"]
+    runs: Literal["ledger", "adr", "model"]
     params: type[_Params]
     evaluate: Callable[[Any, CheckContext], RuleResult]
     summary: str  # one line, for the decomposer's prompt and docs
@@ -253,6 +271,11 @@ def _changes_within(p: ChangesWithinParams, ctx: CheckContext) -> RuleResult:
     return RuleResult("supported", f"All {len(files)} changed files are inside {scope}.", [ref])
 
 
+def _model_tier(p: ModelCheckParams, ctx: CheckContext) -> RuleResult:
+    """Model kinds are run by the router, which holds the models and the budget."""
+    return RuleResult("uncertain", "Model tiers run in the router.")
+
+
 CATALOG: dict[str, CheckKind] = {
     k.name: k
     for k in [
@@ -297,6 +320,20 @@ CATALOG: dict[str, CheckKind] = {
             ChangesWithinParams,
             _changes_within,
             "Every file changed in the run matches one of the given globs.",
+        ),
+        CheckKind(
+            "decide",
+            "model",
+            ModelCheckParams,
+            _model_tier,
+            "T2: a fast decision model answers the question from the selected evidence.",
+        ),
+        CheckKind(
+            "judge",
+            "model",
+            ModelCheckParams,
+            _model_tier,
+            "T3: a judge model answers the question from the selected evidence, citing it.",
         ),
     ]
 }

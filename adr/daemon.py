@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import os
 import signal
 import socket
@@ -26,26 +27,56 @@ from adr.core.events import DecisionEvent
 from adr.record.artifacts import ArtifactStore
 from adr.record.store import RecordStore
 from adr.runtime import Runtime
-from adr.verify.gateway import StructuredModel, model_from_spec
+from adr.verify.calibration import Calibration
+from adr.verify.decision_models import DecisionModel, build_decision_model
+from adr.verify.gateway import CachedModel, StructuredModel, model_from_spec
+from adr.verify.judge import Judge
 
 
-def _decomposer(config: Config) -> StructuredModel | None:
-    if config.decomposer is None:
+def _role_model(project: Path, config: Config, role: str) -> StructuredModel | None:
+    """The configured model for a role, cached on disk, or None (off, or a bad spec)."""
+    spec = getattr(config, role)
+    if spec is None:
         return None
     try:
-        return model_from_spec(config.decomposer.model, config.decomposer.effort)
+        model = model_from_spec(spec.model, spec.effort, spec.base_url, spec.api_key_env)
     except ValueError as exc:
-        print(f"adr: decomposer disabled: {exc}", file=sys.stderr)
+        print(f"adr: {role} disabled: {exc}", file=sys.stderr)
+        return None
+    return CachedModel(model, paths.adr_dir(project) / "cache" / "models", role)
+
+
+def _decision(project: Path, config: Config) -> DecisionModel | None:
+    if config.decision is None:
+        return None
+    try:
+        return build_decision_model(config.decision, paths.adr_dir(project) / "cache" / "decisions")
+    except ValueError as exc:
+        print(f"adr: decision model disabled: {exc}", file=sys.stderr)
         return None
 
 
-def apply_config(runtime: Runtime, config: Config) -> None:
+def apply_config(runtime: Runtime, config: Config, project: Path) -> None:
+    judge_model = _role_model(project, config, "judge")
+    calibration = Calibration.load(paths.adr_dir(project) / "calibration")
+    # A run pins the config and the calibration it was settled with.
+    pinned = config.hash + (calibration.id if calibration else "")
     runtime.configure(
         user_levels=config.intervention,
-        decomposer_model=_decomposer(config),
+        decomposer_model=_role_model(project, config, "decomposer"),
         cost_cap_usd=config.cost_cap_usd,
-        config_hash=config.hash[:12],
+        config_hash=hashlib.sha256(pinned.encode()).hexdigest()[:12],
+        decision_model=_decision(project, config),
+        judge=Judge(judge_model, config.judge.max_tokens or 600)
+        if judge_model is not None and config.judge is not None
+        else None,
+        calibrate=calibration.calibrate if calibration else None,
+        calibration_id=calibration.id if calibration else None,
     )
+    if config.decision is not None:
+        runtime.decision_timeout_s = config.decision.latency_budget_ms / 1000
+    if config.judge is not None and config.judge.timeout_s:
+        runtime.judge_timeout_s = config.judge.timeout_s
 
 
 def open_runtime(project: Path, config: Config | None = None) -> Runtime:
@@ -54,7 +85,7 @@ def open_runtime(project: Path, config: Config | None = None) -> Runtime:
     runtime = Runtime(
         RecordStore(paths.db_path(project)), ArtifactStore(paths.artifacts_dir(project))
     )
-    apply_config(runtime, config if config is not None else load_config(project))
+    apply_config(runtime, config if config is not None else load_config(project), project)
     return runtime
 
 
@@ -66,7 +97,7 @@ def build_app(runtime: Runtime, project: Path, watcher: ConfigWatcher | None = N
             return None
         changed = watcher.poll()
         if changed is not None:
-            apply_config(runtime, changed)
+            apply_config(runtime, changed, project)
         return watcher.config
 
     async def health(request: Request) -> JSONResponse:

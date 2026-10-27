@@ -176,7 +176,7 @@ def test_level_and_setup(project: Path, adr_bin: Path) -> None:
     assert "claude_code: gate" in out and "anthropic:claude-haiku-5-5" in out
     shown = _run("run.sh", "setup", adr_bin=bin_, cwd=project)
     assert "cost_cap_usd: 2.0" in shown
-    bad = _run("run.sh", "setup", "--decomposer-model", "openai:gpt", adr_bin=bin_, cwd=project)
+    bad = _run("run.sh", "setup", "--decomposer-model", "gemini:x", adr_bin=bin_, cwd=project)
     assert "unsupported model spec" in bad
 
 

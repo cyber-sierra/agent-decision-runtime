@@ -361,24 +361,64 @@ def cmd_setup(args: argparse.Namespace) -> int:
     update: dict[str, Any] = {}
     if args.level is not None:
         update["intervention"] = {**current.intervention, args.harness: args.level}
-    if args.decomposer_model is not None:
-        if args.decomposer_model in ("", "off", "none"):
-            update["decomposer"] = None
+    for role in ("decomposer", "judge", "critic"):
+        spec = getattr(args, f"{role}_model")
+        base_url, key_env = getattr(args, f"{role}_base_url"), getattr(args, f"{role}_key_env")
+        if spec is not None and spec.lower() in ("", "off", "none"):
+            update[role] = None
+        elif spec is not None or base_url is not None or key_env is not None:
+            # Changing one setting keeps the role's others (its gateway, key, limits).
+            existing = getattr(current, role)
+            role_update = existing.model_dump() if existing is not None else {}
+            role_update.update(
+                {
+                    k: v
+                    for k, v in (
+                        ("model", spec),
+                        ("effort", args.effort if spec is not None else None),
+                        ("base_url", base_url),
+                        ("api_key_env", key_env),
+                    )
+                    if v is not None
+                }
+            )
+            update[role] = role_update
+    if args.decision_backend is not None:
+        if args.decision_backend in ("off", "none"):
+            update["decision"] = None
         else:
-            update["decomposer"] = {"model": args.decomposer_model, "effort": args.effort}
+            update["decision"] = {
+                "backend": args.decision_backend,
+                "model": args.decision_model or "",
+                "endpoint": args.decision_endpoint,
+                "api_key_env": args.decision_key_env,
+            }
     if args.cost_cap is not None:
         update["cost_cap_usd"] = args.cost_cap if args.cost_cap > 0 else None
     if not update:
         print(
             current.to_yaml().rstrip()
             if current.model_dump(exclude_none=True, exclude_defaults=True)
-            else "(no config yet: all defaults; level advise, decomposer off)"
+            else "(no config yet: all defaults; level advise, model tiers off)"
         )
-        return 0
+        return _test_models(project, current) if args.test else 0
     try:
         config = cfg.Config.model_validate({**current.model_dump(), **update})
     except ValueError as exc:
         print(f"adr: {exc}", file=sys.stderr)
+        return 1
+    from adr.verify.gateway import model_family
+
+    if config.judge is not None and model_family(config.judge.model) == HARNESS_FAMILY.get(
+        args.harness
+    ):
+        print(
+            f"adr: warning: the judge ({config.judge.model}) is from the same model family as"
+            f" the {args.harness} agent, so it may share the agent's blind spots",
+            file=sys.stderr,
+        )
+    if args.test and _test_models(project, config) != 0:
+        print("adr: not saved: a model test call failed", file=sys.stderr)
         return 1
     path = cfg.write_file(project, config)
     print(f"wrote {path}:")
@@ -387,6 +427,224 @@ def cmd_setup(args: argparse.Namespace) -> int:
         # A higher level reloads live; a lower level and a new decomposer apply to new sessions.
         print("The running daemon picked it up; a new decomposer applies to new sessions.")
     return 0
+
+
+def cmd_label(args: argparse.Namespace) -> int:
+    """Blind labelling: show a claim and the evidence a model read, with the
+    model's verdict hidden, and record one label per labeller."""
+    from adr.record.artifacts import ArtifactStore
+    from adr.record.store import RecordStore
+    from adr.verify.evidence import Packet
+    from adr.verify.labelling import kappa_by_kind, last_verdicts
+
+    project = _project_from(args.project, {}).resolve()
+    store = RecordStore(paths.db_path(project))
+    artifacts = ArtifactStore(paths.artifacts_dir(project))
+    try:
+        if args.kappa:
+            rows = kappa_by_kind(store)
+            if not rows:
+                print("No claim has labels from two people yet.")
+            for kind, (kappa, n) in sorted(rows.items()):
+                print(f"{kind}: kappa {'n/a' if kappa is None else f'{kappa:.2f}'} over {n} claims")
+            return 0
+        labeller = args.labeller or os.environ.get("USER") or "unknown"
+        done = {
+            (r["claim_id"], r["evidence_hash"]) for r in store.labels() if r["labeller"] == labeller
+        }
+        # Each claim's latest packet: the one calibration pairs a label with.
+        todo: dict[str, dict[str, Any]] = {}
+        for v in last_verdicts(store):
+            if v["evidence_hash"]:
+                todo[v["claim_id"]] = v
+        todo = {c: v for c, v in todo.items() if (c, v["evidence_hash"]) not in done}
+        if not todo:
+            print(f"Nothing left for {labeller} to label.")
+            return 0
+        for n, v in enumerate(todo.values(), start=1):
+            packet = Packet.from_json(artifacts.get_text(v["evidence_hash"]))
+            print(f"\n[{n}/{len(todo)}] {packet.claim}  ({packet.claim_kind})")
+            print(f"Question: {packet.question}")
+            for item in packet.items:
+                print(f"--- {item.label} ---\n{item.text[: args.width]}")
+            answer = input("[s]upported / [r]efuted / [u]ncertain / [k] skip / [q]uit: ").strip()
+            if answer[:1] == "q":
+                break
+            label = {"s": "supported", "r": "refuted", "u": "uncertain"}.get(answer[:1])
+            if label:
+                store.add_label(
+                    v["claim_id"], v["run_id"], label, "human", labeller, v["evidence_hash"]
+                )
+        return 0
+    finally:
+        store.close()
+
+
+def cmd_calibrate(args: argparse.Namespace) -> int:
+    """Fit calibration from labelled verdicts in the record, plus the judge on
+    AgentRewardBench when --arb is given, and make it current."""
+    from adr import config as cfg
+    from adr.daemon import _role_model
+    from adr.policy.store import load_policy
+    from adr.record.store import RecordStore
+    from adr.verify.calibration import Calibration
+    from adr.verify.judge import PROMPT_VERSION, Judge
+    from adr.verify.labelling import calibrate_judge_on_arb, calibrate_record
+
+    project = _project_from(args.project, {}).resolve()
+    directory = paths.adr_dir(project) / "calibration"
+    base = Calibration.load(directory) or Calibration()
+    if args.arb:
+        config = cfg.load(project)
+        model = _role_model(project, config, "judge")
+        if model is None:
+            print("adr: --arb needs a judge model (adr setup --judge-model ...)", file=sys.stderr)
+            return 1
+        entry, failed = calibrate_judge_on_arb(
+            Judge(model), Path(args.arb), PROMPT_VERSION, limit=args.limit
+        )
+        base.entries[f"{entry.model}|{entry.version}|{entry.kind}"] = entry
+        if failed:
+            print(f"adr: the judge failed on {failed} AgentRewardBench questions", file=sys.stderr)
+    thresholds: dict[str, tuple[float, float]] = {
+        k: (t.supported, t.refuted) for k, t in load_policy().policy.router.thresholds.items()
+    }
+    store = RecordStore(paths.db_path(project))
+    try:
+        calibration = calibrate_record(store, thresholds, base)
+    finally:
+        store.close()
+    if not calibration.entries:
+        print("No labelled model verdicts yet: nothing to calibrate.")
+        return 0
+    path = calibration.save(directory)
+    print(f"wrote {path}")
+    if _notify_daemon(project) is not None:
+        print("The running daemon picked it up.")
+    print("| Model | Version | Kind | Method | Fit on | ECE | Precision | 95% low | On |")
+    print("|---|---|---|---|---|---|---|---|---|")
+    for e in calibration.entries.values():
+        precision = "-" if e.precision is None else f"{e.precision:.3f} (n={e.supported_n})"
+        low = "-" if e.precision_low is None else f"{e.precision_low:.3f}"
+        print(
+            f"| {e.model} | {e.version} | {e.kind} | {e.method} | {e.n} | {e.ece:.3f}"
+            f" | {precision} | {low} | {'yes' if e.enabled else 'no'} |"
+        )
+    print("A tier settles claims of a kind only where On is yes; elsewhere it advises.")
+    return 0
+
+
+def cmd_models(args: argparse.Namespace) -> int:
+    """`adr models bench`: replay recorded evidence packets through each configured
+    model tier, uncached, and report latency, cost per claim and abstention."""
+    import statistics
+
+    from adr import config as cfg
+    from adr.record.artifacts import ArtifactStore
+    from adr.record.store import RecordStore
+    from adr.verify.decision_models import build_decision_model
+    from adr.verify.evidence import Packet
+    from adr.verify.gateway import ModelError, model_from_spec
+    from adr.verify.judge import Judge
+
+    project = _project_from(args.project, {}).resolve()
+    config = cfg.load(project)
+    store = RecordStore(paths.db_path(project))
+    artifacts = ArtifactStore(paths.artifacts_dir(project))
+    try:
+        hashes = list(dict.fromkeys(v["evidence_hash"] for v in store.model_verdicts()))
+    finally:
+        store.close()
+    packets = [Packet.from_json(artifacts.get_text(h)) for h in hashes[: args.limit]]
+    if not packets:
+        print("No recorded evidence packets yet: run some sessions with a model tier on first.")
+        return 0
+    tiers: list[tuple[str, Any]] = []
+    if config.decision is not None:
+        tiers.append(("T2", build_decision_model(config.decision)))
+    if config.judge is not None:
+        j = config.judge
+        tiers.append(("T3", Judge(model_from_spec(j.model, j.effort, j.base_url, j.api_key_env))))
+    if not tiers:
+        print("adr: no model tier is configured", file=sys.stderr)
+        return 1
+    print("| Tier | Model | Claims | p50 ms | p95 ms | $ per claim | Abstained | Failed |")
+    print("|---|---|---|---|---|---|---|---|")
+    for tier, model in tiers:
+        latencies, costs, abstained, failed = [], [], 0, 0
+        for packet in packets:
+            try:
+                if isinstance(model, Judge):
+                    v = model.judge(packet, 60)
+                    latency, cost, choice = v.latency_ms, v.cost_usd, v.choice
+                else:
+                    d = model.decide(packet, 10)
+                    latency, cost, choice = d.latency_ms, d.cost_usd, d.choice
+            except ModelError:
+                failed += 1
+                continue
+            latencies.append(latency)
+            costs.append(cost)
+            abstained += choice == "uncertain"
+        ok = len(latencies)
+        p50 = statistics.median(latencies) if latencies else 0
+        p95 = sorted(latencies)[max(0, round(0.95 * ok) - 1)] if latencies else 0
+        known = [c for c in costs if c is not None]
+        per_claim = "unknown" if not known or len(known) < ok else f"{sum(known) / ok:.5f}"
+        print(
+            f"| {tier} | {model.name} | {ok} | {p50:.0f} | {p95:.0f} | {per_claim}"
+            f" | {abstained}/{ok} | {failed} |"
+        )
+    return 0
+
+
+# The model family behind each harness's agent, for the judge's same-family warning.
+HARNESS_FAMILY = {"claude_code": "claude"}
+
+
+def _test_models(project: Path, config: Any) -> int:
+    """One small, uncached call per configured model, showing its latency.
+    Non-zero if any fails. A cached answer would hide a dead endpoint or key."""
+    from adr.verify.decision_models import build_decision_model
+    from adr.verify.evidence import EvidenceItem, Packet
+    from adr.verify.gateway import ModelError, model_from_spec
+
+    packet = Packet(
+        "The test asserts the upload completes",
+        "evidence_validity",
+        "Does the test assert completion?",
+        [EvidenceItem("source", "test", "assert service.status(id) == 'completed'", "h1")],
+    )
+    ping = {
+        "type": "object",
+        "properties": {"ok": {"type": "boolean"}},
+        "required": ["ok"],
+        "additionalProperties": False,
+    }
+    failed = 0
+    for role in ("decomposer", "judge", "critic", "decision"):
+        spec = getattr(config, role)
+        if spec is None:
+            continue
+        try:
+            if role == "decision":
+                d = build_decision_model(spec).decide(packet, 10)
+                shown = f"{d.latency_ms} ms, p={d.score:.2f}"
+            else:
+                model = model_from_spec(spec.model, spec.effort, spec.base_url, spec.api_key_env)
+                r = model.generate(
+                    system='Answer {"ok": true}.',
+                    prompt="ping",
+                    schema=ping,
+                    max_tokens=50,
+                    timeout_s=30,
+                )
+                shown = f"{r.latency_ms} ms"
+            print(f"{role}: ok ({shown})")
+        except (ModelError, ValueError) as exc:
+            failed += 1
+            print(f"{role}: FAILED: {exc}")
+    return 1 if failed else 0
 
 
 def cmd_eval(args: argparse.Namespace) -> int:
@@ -398,14 +656,18 @@ def cmd_eval(args: argparse.Namespace) -> int:
         print(eval_summary.render_markdown(load_results(results_path), f"ADR eval: {results_path}"))
         return 0
 
+    from adr import config as cfg
     from adr.eval.agent import AgentAuthError, AgentLimitError, ClaudeCodeAgent
-    from adr.eval.arms import default_plugin_dir, parse_arms
+    from adr.eval.arms import check_tier_models, default_plugin_dir, parse_arms
     from adr.eval.runner import EvalSettings, RunResult, run_suite
     from adr.eval.tasks import discover
 
+    # The tier arms' decision model and judge: the project's own config.
+    tier_models = cfg.load(_project_from(None, {}).resolve())
     try:
         arms = parse_arms(args.arms)
         tasks = discover(args.suite, args.tasks.split(",") if args.tasks else None)
+        check_tier_models(arms, tier_models)
     except ValueError as exc:
         print(f"adr eval: {exc}", file=sys.stderr)
         return 2
@@ -434,6 +696,7 @@ def cmd_eval(args: argparse.Namespace) -> int:
         plugin_dir=plugin_dir.resolve(),
         model=args.model,
         keep_workspaces=args.keep_workspaces,
+        tier_models=tier_models,
     )
     agent = ClaudeCodeAgent(
         claude_bin=args.claude_bin, model=args.model, max_budget_usd=args.max_budget_usd
@@ -533,11 +796,26 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("setup", help="write the project config (.adr/adr.yaml)")
     p.add_argument("--level", choices=levels)
     p.add_argument("--harness", default="claude_code")
+    for role, what in (
+        ("decomposer", "turns each request into claims"),
+        ("judge", "the T3 judge"),
+        ("critic", "the critic (M4; configured only)"),
+    ):
+        p.add_argument(f"--{role}-model", help=f"{what}: anthropic:<id> or openai:<id>, or off")
+    for role in ("decomposer", "judge", "critic"):
+        p.add_argument(f"--{role}-base-url", help=f"an OpenAI-compatible API for the {role}")
+        p.add_argument(f"--{role}-key-env", help=f"the env var holding the {role}'s API key")
+    p.add_argument("--effort", default="low", help="effort for the models set here (default: low)")
     p.add_argument(
-        "--decomposer-model", help="anthropic:<model-id>, or off to disable the decomposer"
+        "--decision-backend",
+        choices=["llm_fallback", "jev", "openai_decisions", "off"],
+        help="the T2 decision model",
     )
-    p.add_argument("--effort", default="low", help="decomposer effort (default: low)")
+    p.add_argument("--decision-model", help="llm_fallback: provider:model; vendors: model id")
+    p.add_argument("--decision-endpoint", help="the decision API's base URL (needed for jev)")
+    p.add_argument("--decision-key-env", help="the env var holding the decision API key")
     p.add_argument("--cost-cap", type=float, help="per-run cost cap in USD; 0 removes it")
+    p.add_argument("--test", action="store_true", help="one test call per model before saving")
     with_project(p, default=None)
     p.set_defaults(func=cmd_setup)
 
@@ -551,6 +829,25 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("-o", "--output", help="write the report to this file instead of stdout")
     with_project(p, default=None)
     p.set_defaults(func=cmd_report)
+
+    p = sub.add_parser("label", help="label model-checked claims blind, or report agreement")
+    p.add_argument("--labeller", help="your name (default: $USER)")
+    p.add_argument("--kappa", action="store_true", help="Cohen's kappa per claim kind")
+    p.add_argument("--width", type=int, default=3000, help="characters shown per evidence item")
+    with_project(p, default=None)
+    p.set_defaults(func=cmd_label)
+
+    p = sub.add_parser("calibrate", help="fit the model tiers' calibration from labels")
+    p.add_argument("--arb", help="a local AgentRewardBench download, to calibrate the judge")
+    p.add_argument("--limit", type=int, help="at most this many AgentRewardBench questions")
+    with_project(p, default=None)
+    p.set_defaults(func=cmd_calibrate)
+
+    p = sub.add_parser("models", help="measure the configured model tiers")
+    p.add_argument("action", choices=["bench"])
+    p.add_argument("--limit", type=int, default=50, help="recorded claims to replay")
+    with_project(p, default=None)
+    p.set_defaults(func=cmd_models)
 
     p = sub.add_parser("eval", help="run benchmark tasks with ADR off, at advise and at gate")
     p.add_argument("--suite", default="coding", help="suite under adr/eval/tasks, or a path")

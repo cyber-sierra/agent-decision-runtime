@@ -1,4 +1,5 @@
-"""The benchmark's arms: Claude Code with ADR off, at advise, and at gate.
+"""The benchmark's arms: Claude Code with ADR off, at advise, and at gate, with
+the deterministic gate alone or with the M2 model tiers (T2, then T3) on top.
 
 An ADR arm loads the plugin from ``plugin/`` and sets its level the way a user
 would, in the workspace's ``.adr/adr.yaml``. The off arm loads no plugin at all,
@@ -32,6 +33,9 @@ _SCRUBBED_ENV = (
     "ADR_PROJECT_DIR",
     "ADR_DECOMPOSER_MODEL",
     "ADR_DECOMPOSER_EFFORT",
+    "ADR_JUDGE_MODEL",
+    "ADR_JUDGE_EFFORT",
+    "ADR_CRITIC_MODEL",
     "ADR_COST_CAP_USD",
     TIMING_LOG_ENV,
     "CLAUDE_PROJECT_DIR",
@@ -43,6 +47,7 @@ _SCRUBBED_ENV = (
 class Arm:
     name: str
     level: Capability | None  # None: the plugin is not loaded
+    tiers: tuple[str, ...] = ()  # "t2", "t3": model tiers on top of the deterministic gate
 
     @property
     def uses_adr(self) -> bool:
@@ -54,6 +59,10 @@ ARMS: dict[str, Arm] = {
     "observe": Arm("observe", "observe"),
     "advise": Arm("advise", "advise"),
     "gate": Arm("gate", "gate"),
+    "advise+t2": Arm("advise+t2", "advise", ("t2",)),
+    "gate+t2": Arm("gate+t2", "gate", ("t2",)),
+    "advise+t2t3": Arm("advise+t2t3", "advise", ("t2", "t3")),
+    "gate+t2t3": Arm("gate+t2t3", "gate", ("t2", "t3")),
 }
 BASELINE = "off"
 
@@ -111,15 +120,34 @@ exec /usr/bin/perl -MTime::HiRes=time -e '
     return path
 
 
-def configure_workspace(arm: Arm, workspace: Path) -> None:
-    """Set the arm's level in the workspace's project config, as ``adr level``
-    would. The off arm leaves no trace of ADR."""
+def check_tier_models(arms: list[Arm], models: cfg.Config) -> None:
+    """Raise if an arm needs a model tier the config doesn't name."""
+    for arm in arms:
+        if "t2" in arm.tiers and models.decision is None:
+            raise ValueError(f"arm {arm.name} needs a decision model: adr setup --decision-backend")
+        if "t3" in arm.tiers and models.judge is None:
+            raise ValueError(f"arm {arm.name} needs a judge model: adr setup --judge-model")
+
+
+def configure_workspace(arm: Arm, workspace: Path, models: cfg.Config | None = None) -> None:
+    """Set the arm's level, and the model tiers it uses from ``models``, in the
+    workspace's project config, as ``adr setup`` would. The off arm leaves no
+    trace of ADR."""
     if arm.level is None:
         return
     adr_dir = paths.adr_dir(workspace)
     adr_dir.mkdir(parents=True, exist_ok=True)
     (adr_dir / ".gitignore").write_text("*\n")
-    cfg.write_file(workspace, cfg.Config(intervention={HARNESS: arm.level}))
+    models = models or cfg.Config()
+    cfg.write_file(
+        workspace,
+        cfg.Config(
+            intervention={HARNESS: arm.level},
+            decision=models.decision if "t2" in arm.tiers else None,
+            judge=models.judge if "t3" in arm.tiers else None,
+            cost_cap_usd=models.cost_cap_usd if arm.tiers else None,
+        ),
+    )
 
 
 def agent_env(

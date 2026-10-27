@@ -1,29 +1,55 @@
 """Project config: ``.adr/adr.yaml``.
 
 What the user chose, as opposed to what the policy says: the intervention level
-per harness, the decomposer model and the per-run cost cap. ``/adr setup`` and
-``adr level`` write it; the daemon reads it and reloads it when it changes, so a
-level change reaches a running session. The environment still wins for the model
-and the cap (ADR_DECOMPOSER_MODEL, ADR_DECOMPOSER_EFFORT, ADR_COST_CAP_USD), so CI
-and one-off runs need no file.
+per harness, a model per role (decomposer, judge, critic), the T2 decision model
+and the per-run cost cap. ``/adr setup`` and ``adr level`` write it; the daemon
+reads it and reloads it when it changes, so a level change reaches a running
+session. The environment still wins for the model roles and the cap
+(ADR_<ROLE>_MODEL, ADR_<ROLE>_EFFORT, ADR_COST_CAP_USD), so CI and one-off runs
+need no file. API keys are only ever named by their environment variable.
 """
 
 from __future__ import annotations
 
 import hashlib
 import os
+import re
 import sys
 from pathlib import Path
-from typing import Any, get_args
+from typing import Any, Literal, get_args
+from urllib.parse import urlparse
 
 import yaml
-from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
 
 from adr.core import paths
 from adr.core.events import Capability
+from adr.verify.gateway import PROVIDERS
 
 LEVELS: tuple[Capability, ...] = get_args(Capability)
 DEFAULT_DECOMPOSER_EFFORT = "low"
+MODEL_ROLES = ("decomposer", "judge", "critic")
+# A key variable must look like one, so a committed adr.yaml can't send, say,
+# GITHUB_TOKEN or AWS_SECRET_ACCESS_KEY to a model endpoint.
+_KEY_ENV = re.compile(r"ADR_[A-Z0-9_]+|[A-Z0-9_]*API_KEY")
+
+
+def safe_url(v: str | None) -> str | None:
+    """An API base URL: https, or plain http to this machine only, with no
+    credentials in it. Evidence and a key go to this URL."""
+    if v is None:
+        return v
+    url = urlparse(v)
+    local = url.scheme == "http" and url.hostname in ("127.0.0.1", "localhost", "::1")
+    if not (url.scheme == "https" or local) or not url.hostname or url.username or url.password:
+        raise ValueError(f"{v!r}: must be https (or http to localhost), with no credentials")
+    return v
+
+
+def safe_key_env(v: str | None) -> str | None:
+    if v is not None and not _KEY_ENV.fullmatch(v):
+        raise ValueError(f"{v!r}: a key variable must start with ADR_ or end in API_KEY")
+    return v
 
 
 def config_path(project: Path) -> Path:
@@ -33,16 +59,55 @@ def config_path(project: Path) -> Path:
 class ModelRole(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    model: str  # provider:model, e.g. anthropic:claude-opus-5-5
+    model: str  # provider:model, e.g. anthropic:claude-opus-5-5 or openai:gpt-6
     effort: str = DEFAULT_DECOMPOSER_EFFORT
+    # For an OpenAI-compatible provider other than OpenAI itself.
+    base_url: str | None = None
+    api_key_env: str | None = None  # the variable holding the key, never the key
+    timeout_s: float | None = Field(default=None, gt=0)  # None: the policy's
+    max_tokens: int | None = Field(default=None, gt=0)
+
+    _base_url = field_validator("base_url")(classmethod(lambda cls, v: safe_url(v)))
+    _key_env = field_validator("api_key_env")(classmethod(lambda cls, v: safe_key_env(v)))
 
     @field_validator("model")
     @classmethod
     def _provider_model(cls, v: str) -> str:
         provider, _, model = v.partition(":")
-        if provider != "anthropic" or not model:
-            raise ValueError(f"unsupported model spec {v!r}; expected anthropic:<model-id>")
+        if provider not in PROVIDERS or not model:
+            raise ValueError(
+                f"unsupported model spec {v!r}; expected anthropic:<id> or openai:<id>"
+            )
         return v
+
+
+class DecisionRole(BaseModel):
+    """The T2 decision model ("System 1"): a vendor decision API, or a gateway
+    model forced to a choice and a score (the LLM fallback)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    backend: Literal["llm_fallback", "jev", "openai_decisions"]
+    # llm_fallback: a provider:model spec. jev, openai_decisions: the vendor's model id.
+    model: str
+    endpoint: str | None = None  # the API base URL; jev has no public default
+    api_key_env: str | None = None
+    latency_budget_ms: int = Field(default=1000, gt=0)
+    # A probability within this distance of 0.5 is an abstention.
+    abstain_threshold: float = Field(default=0.1, ge=0, le=0.5)
+
+    @model_validator(mode="after")
+    def _backend_fields(self) -> DecisionRole:
+        if self.backend == "jev" and not self.endpoint:
+            raise ValueError("jev needs an endpoint: TypeSafe's API, or a gateway that routes it")
+        if not self.model:
+            raise ValueError("the decision model needs a model")
+        if self.backend == "llm_fallback":
+            ModelRole(model=self.model)  # the fallback's model is a provider:model spec
+        return self
+
+    _endpoint = field_validator("endpoint")(classmethod(lambda cls, v: safe_url(v)))
+    _key_env = field_validator("api_key_env")(classmethod(lambda cls, v: safe_key_env(v)))
 
 
 class Config(BaseModel):
@@ -51,6 +116,9 @@ class Config(BaseModel):
     # By harness name. A harness missing here gets the runtime's default (advise).
     intervention: dict[str, Capability] = Field(default_factory=dict)
     decomposer: ModelRole | None = None
+    judge: ModelRole | None = None  # T3
+    critic: ModelRole | None = None  # M4; configured only, not run yet
+    decision: DecisionRole | None = None  # T2
     cost_cap_usd: float | None = Field(default=None, ge=0)
 
     def to_yaml(self) -> str:
@@ -92,15 +160,23 @@ def write_file(project: Path, config: Config) -> Path:
 
 def _env_overrides(config: Config, env: dict[str, str]) -> Config:
     update: dict[str, Any] = {}
-    model = env.get("ADR_DECOMPOSER_MODEL")
-    effort = env.get("ADR_DECOMPOSER_EFFORT")
-    if model:
-        update["decomposer"] = ModelRole(
-            model=model,
-            effort=effort or (config.decomposer.effort if config.decomposer else "low"),
-        )
-    elif effort and config.decomposer is not None:
-        update["decomposer"] = config.decomposer.model_copy(update={"effort": effort})
+    for role in MODEL_ROLES:
+        current: ModelRole | None = getattr(config, role)
+        model = env.get(f"ADR_{role.upper()}_MODEL")
+        effort = env.get(f"ADR_{role.upper()}_EFFORT")
+        if model and model.lower() in ("off", "none"):
+            update[role] = None
+            continue
+        if not (model or (effort and current is not None)):
+            continue
+        # An override changes the model or effort only: the role's base URL, key
+        # variable and limits stay.
+        changes = {k: v for k, v in (("model", model), ("effort", effort)) if v}
+        base = current.model_dump() if current is not None else {"effort": "low"}
+        try:
+            update[role] = ModelRole.model_validate({**base, **changes})
+        except ValidationError as exc:
+            print(f"adr: ignoring ADR_{role.upper()}_* override: {exc}", file=sys.stderr)
     cap = env.get("ADR_COST_CAP_USD")
     if cap:
         try:
@@ -127,17 +203,26 @@ class ConfigWatcher:
 
     def __init__(self, project: Path) -> None:
         self.project = project
-        self._stamp: tuple[int, int, int] | None = None
+        self._stamp: tuple[tuple[int, int, int] | None, ...] | None = None
         self.config = load(project)
         self._stamp = self._current_stamp()
 
-    def _current_stamp(self) -> tuple[int, int, int] | None:
-        try:
-            st = config_path(self.project).stat()
-        except FileNotFoundError:
-            return None
-        # The inode too: write_file replaces the file, and mtimes can be coarse.
-        return (st.st_ino, st.st_mtime_ns, st.st_size)
+    def _current_stamp(self) -> tuple[tuple[int, int, int] | None, ...]:
+        """The config file's stamp, and the current calibration's: a new
+        calibration from `adr calibrate` reloads the model tiers too."""
+        stamps: list[tuple[int, int, int] | None] = []
+        for path in (
+            config_path(self.project),
+            paths.adr_dir(self.project) / "calibration" / "current",
+        ):
+            try:
+                st = path.stat()
+            except FileNotFoundError:
+                stamps.append(None)
+                continue
+            # The inode too: files are replaced, and mtimes can be coarse.
+            stamps.append((st.st_ino, st.st_mtime_ns, st.st_size))
+        return tuple(stamps)
 
     def poll(self) -> Config | None:
         """The new config if the file changed since the last call, else None."""

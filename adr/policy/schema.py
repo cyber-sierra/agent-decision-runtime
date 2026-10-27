@@ -150,6 +150,23 @@ class GatePolicy(_Model):
     risk: GateRisk = Field(default_factory=GateRisk)
 
 
+class Threshold(_Model):
+    """Calibrated probability needed to settle a claim from a model tier:
+    supported at or above ``supported``; refuted when the probability it does
+    NOT hold reaches ``refuted``."""
+
+    supported: float = Field(ge=0.5, le=1)
+    refuted: float = Field(ge=0.5, le=1)
+
+
+class RouterPolicy(_Model):
+    """Model tiers settle a claim only for kinds listed here, and only with a
+    current calibration; otherwise their answer is recorded and shown but the
+    claim stays uncertain (advise only)."""
+
+    thresholds: dict[ClaimKind, Threshold] = Field(default_factory=dict)
+
+
 class Policy(_Model):
     version: str
     parent: str | None = None
@@ -159,6 +176,7 @@ class Policy(_Model):
     reconcile: Reconcile = Field(default_factory=Reconcile)
     decomposer: DecomposerPolicy = Field(default_factory=DecomposerPolicy)
     gate: GatePolicy = Field(default_factory=GatePolicy)
+    router: RouterPolicy = Field(default_factory=RouterPolicy)
 
     @model_validator(mode="after")
     def _task_types_have_claims(self) -> Policy:
