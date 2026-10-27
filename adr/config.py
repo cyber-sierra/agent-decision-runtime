@@ -18,7 +18,7 @@ from pathlib import Path
 from typing import Any, Literal, get_args
 
 import yaml
-from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
 
 from adr.core import paths
 from adr.core.events import Capability
@@ -69,6 +69,14 @@ class DecisionRole(BaseModel):
     latency_budget_ms: int = Field(default=1000, gt=0)
     # A probability within this distance of 0.5 is an abstention.
     abstain_threshold: float = Field(default=0.1, ge=0, le=0.5)
+
+    @model_validator(mode="after")
+    def _jev_needs_endpoint(self) -> DecisionRole:
+        if self.backend == "jev" and not self.endpoint:
+            raise ValueError("jev needs an endpoint: TypeSafe's API, or a gateway that routes it")
+        if not self.model:
+            raise ValueError("the decision model needs a model")
+        return self
 
     @field_validator("endpoint")
     @classmethod

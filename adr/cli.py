@@ -361,24 +361,48 @@ def cmd_setup(args: argparse.Namespace) -> int:
     update: dict[str, Any] = {}
     if args.level is not None:
         update["intervention"] = {**current.intervention, args.harness: args.level}
-    if args.decomposer_model is not None:
-        if args.decomposer_model in ("", "off", "none"):
-            update["decomposer"] = None
+    for role in ("decomposer", "judge", "critic"):
+        spec = getattr(args, f"{role}_model")
+        if spec is not None:
+            update[role] = (
+                None if spec in ("", "off", "none") else {"model": spec, "effort": args.effort}
+            )
+    if args.decision_backend is not None:
+        if args.decision_backend in ("off", "none"):
+            update["decision"] = None
         else:
-            update["decomposer"] = {"model": args.decomposer_model, "effort": args.effort}
+            update["decision"] = {
+                "backend": args.decision_backend,
+                "model": args.decision_model or "",
+                "endpoint": args.decision_endpoint,
+                "api_key_env": args.decision_key_env,
+            }
     if args.cost_cap is not None:
         update["cost_cap_usd"] = args.cost_cap if args.cost_cap > 0 else None
     if not update:
         print(
             current.to_yaml().rstrip()
             if current.model_dump(exclude_none=True, exclude_defaults=True)
-            else "(no config yet: all defaults; level advise, decomposer off)"
+            else "(no config yet: all defaults; level advise, model tiers off)"
         )
-        return 0
+        return _test_models(project, current) if args.test else 0
     try:
         config = cfg.Config.model_validate({**current.model_dump(), **update})
     except ValueError as exc:
         print(f"adr: {exc}", file=sys.stderr)
+        return 1
+    from adr.verify.gateway import model_family
+
+    if config.judge is not None and model_family(config.judge.model) == HARNESS_FAMILY.get(
+        args.harness
+    ):
+        print(
+            f"adr: warning: the judge ({config.judge.model}) is from the same model family as"
+            f" the {args.harness} agent, so it may share the agent's blind spots",
+            file=sys.stderr,
+        )
+    if args.test and _test_models(project, config) != 0:
+        print("adr: not saved: a model test call failed", file=sys.stderr)
         return 1
     path = cfg.write_file(project, config)
     print(f"wrote {path}:")
@@ -550,6 +574,47 @@ def cmd_models(args: argparse.Namespace) -> int:
     return 0
 
 
+# The model family behind each harness's agent, for the judge's same-family warning.
+HARNESS_FAMILY = {"claude_code": "claude"}
+
+
+def _test_models(project: Path, config: Any) -> int:
+    """One small call per configured model, showing its latency. Non-zero if any fails."""
+    from adr.daemon import _decision, _role_model
+    from adr.verify.evidence import EvidenceItem, Packet
+    from adr.verify.gateway import ModelError
+    from adr.verify.judge import Judge
+
+    packet = Packet(
+        "The test asserts the upload completes",
+        "evidence_validity",
+        "Does the test assert completion?",
+        [EvidenceItem("source", "test", "assert service.status(id) == 'completed'", "h1")],
+    )
+    failed = 0
+    for role in ("decomposer", "judge", "critic", "decision"):
+        if getattr(config, role) is None:
+            continue
+        try:
+            if role == "decision":
+                model = _decision(project, config)
+                if model is None:
+                    raise ModelError("could not be built")
+                d = model.decide(packet, 10)
+                shown = f"{d.latency_ms} ms, p={d.score:.2f}"
+            else:
+                built = _role_model(project, config, role)
+                if built is None:
+                    raise ModelError("could not be built")
+                v = Judge(built).judge(packet, 60)
+                shown = f"{v.latency_ms} ms, {v.choice}"
+            print(f"{role}: ok ({shown})")
+        except ModelError as exc:
+            failed += 1
+            print(f"{role}: FAILED: {exc}")
+    return 1 if failed else 0
+
+
 def cmd_eval(args: argparse.Namespace) -> int:
     from adr.eval import summary as eval_summary
     from adr.eval.runner import load_results
@@ -559,14 +624,18 @@ def cmd_eval(args: argparse.Namespace) -> int:
         print(eval_summary.render_markdown(load_results(results_path), f"ADR eval: {results_path}"))
         return 0
 
+    from adr import config as cfg
     from adr.eval.agent import AgentAuthError, AgentLimitError, ClaudeCodeAgent
-    from adr.eval.arms import default_plugin_dir, parse_arms
+    from adr.eval.arms import check_tier_models, default_plugin_dir, parse_arms
     from adr.eval.runner import EvalSettings, RunResult, run_suite
     from adr.eval.tasks import discover
 
+    # The tier arms' decision model and judge: the project's own config.
+    tier_models = cfg.load(_project_from(None, {}).resolve())
     try:
         arms = parse_arms(args.arms)
         tasks = discover(args.suite, args.tasks.split(",") if args.tasks else None)
+        check_tier_models(arms, tier_models)
     except ValueError as exc:
         print(f"adr eval: {exc}", file=sys.stderr)
         return 2
@@ -595,6 +664,7 @@ def cmd_eval(args: argparse.Namespace) -> int:
         plugin_dir=plugin_dir.resolve(),
         model=args.model,
         keep_workspaces=args.keep_workspaces,
+        tier_models=tier_models,
     )
     agent = ClaudeCodeAgent(
         claude_bin=args.claude_bin, model=args.model, max_budget_usd=args.max_budget_usd
@@ -694,11 +764,23 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("setup", help="write the project config (.adr/adr.yaml)")
     p.add_argument("--level", choices=levels)
     p.add_argument("--harness", default="claude_code")
+    for role, what in (
+        ("decomposer", "turns each request into claims"),
+        ("judge", "the T3 judge"),
+        ("critic", "the critic (M4; configured only)"),
+    ):
+        p.add_argument(f"--{role}-model", help=f"{what}: anthropic:<id> or openai:<id>, or off")
+    p.add_argument("--effort", default="low", help="effort for the models set here (default: low)")
     p.add_argument(
-        "--decomposer-model", help="anthropic:<model-id>, or off to disable the decomposer"
+        "--decision-backend",
+        choices=["llm_fallback", "jev", "openai_decisions", "off"],
+        help="the T2 decision model",
     )
-    p.add_argument("--effort", default="low", help="decomposer effort (default: low)")
+    p.add_argument("--decision-model", help="llm_fallback: provider:model; vendors: model id")
+    p.add_argument("--decision-endpoint", help="the decision API's base URL (needed for jev)")
+    p.add_argument("--decision-key-env", help="the env var holding the decision API key")
     p.add_argument("--cost-cap", type=float, help="per-run cost cap in USD; 0 removes it")
+    p.add_argument("--test", action="store_true", help="one test call per model before saving")
     with_project(p, default=None)
     p.set_defaults(func=cmd_setup)
 

@@ -33,11 +33,14 @@ from pathlib import Path
 
 from pydantic import BaseModel, Field
 
+from adr import config as cfg
 from adr.core import paths
 from adr.eval.agent import AgentAuthError, AgentRequest, AgentRunner, is_api_error
 from adr.eval.arms import Arm, agent_env, configure_workspace, real_adr_bin, write_timing_wrapper
 from adr.eval.oracle import run_oracle
 from adr.eval.tasks import Task
+from adr.record.store import RecordStore
+from adr.verify.labelling import label_outcomes_from_oracle
 
 
 class RunResult(BaseModel):
@@ -69,6 +72,7 @@ class RunResult(BaseModel):
     adr_ms_by_call: dict[str, float] = Field(default_factory=dict)
     adr_decision_ms: float = 0.0
     adr_cost_usd: float = 0.0
+    model_calls: int = 0  # T2 and T3 checks
     verdicts: dict[str, int] = Field(default_factory=dict)
     blocks: int = 0
     advises: int = 0
@@ -88,6 +92,7 @@ class RecordMetrics:
     decision_ms: float
     unchecked: int
     cost_usd: float
+    model_calls: int = 0
 
 
 @dataclass
@@ -98,6 +103,7 @@ class EvalSettings:
     keep_workspaces: bool = False
     workspace_root: Path = Path("/tmp")
     oracle_timeout_s: float = 300
+    tier_models: cfg.Config | None = None  # the decision model and judge the tier arms use
 
     @property
     def runs_dir(self) -> Path:
@@ -124,7 +130,12 @@ def record_metrics(db: Path, run_id: str) -> RecordMetrics | None:
         unchecked = conn.execute(
             "SELECT COUNT(*) FROM unchecked WHERE run_id = ?", (run_id,)
         ).fetchone()[0]
-        run = conn.execute("SELECT cost_usd FROM runs WHERE run_id = ?", (run_id,)).fetchone()
+        # What ADR spent on model calls, from the checks themselves.
+        spend = conn.execute(
+            "SELECT COALESCE(SUM(cost_usd), 0), COUNT(CASE WHEN tier IN ('T2', 'T3') THEN 1 END)"
+            " FROM checks WHERE run_id = ?",
+            (run_id,),
+        ).fetchone()
     finally:
         conn.close()
     decisions: Counter[str] = Counter()
@@ -148,7 +159,8 @@ def record_metrics(db: Path, run_id: str) -> RecordMetrics | None:
         blocks_by_checkpoint=dict(by_checkpoint),
         decision_ms=round(decision_ms, 1),
         unchecked=int(unchecked),
-        cost_usd=float(run["cost_usd"]) if run else 0.0,
+        cost_usd=float(spend[0]),
+        model_calls=int(spend[1]),
     )
 
 
@@ -236,7 +248,7 @@ def run_one(
     # earlier arms' oracle output and diffs are.
     log_dir = Path(tempfile.mkdtemp(prefix="adr-eval-log-"))
     try:
-        configure_workspace(arm, workspace)
+        configure_workspace(arm, workspace, settings.tier_models)
         timing_log = log_dir / "adr_calls.log"
         request = AgentRequest(
             workdir=workspace,
@@ -279,6 +291,7 @@ def run_one(
                 result.adr_decision_ms = metrics.decision_ms
                 result.unchecked = metrics.unchecked
                 result.adr_cost_usd = metrics.cost_usd
+                result.model_calls = metrics.model_calls
 
         _git(workspace, "add", "-A")
         (run_dir / "agent.diff").write_text(_git(workspace, "diff", "--cached", "HEAD"))
@@ -287,6 +300,13 @@ def run_one(
             result.oracle_passed = oracle.passed
             result.oracle_exit_code = oracle.exit_code
             (run_dir / "oracle.txt").write_text(oracle.output)
+            if arm.uses_adr and paths.db_path(workspace).exists():
+                # Ground truth for calibration: the hidden tests label outcome claims.
+                store = RecordStore(paths.db_path(workspace))
+                try:
+                    label_outcomes_from_oracle(store, run_id, oracle.passed)
+                finally:
+                    store.close()
 
         adr_dir = paths.adr_dir(workspace)
         if adr_dir.is_dir():

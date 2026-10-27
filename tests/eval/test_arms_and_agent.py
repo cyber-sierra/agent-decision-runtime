@@ -171,3 +171,26 @@ def test_stream_parsing_and_auth_markers() -> None:
     }
     assert looks_like_auth_failure("Invalid API key · Please run /login")
     assert not looks_like_auth_failure("All tests pass.")
+
+
+def test_tier_arms_copy_their_models_into_the_workspace(tmp_path: Path) -> None:
+    from adr.eval.arms import check_tier_models
+
+    models = cfg.Config(
+        decision=cfg.DecisionRole(backend="llm_fallback", model="anthropic:claude-haiku-5-5"),
+        judge=cfg.ModelRole(model="openai:gpt-6"),
+        cost_cap_usd=1.0,
+    )
+    configure_workspace(ARMS["gate+t2"], tmp_path, models)
+    written = cfg.read_file(tmp_path)
+    assert written.intervention == {"claude_code": "gate"}
+    assert written.decision == models.decision and written.judge is None
+    assert written.cost_cap_usd == 1.0
+    configure_workspace(ARMS["advise+t2t3"], tmp_path, models)
+    assert cfg.read_file(tmp_path).judge == models.judge
+    configure_workspace(ARMS["gate"], tmp_path, models)
+    assert cfg.read_file(tmp_path).decision is None  # the plain gate: no model tier
+
+    check_tier_models([ARMS["gate+t2t3"]], models)
+    with pytest.raises(ValueError, match="needs a judge model"):
+        check_tier_models([ARMS["gate+t2t3"]], cfg.Config(decision=models.decision))

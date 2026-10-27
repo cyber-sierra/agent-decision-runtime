@@ -91,3 +91,69 @@ def test_models_bench_needs_recorded_packets_and_a_tier(
     _prepare(tmp_path, 1)
     assert main(["models", "bench", "--project", str(tmp_path)]) == 1
     assert "no model tier is configured" in capsys.readouterr().err
+
+
+def test_setup_writes_every_role_and_warns_on_a_same_family_judge(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from adr import config as cfg
+
+    rc = main(
+        [
+            "setup",
+            "--project",
+            str(tmp_path),
+            "--judge-model",
+            "anthropic:claude-opus-5-5",
+            "--decision-backend",
+            "openai_decisions",
+            "--decision-model",
+            "gpt-6-luna",
+            "--level",
+            "gate",
+        ]
+    )
+    assert rc == 0
+    assert "same model family" in capsys.readouterr().err
+    config = cfg.read_file(tmp_path)
+    assert config.judge is not None and config.judge.model == "anthropic:claude-opus-5-5"
+    assert config.decision is not None and config.decision.backend == "openai_decisions"
+
+    assert (
+        main(
+            [
+                "setup",
+                "--project",
+                str(tmp_path),
+                "--decision-backend",
+                "jev",
+                "--decision-model",
+                "jev",
+            ]
+        )
+        == 1
+    )
+    assert "jev needs an endpoint" in capsys.readouterr().err
+
+
+def test_setup_test_call_failing_saves_nothing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from adr import config as cfg
+
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    rc = main(
+        [
+            "setup",
+            "--project",
+            str(tmp_path),
+            "--test",
+            "--decision-backend",
+            "openai_decisions",
+            "--decision-model",
+            "gpt-6-luna",
+        ]
+    )
+    out = capsys.readouterr()
+    assert rc == 1 and "decision: FAILED: OPENAI_API_KEY is not set" in out.out
+    assert "not saved" in out.err and cfg.read_file(tmp_path).decision is None
