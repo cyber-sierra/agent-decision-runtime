@@ -147,12 +147,12 @@ def classify_command(command: str, gate: GatePolicy, _depth: int = 0) -> Classif
         return Classification(cls, cls != "external", "could not be parsed", subject)
     in_adr_dir = False  # after `cd .adr`, a relative write lands in ADR's state
     for argv, targets in segments:
-        cls = _classify_simple(argv, targets, gate, _depth)
+        judged = _classify_simple(argv, targets, gate, _depth)
         if argv[:1] in (["cd"], ["pushd"]):
             in_adr_dir = len(argv) > 1 and touches_adr_state(argv[1])
-        elif in_adr_dir and cls.side_effect_class != "read_only" and not cls.protected:
-            cls = _protected("changes ADR's own config or record", " ".join(argv))
-        found.append(cls)
+        elif in_adr_dir and judged.side_effect_class != "read_only" and not judged.protected:
+            judged = _protected("changes ADR's own config or record", " ".join(argv))
+        found.append(judged)
     worst = _worst(found, Classification("read_only", True, "only reads", subject))
     return Classification(
         worst.side_effect_class, worst.reversible, worst.why, subject, worst.protected
