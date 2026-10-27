@@ -88,6 +88,9 @@ def _clip(text: str, limit: int = 120) -> str:
     return text if len(text) <= limit else text[: limit - 1] + "…"
 
 
+MAX_RUNS = 64  # runs kept in memory
+
+
 @dataclass
 class _RunContext:
     """What the runtime knows about one run beyond its RunState."""
@@ -176,7 +179,11 @@ class Runtime:
 
     def _run_for(self, event: DecisionEvent) -> RunState:
         run = self._runs.get(event.run_id)
+        if run is not None:
+            # Most recently used last, so the oldest run is evicted first.
+            self._runs[event.run_id] = self._runs.pop(event.run_id)
         if run is None:
+            self._evict()
             run = RunState(
                 run_id=event.run_id,
                 harness=event.harness,
@@ -190,6 +197,20 @@ class Runtime:
             self._contexts[event.run_id] = _RunContext()
             self.store.ensure_run(run)
         return run
+
+    def _evict(self) -> None:
+        """Keep at most MAX_RUNS runs in memory; the daemon lives for days.
+        shortcut: an evicted run that sends another event starts with a fresh
+        ledger and claims (its record stays); raise MAX_RUNS if that shows up."""
+        while len(self._runs) >= MAX_RUNS:
+            oldest = next(iter(self._runs))
+            lock = self._run_locks.get(oldest)
+            if lock is not None and lock.locked():
+                return  # in use right now; try again on the next new run
+            # The run's lock stays: another thread may be about to take it, and a
+            # new lock for the same run would let two events in at once.
+            self._runs.pop(oldest)
+            self._contexts.pop(oldest, None)
 
     def _store_output(self, event: DecisionEvent) -> DecisionEvent:
         """Move raw tool output into the artifact store, keeping only its hash."""
@@ -640,6 +661,12 @@ class Runtime:
         if status_line is not None:
             verdict = verdict.model_copy(update={"user_status": status_line})
         self.store.record_verdict(event, verdict, hits)
+        if event.checkpoint == "pre_completion" and verdict.decision != "block":
+            # The agent stopped. A session that carries on updates this at its next stop.
+            note = "; some model cost unknown" if run.cost_unknown else ""
+            self.store.finish_run(
+                run.run_id, f"stopped ({verdict.decision}){note}", run.cost_spent_usd
+            )
         return verdict
 
     __call__ = handle

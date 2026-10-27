@@ -137,3 +137,31 @@ def test_record_check(tmp_path: Path) -> None:
         0.01,
     )
     assert "sk-ant" not in row["result"]  # redacted before write
+
+
+def test_many_processes_opening_a_new_record_at_once(tmp_path: Path) -> None:
+    """Every opener used to read the version outside a transaction, so two of them
+    could both try to create the tables (audit finding 16)."""
+    import subprocess
+    import sys
+
+    code = (
+        "import sys, time\n"
+        "from adr.record.store import RecordStore\n"
+        "time.sleep(max(0, float(sys.argv[2]) - time.time()))\n"
+        "RecordStore(sys.argv[1]).close()\n"
+    )
+    for attempt in range(3):
+        db = tmp_path / f"r{attempt}.sqlite"
+        start = f"{__import__('time').time() + 1.0}"
+        procs = [
+            subprocess.Popen([sys.executable, "-c", code, str(db), start], stderr=subprocess.PIPE)
+            for _ in range(8)
+        ]
+        errors = [p.communicate()[1].decode() for p in procs if p.wait() != 0]
+        assert errors == [], errors[0]
+        store = RecordStore(db)
+        assert store.schema_version == len(
+            __import__("adr.record.store", fromlist=["x"]).MIGRATIONS
+        )
+        store.close()

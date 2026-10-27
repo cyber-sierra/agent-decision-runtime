@@ -6,6 +6,8 @@ import time
 from pathlib import Path
 from typing import Any
 
+import pytest
+
 from adr.core.events import ActionResult, Capability, DecisionEvent
 from adr.core.session import RunState
 from adr.core.verdict import Verdict
@@ -191,3 +193,18 @@ def test_different_runs_are_not_serialized(runtime: Runtime) -> None:
         v["run_id"]
         for v in runtime.store.verdicts_for_run("a") + runtime.store.verdicts_for_run("b")
     } == {"a", "b"}
+
+
+def test_the_daemon_keeps_a_bounded_number_of_runs(
+    runtime: Runtime, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Every session's state stayed in memory for the daemon's life (audit finding 18)."""
+    import adr.runtime as rt_module
+
+    monkeypatch.setattr(rt_module, "MAX_RUNS", 3)
+    for i in range(5):
+        runtime.handle(_event(run_id=f"r{i}"))
+    assert list(runtime._runs) == ["r2", "r3", "r4"]
+    runtime.handle(_event(run_id="r2"))  # touching a run keeps it
+    runtime.handle(_event(run_id="r5"))
+    assert list(runtime._runs) == ["r4", "r2", "r5"]

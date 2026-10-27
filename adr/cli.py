@@ -647,6 +647,35 @@ def _test_models(project: Path, config: Any) -> int:
     return 1 if failed else 0
 
 
+def cmd_prune(args: argparse.Namespace) -> int:
+    """Delete runs older than N days from the record, and the artifacts nothing
+    points at any more. Runs with labels are kept."""
+    from datetime import UTC, datetime, timedelta
+
+    from adr.record.artifacts import ArtifactStore
+    from adr.record.store import RecordStore
+
+    if args.older_than < 1:
+        print("adr prune: --older-than must be at least 1 day", file=sys.stderr)
+        return 2
+    project = _project_from(args.project, {}).resolve()
+    db = paths.db_path(project)
+    if not db.exists():
+        print(f"adr: no decision record at {db}", file=sys.stderr)
+        return 1
+    cutoff = datetime.now(UTC) - timedelta(days=args.older_than)
+    store = RecordStore(db)
+    try:
+        runs = store.prune_runs(cutoff.isoformat())
+        keep = store.referenced_hashes()
+        store.vacuum()
+    finally:
+        store.close()
+    files = ArtifactStore(paths.artifacts_dir(project)).prune(keep, cutoff.timestamp())
+    print(f"Deleted {len(runs)} runs and {files} artifacts older than {args.older_than} days.")
+    return 0
+
+
 def cmd_eval(args: argparse.Namespace) -> int:
     from adr.eval import summary as eval_summary
     from adr.eval.runner import load_results
@@ -848,6 +877,11 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--limit", type=int, default=50, help="recorded claims to replay")
     with_project(p, default=None)
     p.set_defaults(func=cmd_models)
+
+    p = sub.add_parser("prune", help="delete old runs and unused artifacts from the record")
+    p.add_argument("--older-than", type=int, required=True, help="days; runs with labels stay")
+    with_project(p, default=None)
+    p.set_defaults(func=cmd_prune)
 
     p = sub.add_parser("eval", help="run benchmark tasks with ADR off, at advise and at gate")
     p.add_argument("--suite", default="coding", help="suite under adr/eval/tasks, or a path")

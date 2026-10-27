@@ -375,3 +375,14 @@ def test_settlements_are_recorded_as_checks_once(runtime: Runtime) -> None:
     s.bash("pytest -q", "48 passed in 1.0s", 0)
     latest = {c["claim_id"]: c for c in runtime.store.checks_for_run("s1")[len(first) :]}
     assert latest["s1/existing_tests_still_pass"]["result"].startswith("supported: ")
+
+
+def test_an_allowed_stop_records_the_outcome(runtime: Runtime) -> None:
+    """Reports said "Outcome: in progress" for every run: nothing called
+    finish_run (audit finding 15)."""
+    s = Session(runtime)
+    assert s.stop("Done.").decision == "block"
+    assert runtime.store.get_run("s1")["outcome"] is None  # blocked: not finished
+    for step in read_trajectory(TRAJ / "bugfix_reproduced_then_passes.jsonl"):
+        s.send(step)
+    assert runtime.store.get_run("s1")["outcome"] == "stopped (allow)"
