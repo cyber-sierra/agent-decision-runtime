@@ -9,6 +9,7 @@ in the record with every verdict, like the decomposer's.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from typing import cast
 
 from adr.verify.decision_models.base import Choice
 from adr.verify.evidence import Packet
@@ -81,7 +82,7 @@ class Judge:
             )
             choice = "uncertain"
         return JudgeVerdict(
-            choice,
+            cast(Choice, choice),
             float(p),
             reason,
             cited,

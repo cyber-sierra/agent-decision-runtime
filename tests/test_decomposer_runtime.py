@@ -108,8 +108,14 @@ def _statuses(rt: Runtime) -> dict[str, str]:
     return {
         c["claim_id"].split("/", 1)[1]: c["status"]
         for c in rt.store.latest_claims("s")
-        if "/agent/" not in c["claim_id"]
+        if "/agent/" not in c["claim_id"] and not _optional_policy_claim(c)
     }
+
+
+def _optional_policy_claim(row: dict[str, Any]) -> bool:
+    """The policy's advisory evidence-validity claims, settled only by model tiers."""
+    claim = json.loads(row["claim_json"])
+    return bool(claim["source"] == "policy" and not claim["required"])
 
 
 def test_decomposer_claim_blocks_until_it_holds(runtime: Runtime, tmp_path: Path) -> None:

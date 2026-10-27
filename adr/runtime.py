@@ -40,8 +40,10 @@ from adr.record.artifacts import ArtifactStore
 from adr.record.store import RecordStore
 from adr.verify import router
 from adr.verify.catalog import CheckContext
+from adr.verify.decision_models import DecisionModel
 from adr.verify.deterministic.ledger import Ledger
 from adr.verify.gateway import StructuredModel
+from adr.verify.judge import Judge
 
 # The shipped default (design: advise everywhere; gate and ask-human are opt-in).
 DEFAULT_LEVEL: Capability = "advise"
@@ -99,6 +101,7 @@ class _RunContext:
     # that finds nothing new adds no row.
     checked: dict[str, str] = field(default_factory=dict)
     last_user_status: str | None = None
+    request: str | None = None  # the task request, for model tiers' evidence packets
 
 
 class Runtime:
@@ -111,11 +114,22 @@ class Runtime:
         decomposer_model: StructuredModel | None = None,
         cost_cap_usd: float | None = None,
         config_hash: str | None = None,
+        decision_model: DecisionModel | None = None,
+        judge: Judge | None = None,
+        calibrate: router.Calibrate | None = None,
     ) -> None:
         self.store = store
         self.artifacts = artifacts
         self.policy = policy or load_policy()
-        self.configure(user_levels, decomposer_model, cost_cap_usd, config_hash)
+        self.configure(
+            user_levels,
+            decomposer_model,
+            cost_cap_usd,
+            config_hash,
+            decision_model,
+            judge,
+            calibrate,
+        )
         self._runs: dict[str, RunState] = {}
         self._contexts: dict[str, _RunContext] = {}
         # The daemon handles events in a thread pool. Events of one run share its
@@ -130,11 +144,18 @@ class Runtime:
         decomposer_model: StructuredModel | None = None,
         cost_cap_usd: float | None = None,
         config_hash: str | None = None,
+        decision_model: DecisionModel | None = None,
+        judge: Judge | None = None,
+        calibrate: router.Calibrate | None = None,
     ) -> None:
         """Apply the user's config. Called again when it changes: a higher level
         applies to running runs from their next event; a lower level, the
-        decomposer and the cost cap apply to runs that start afterwards."""
+        decomposer and the cost cap apply to runs that start afterwards. The
+        model tiers apply from the next settlement."""
         self._user_levels = dict(user_levels or {})
+        self.decision_model = decision_model
+        self.judge = judge
+        self.calibrate = calibrate
         self._cost_cap_usd = cost_cap_usd
         self._config_hash = config_hash
         limits = self.policy.policy.decomposer
@@ -199,7 +220,8 @@ class Runtime:
             ctx.graph.add(claim)
             ctx.templates[claim.id] = templates[claim.id.rsplit("/", 1)[1]]
             self.store.record_claim(claim)
-        if self.decomposer is not None and task is not None:
+        ctx.request = task.request if task is not None else None
+        if self.decomposer is not None and task is not None and not run.budget_exhausted:
             self._decompose(event, run, ctx, task.request, [t.text for t in templates.values()])
 
     def _decompose(
@@ -220,7 +242,8 @@ class Runtime:
             ctx.graph.add(claim)
             ctx.templates[claim.id] = result.templates[claim.id]
             self.store.record_claim(claim)
-        run.cost_spent_usd += result.cost_usd or 0.0
+        # A call that failed reports no cost; only a priced-out success is "unknown".
+        run.spend(result.cost_usd if result.fallback_reason is None else result.cost_usd or 0.0)
         outcome = (
             f"fallback: {result.fallback_reason}"
             if result.fallback_reason
@@ -253,19 +276,50 @@ class Runtime:
             workdir=ctx.workdir,
             agent_message=event.agent_message,
             store_artifact=store_artifact,
+            read_artifact=self.artifacts.get_text,
+            request=ctx.request,
+        )
+        run = self._runs[event.run_id]
+        tiers = router.ModelTiers(
+            decision=self.decision_model,
+            judge=self.judge,
+            thresholds={
+                kind: (t.supported, t.refuted)
+                for kind, t in self.policy.policy.router.thresholds.items()
+            },
+            calibrate=self.calibrate,
+            budget_allows=lambda: not run.budget_exhausted,
+            spend=run.spend,
         )
         settlements = {}
         for claim in ctx.graph.leaves():
             if not claim.check_plan:
                 continue
             started = time.perf_counter()
-            s = router.settle(claim, check_ctx, ledger_only=ledger_only)
+            s = router.settle(claim, check_ctx, ledger_only=ledger_only, tiers=tiers)
             latency_ms = round((time.perf_counter() - started) * 1000)
             settlements[claim.id] = s
+            for call in s.model_calls:
+                self.store.record_check(
+                    run_id=event.run_id,
+                    claim_id=claim.id,
+                    tier=call.tier,
+                    method=call.verifier.method,
+                    model=call.verifier.model,
+                    model_version=call.verifier.version,
+                    latency_ms=call.latency_ms,
+                    cost_usd=call.cost_usd or 0.0,
+                    result=f"{call.status}: {_clip(call.reason, 300)}",
+                    score=call.score,
+                    evidence_hash=call.packet_hash,
+                )
             if s.verifier.method == "none":  # every check was skipped; keep the status
                 continue
-            self._record_settlement(event.run_id, ctx, claim.id, s, latency_ms)
-            for changed in ctx.graph.settle(claim.id, s.status, s.evidence, s.verifier):
+            if not s.model_calls:
+                self._record_settlement(event.run_id, ctx, claim.id, s, latency_ms)
+            for changed in ctx.graph.settle(
+                claim.id, s.status, s.evidence, s.verifier, s.confidence
+            ):
                 self.store.record_claim(changed)
         return settlements
 

@@ -21,7 +21,7 @@ def _claims(rt: Runtime, run_id: str) -> dict[str, str]:
     return {
         c["claim_id"].split("/", 1)[1]: c["status"]
         for c in rt.store.latest_claims(run_id)
-        if "/agent/" not in c["claim_id"]
+        if "/agent/" not in c["claim_id"] and json.loads(c["claim_json"])["required"]
     }
 
 

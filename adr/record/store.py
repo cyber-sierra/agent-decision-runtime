@@ -117,6 +117,23 @@ MIGRATIONS: tuple[str, ...] = (
     """
     ALTER TABLE runs ADD COLUMN cost_cap_usd REAL;
     """,
+    # M2: a model verdict's raw score and the hash of the evidence packet it read,
+    # so the verdict can be reproduced; and labels, the ground truth calibration
+    # fits against.
+    """
+    ALTER TABLE checks ADD COLUMN score REAL;
+    ALTER TABLE checks ADD COLUMN evidence_hash TEXT;
+    CREATE TABLE labels (
+        label_id TEXT PRIMARY KEY,
+        claim_id TEXT NOT NULL,
+        run_id TEXT NOT NULL,
+        label TEXT NOT NULL,
+        source TEXT NOT NULL,
+        labeller TEXT NOT NULL,
+        created_at TEXT NOT NULL
+    );
+    CREATE INDEX labels_claim ON labels (claim_id);
+    """,
 )
 
 
@@ -253,11 +270,14 @@ class RecordStore:
         model_version: str | None = None,
         latency_ms: int | None = None,
         cost_usd: float = 0.0,
+        score: float | None = None,
+        evidence_hash: str | None = None,
     ) -> str:
         check_id = uuid.uuid4().hex
         self._exec(
             "INSERT INTO checks (check_id, run_id, claim_id, tier, method, model, model_version,"
-            " latency_ms, cost_usd, result, recorded_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            " latency_ms, cost_usd, result, recorded_at, score, evidence_hash)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (
                 check_id,
                 run_id,
@@ -270,6 +290,8 @@ class RecordStore:
                 cost_usd,
                 self._redact(result),
                 _now(),
+                score,
+                evidence_hash,
             ),
         )
         return check_id

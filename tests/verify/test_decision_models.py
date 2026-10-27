@@ -50,8 +50,18 @@ def test_llm_fallback() -> None:
 
 def test_judge_must_cite_its_evidence() -> None:
     fake = FakeModel(
-        {"choice": "supported", "probability": 0.9, "reason": "It asserts completed.", "evidence_hashes": ["h1"]},
-        {"choice": "supported", "probability": 0.9, "reason": "Looks right.", "evidence_hashes": []},
+        {
+            "choice": "supported",
+            "probability": 0.9,
+            "reason": "It asserts completed.",
+            "evidence_hashes": ["h1"],
+        },
+        {
+            "choice": "supported",
+            "probability": 0.9,
+            "reason": "Looks right.",
+            "evidence_hashes": [],
+        },
         {"choice": "refuted", "probability": 0.1, "reason": "x", "evidence_hashes": ["nope"]},
     )
     judge = Judge(fake)
@@ -112,7 +122,11 @@ def test_openai_decisions_contract(stub: str, monkeypatch: pytest.MonkeyPatch) -
     sent = _Stub.seen[0]
     assert sent["path"] == "/v1/decisions"
     assert sent["questions"] == [
-        {"type": "predicate", "name": "claim_holds", "instructions": sent["questions"][0]["instructions"]}
+        {
+            "type": "predicate",
+            "name": "claim_holds",
+            "instructions": sent["questions"][0]["instructions"],
+        }
     ]
     _Stub.reply = {"answers": [{"type": "refusal", "name": "claim_holds"}]}
     with pytest.raises(ModelError, match="refused"):
@@ -137,7 +151,9 @@ def test_build_and_cache(tmp_path: Path) -> None:
     reason="live Jev test: set ADR_JEV_TOKEN and ADR_JEV_ENDPOINT",
 )
 def test_jev_live() -> None:
-    d = JevDecisions(os.environ.get("ADR_JEV_MODEL", "jev-1.13"), os.environ["ADR_JEV_ENDPOINT"]).decide(PACKET, 10)
+    d = JevDecisions(
+        os.environ.get("ADR_JEV_MODEL", "jev-1.13"), os.environ["ADR_JEV_ENDPOINT"]
+    ).decide(PACKET, 10)
     assert 0 <= d.score <= 1
 
 

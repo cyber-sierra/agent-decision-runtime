@@ -4,7 +4,7 @@
 |---|---|
 | Harness | replay (adapter 0.0.1) |
 | Effective capability | observe |
-| Policy version | `6@<hash>` |
+| Policy version | `7@<hash>` |
 | Started | <time> |
 | Outcome | in progress |
 | Cost | $0.0000 (no cap) |
@@ -18,6 +18,12 @@
 |---|---|---|---|---|---|
 | The original failure no longer happens. | outcome | high | **supported** | ledger: reproduced_then_passes (det-2) | supports `8bbb5c280aea`, supports `ca34702726bf` |
 | Existing behavior still works. | preserved_behavior | medium | **supported** | ledger: suite_passes_after_change (det-2) | supports `ca34702726bf` |
+
+## Optional claims (1)
+
+| Claim | Kind | Risk | Status | Settled by | Evidence |
+|---|---|---|---|---|---|
+| The test used as proof exercises the reported failure, not just a nearby behavior. | evidence_validity | high | **open** | – | – |
 
 ## Agent claims (5)
 

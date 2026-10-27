@@ -45,8 +45,15 @@ class JevDecisions:
     """Jev through a System One endpoint: POST <endpoint>/v1/systemone with the
     packet as ``state`` and one ``noul`` (yes/no) question."""
 
-    def __init__(self, model: str, endpoint: str, api_key_env: str = "ADR_JEV_TOKEN", abstain: float = 0.1) -> None:
-        self.model, self.endpoint, self.api_key_env, self.abstain = model, endpoint.rstrip("/"), api_key_env, abstain
+    def __init__(
+        self, model: str, endpoint: str, api_key_env: str = "ADR_JEV_TOKEN", abstain: float = 0.1
+    ) -> None:
+        self.model, self.endpoint, self.api_key_env, self.abstain = (
+            model,
+            endpoint.rstrip("/"),
+            api_key_env,
+            abstain,
+        )
         self.name = f"jev:{model}"
 
     def decide(self, packet: Packet, timeout_s: float) -> Decision:
@@ -59,7 +66,7 @@ class JevDecisions:
                     "instructions": instructions(packet),
                     "criteria": {
                         "true": "The evidence shows the claim holds.",
-                        "false": "The evidence shows the claim does not hold, or doesn't show it holds.",
+                        "false": "The evidence shows it does not hold, or does not show it holds.",
                     },
                 }
             },
@@ -72,7 +79,13 @@ class JevDecisions:
             raise ModelError("refused")
         p = _probability(answer.get("noul"))
         served = str(reply.get("model") or self.model)
-        return Decision(choice_from(p, self.abstain), p, latency_ms, _cost(served, reply.get("usage") or {}), served)
+        return Decision(
+            choice_from(p, self.abstain),
+            p,
+            latency_ms,
+            _cost(served, reply.get("usage") or {}),
+            served,
+        )
 
 
 class OpenAIDecisions:
@@ -86,21 +99,36 @@ class OpenAIDecisions:
         api_key_env: str = "OPENAI_API_KEY",
         abstain: float = 0.1,
     ) -> None:
-        self.model, self.endpoint, self.api_key_env, self.abstain = model, endpoint.rstrip("/"), api_key_env, abstain
+        self.model, self.endpoint, self.api_key_env, self.abstain = (
+            model,
+            endpoint.rstrip("/"),
+            api_key_env,
+            abstain,
+        )
         self.name = f"openai_decisions:{model}"
 
     def decide(self, packet: Packet, timeout_s: float) -> Decision:
         body = {
             "model": self.model,
             "input": packet.to_json(),
-            "questions": [{"type": "predicate", "name": QUESTION, "instructions": instructions(packet)}],
+            "questions": [
+                {"type": "predicate", "name": QUESTION, "instructions": instructions(packet)}
+            ],
         }
         start = time.monotonic()
         reply = post_json(f"{self.endpoint}/v1/decisions", body, _key(self.api_key_env), timeout_s)
         latency_ms = int((time.monotonic() - start) * 1000)
-        answer = next((a for a in reply.get("answers") or [] if a.get("name") == QUESTION), {})
+        answer: dict[str, Any] = next(
+            (a for a in reply.get("answers") or [] if a.get("name") == QUESTION), {}
+        )
         if answer.get("type") == "refusal":
             raise ModelError("refused")
         p = _probability(answer.get("probability"))
         served = str(reply.get("model") or self.model)
-        return Decision(choice_from(p, self.abstain), p, latency_ms, _cost(served, reply.get("usage") or {}), served)
+        return Decision(
+            choice_from(p, self.abstain),
+            p,
+            latency_ms,
+            _cost(served, reply.get("usage") or {}),
+            served,
+        )

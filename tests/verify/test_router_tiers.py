@@ -1,0 +1,134 @@
+"""The router's model tiers: T2 then T3, advise-only until calibrated, budget-bound."""
+
+from __future__ import annotations
+
+from adr.core.claims import Claim
+from adr.core.verdict import CheckSpec
+from adr.verify import router
+from adr.verify.catalog import CheckContext
+from adr.verify.decision_models.llm_fallback import LLMFallback
+from adr.verify.deterministic.ledger import Ledger
+from adr.verify.gateway import FakeModel, ModelError
+from adr.verify.judge import Judge
+
+Q = {"question": "Does the test exercise completion?", "evidence": ["request"]}
+
+
+def _claim(*kinds: str) -> Claim:
+    return Claim(
+        id="c",
+        run_id="r",
+        text="The test exercises completion",
+        kind="evidence_validity",
+        source="policy",
+        required=False,
+        risk="high",
+        template_key="k",
+        check_plan=[CheckSpec(kind=k, params=Q, description="") for k in kinds],
+    )
+
+
+def _ctx() -> CheckContext:
+    stored: list[str] = []
+    return CheckContext(
+        Ledger(),
+        request="Fix uploads",
+        store_artifact=lambda t: stored.append(t) or f"p{len(stored)}",
+    )
+
+
+def _judge(p: float, choice: str = "supported") -> Judge:
+    return Judge(
+        FakeModel({"choice": choice, "probability": p, "reason": "r", "evidence_hashes": ["*"]})
+    )
+
+
+def _tiers(**kw: object) -> router.ModelTiers:
+    return router.ModelTiers(**kw)  # type: ignore[arg-type]
+
+
+def test_uncalibrated_tiers_only_advise() -> None:
+    tiers = _tiers(decision=LLMFallback(FakeModel({"probability": 0.97})))
+    s = router.settle(_claim("decide"), _ctx(), tiers=tiers)
+    assert s.status == "uncertain" and "advice only" in s.reason
+    assert s.confidence == 0.97
+    [call] = s.model_calls
+    assert (call.tier, call.score, call.packet_hash) == ("T2", 0.97, "p1")
+
+
+def test_calibrated_tier_settles_and_stops_the_climb() -> None:
+    judge_model = FakeModel()  # no answers: it must not be called
+    tiers = _tiers(
+        decision=LLMFallback(FakeModel({"probability": 0.99})),
+        judge=Judge(judge_model),
+        thresholds={"evidence_validity": (0.95, 0.8)},
+        calibrate=lambda model, version, kind, raw: raw,
+    )
+    s = router.settle(_claim("decide", "judge"), _ctx(), tiers=tiers)
+    assert s.status == "supported" and s.verifier.method == "decision_model"
+    assert judge_model.calls == []
+
+
+def test_uncertain_t2_escalates_to_t3() -> None:
+    def judge_answer(system: str, prompt: str, schema: dict) -> dict:
+        import json
+        import re
+
+        packet = json.loads(prompt.split("Evidence packet (JSON):\n", 1)[1])
+        cited = [i["hash"] for i in packet["items"]]
+        assert re.search("Does the test", prompt)
+        return {
+            "choice": "refuted",
+            "probability": 0.05,
+            "reason": "Only checks 202.",
+            "evidence_hashes": cited,
+        }
+
+    tiers = _tiers(
+        decision=LLMFallback(FakeModel({"probability": 0.5})),
+        judge=Judge(FakeModel(judge_answer)),
+        thresholds={"evidence_validity": (0.95, 0.8)},
+        calibrate=lambda model, version, kind, raw: raw,
+    )
+    s = router.settle(_claim("decide", "judge"), _ctx(), tiers=tiers)
+    assert s.status == "refuted" and "Only checks 202" in s.reason
+    assert [c.tier for c in s.model_calls] == ["T2", "T3"]
+
+
+def test_no_threshold_for_the_kind_stays_uncertain() -> None:
+    tiers = _tiers(
+        decision=LLMFallback(FakeModel({"probability": 0.99})),
+        calibrate=lambda model, version, kind, raw: raw,
+    )
+    s = router.settle(_claim("decide"), _ctx(), tiers=tiers)
+    assert s.status == "uncertain" and "Below the threshold" in s.reason
+
+
+def test_budget_and_missing_models_skip_the_call() -> None:
+    model = FakeModel()
+    spent: list[float | None] = []
+    tiers = _tiers(decision=LLMFallback(model), budget_allows=lambda: False, spend=spent.append)
+    s = router.settle(_claim("decide", "judge"), _ctx(), tiers=tiers)
+    assert s.status == "open" and model.calls == [] and spent == []
+    assert router.settle(_claim("decide"), _ctx()).status == "open"  # no tiers at all
+
+
+def test_ledger_only_never_calls_a_model() -> None:
+    model = FakeModel()
+    tiers = _tiers(decision=LLMFallback(model))
+    assert router.settle(_claim("decide"), _ctx(), ledger_only=True, tiers=tiers).status == "open"
+    assert model.calls == []
+
+
+def test_a_failing_model_is_uncertain_and_recorded() -> None:
+    tiers = _tiers(decision=LLMFallback(FakeModel(ModelError("timeout"))))
+    s = router.settle(_claim("decide"), _ctx(), tiers=tiers)
+    assert s.status == "uncertain" and "T2 failed: timeout" in s.reason
+    assert s.model_calls[0].score is None
+
+
+def test_spend_is_reported() -> None:
+    spent: list[float | None] = []
+    tiers = _tiers(decision=LLMFallback(FakeModel({"probability": 0.6})), spend=spent.append)
+    router.settle(_claim("decide"), _ctx(), tiers=tiers)
+    assert spent == [0.0]
