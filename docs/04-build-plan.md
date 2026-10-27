@@ -246,6 +246,24 @@ Steps are ordered so the milestone can stop early with something useful: 2.1–2
 | 2.8 Setup | Every role, the decision backend, `--test` latency calls | – |
 | 2.9 Eval | Tier arms, oracle labels, model spend and calls in the summary | The paired development-set run, which needs the public tasks from 5.1 |
 
+**Calibration budget (decided 2026-10-27).**
+- **Spend:** $100 in total, all on model calls and agent runs.
+- **Agent models:** a mix of Haiku 5 and Sonnet 5.5. Weaker agents fail more often, which gives the tiers real evidence-validity failures to learn from.
+- **T2 decision model:** the LLM fallback on Haiku.
+- **T3 judge:** an OpenAI model, so it isn't from the agent's family.
+- **Labellers:** decided later.
+
+$100 makes the tiers run live and measured, and yields a pilot set of claims. It can't reach the 0.95 bar: that needs about 250 labelled evidence-validity claims, or about 73 correct "supported" verdicts held apart. So the tiers stay advise-only after it, and the bar needs a second budget and labellers.
+
+| Phase | What | Runs | Spend cap |
+|---|---|---|---|
+| A | Live pilot: our 4 tasks with `gate+t2t3`, on Haiku and Sonnet, 3 seeds. Measures real T2/T3 latency and cost (`adr models bench`), writes `docs/07-model-measurements.md`, and sets default budgets | about 24 | $10 |
+| B | Judge check: about 300 AgentRewardBench questions through `adr calibrate --arb --limit 300`. ECE and precision for the judge on web-task outcomes | none | $15 |
+| C | First development-set runs on SWE-bench Pro tasks (needs 5.0 and 5.1), Haiku and Sonnet, `gate+t2t3`. Stops at the cap: about 50–80 runs and as many claims to label | about 50–80 | $70 |
+| | Margin | | $5 |
+
+Each phase runs with `--max-budget-usd` per run and a per-run `cost_cap_usd`, and stops at its cap. Phase A's measured costs replace the per-run estimates for B and C. The model tiers need `ANTHROPIC_API_KEY` (T2 on Haiku) and `OPENAI_API_KEY` (the judge) set in the environment; agent runs use the Claude Code login.
+
 **M2 exit gate:** in a live Claude Code session, an evidence-validity claim is settled by T2 or T3 with a calibrated score, and the async-upload run is blocked because its test checks acceptance, not completion. For each claim kind with a model tier, precision on supported is at least 0.95 on held-apart labels with its interval reported, or that tier ships off for that kind. Measured latencies and default budgets are documented. The held-out manifest is frozen. The paired development-set run shows whether the model tiers add success over the learned deterministic gate; if they don't beyond the interval, they ship off by default (the design's kill criterion).
 
 **Can run in parallel.** 2.1 with 2.2, and the labels table from 2.6. Then 2.3 (fallback first) with 2.4. 2.5 needs both. Jev's backend waits only on access, and the rest doesn't wait for it.
