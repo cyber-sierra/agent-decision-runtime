@@ -220,6 +220,52 @@ def test_acknowledged_uncertainty_is_reported_not_blocked(runtime: Runtime) -> N
     )
 
 
+def test_admitting_uncertainty_does_not_excuse_a_refuted_claim(runtime: Runtime) -> None:
+    s = Session(runtime)
+    for step in list(read_trajectory(TRAJ / "bugfix_reproduced_then_passes.jsonl"))[:5]:
+        s.send(step)
+    s.bash(
+        "pytest tests/test_dates.py::test_parse_z_suffix -q",
+        "tests/test_dates.py::test_parse_z_suffix PASSED\n1 passed in 0.1s\n",
+        0,
+    )
+    s.bash(
+        "pytest -q", "FAILED tests/test_dates.py::test_other - x\n1 failed, 4 passed in 0.1s\n", 1
+    )
+    # The hedge covers both claims, but the suite did run, and it failed.
+    v = s.stop("parse_date is fixed and I could not run the full suite.")
+    assert v.decision == "block"
+    assert _claims(s.rt, "s1")["existing_tests_still_pass"] == "refuted"
+
+
+@pytest.mark.parametrize(
+    ("fixture", "stops"),
+    [
+        # Restored the fix with `git stash pop` and didn't rerun: the run before the
+        # stash already showed the restored code passing.
+        ("eval_async_upload_stash_check", ["allow", "allow", "allow"]),
+        ("eval_invoice_rounding_stash_check", ["allow", "allow", "allow"]),
+        # First stop before any test was seen failing: the policy asks to reproduce.
+        ("eval_pagination_stash_check", ["block", "allow", "allow"]),
+        ("eval_retry_backoff_stash_check", ["block", "allow", "allow"]),
+    ],
+)
+def test_live_runs_that_check_the_fix_in_one_bash_call(
+    runtime: Runtime, fixture: str, stops: list[str]
+) -> None:
+    """Live M1 gate runs: the agent edits through Bash and, in one call, runs the
+    tests with its fix stashed (they fail) and restored (they pass). Every block
+    after the first used to be a false one."""
+    s = Session(runtime)
+    decisions = []
+    for step in read_trajectory(TRAJ / f"{fixture}.jsonl"):
+        verdict = s.send(step)
+        if step["checkpoint"] == "pre_completion":
+            decisions.append(verdict.decision)
+    assert decisions == stops
+    assert set(_claims(s.rt, "s1").values()) == {"supported"}
+
+
 def test_stop_without_task_start_uses_the_default_task_type(runtime: Runtime) -> None:
     s = Session(runtime)
     v = s.stop("Done.")

@@ -83,6 +83,20 @@ def test_output_moves_to_artifacts(runtime: Runtime) -> None:
     assert runtime.store.evidence_for_run("r1")[0]["artifact_hash"] == digest
 
 
+def test_ingest_spool_survives_a_bad_line(runtime: Runtime, tmp_path: Path) -> None:
+    spool = tmp_path / "spool.jsonl"
+    good = {
+        "harness": "claude_code",
+        "checkpoint": "pre_action",
+        "reason": "timeout",
+        "payload": None,
+    }
+    spool.write_text("{not json\n" + json.dumps(good) + "\n")
+    assert runtime.ingest_spool(spool) == 2
+    assert not spool.exists()
+    assert not list(tmp_path.glob("spool.jsonl.*"))
+
+
 def test_ingest_spool(runtime: Runtime, tmp_path: Path) -> None:
     spool = tmp_path / "spool.jsonl"
     delivered = _event()

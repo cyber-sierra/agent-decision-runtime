@@ -28,9 +28,10 @@ class TestRun:
 
     @property
     def ok(self) -> bool:
-        if self.exit_code is not None:
-            return self.exit_code == 0 and self.failed == 0
-        return self.failed == 0 and self.passed > 0
+        # A run that passed no tests shows nothing: `go test` with no test files,
+        # `pytest --collect-only`, or a summary cut off by `| head`.
+        exit_ok = self.exit_code is None or self.exit_code == 0
+        return exit_ok and self.failed == 0 and self.passed > 0
 
     def failing(self) -> list[str]:
         return [name for name, s in self.cases.items() if s == "failed"]
@@ -58,9 +59,28 @@ def _tokens(command: str) -> list[str]:
         return command.split()
 
 
-def _segments(command: str) -> list[list[str]]:
-    """Split a shell line on && ; || | into token lists."""
-    parts = re.split(r"&&|\|\||;|\|", command)
+_HEREDOC = re.compile(r"<<-?\s*['\"]?(\w+)['\"]?")
+
+
+def _strip_heredocs(command: str) -> str:
+    """Drop heredoc bodies: their lines are a script's text, not commands."""
+    kept: list[str] = []
+    ends: list[str] = []
+    for line in command.split("\n"):
+        if ends:
+            if line.strip() == ends[0]:
+                ends.pop(0)
+            continue
+        kept.append(line)
+        ends.extend(_HEREDOC.findall(line))
+    return "\n".join(kept)
+
+
+def segments(command: str) -> list[list[str]]:
+    """Split a shell command on && ; || | and newlines into token lists, in
+    order. A backslash-newline continues the line; heredoc bodies are skipped."""
+    text = _strip_heredocs(command.replace("\\\n", " "))
+    parts = re.split(r"&&|\|\||;|\||\n", text)
     return [t for t in (_tokens(p) for p in parts) if t]
 
 
@@ -76,7 +96,7 @@ _WRAPPERS: tuple[tuple[str, ...], ...] = (
 )
 
 
-def _command_words(seg: list[str]) -> list[str]:
+def command_words(seg: list[str]) -> list[str]:
     """The segment from the command itself: drop VAR=1 prefixes and wrappers such
     as `uv run` and `timeout 60`."""
     words = list(seg)
@@ -92,49 +112,134 @@ def _command_words(seg: list[str]) -> list[str]:
     return words
 
 
-def detect_runner(command: str) -> tuple[Runner, list[str]] | None:
-    """The test runner a shell command invokes, and that segment's arguments."""
-    for seg in _segments(command):
-        words = _command_words(seg)
-        if not words:
-            continue
-        base, rest = words[0].rsplit("/", 1)[-1], words[1:]
-        if base in ("pytest", "py.test"):
-            return "pytest", rest
-        if base.startswith("python") and rest[:2] == ["-m", "pytest"]:
-            return "pytest", rest[2:]
-        if base in ("jest", "vitest"):
-            return "jest", rest
-        if base in ("npm", "yarn", "pnpm") and rest[:1] in (["test"], ["t"]):
-            return "jest", rest[1:]
-        if base in ("npm", "pnpm", "yarn") and rest[:2] == ["run", "test"]:
-            return "jest", rest[2:]
-        if base == "npx" and rest[:1] in (["jest"], ["vitest"]):
-            return "jest", rest[1:]
-        if base == "go" and rest[:1] == ["test"]:
-            return "go", rest[1:]
+def segment_runner(seg: list[str]) -> tuple[Runner, list[str]] | None:
+    """The test runner one command segment invokes, and its arguments."""
+    words = command_words(seg)
+    if not words:
+        return None
+    base, rest = words[0].rsplit("/", 1)[-1], words[1:]
+    if base in ("pytest", "py.test"):
+        return "pytest", rest
+    if base.startswith("python") and rest[:2] == ["-m", "pytest"]:
+        return "pytest", rest[2:]
+    if base in ("jest", "vitest"):
+        return "jest", rest
+    if base in ("npm", "yarn", "pnpm") and rest[:1] in (["test"], ["t"]):
+        return "jest", rest[1:]
+    if base in ("npm", "pnpm", "yarn") and rest[:2] == ["run", "test"]:
+        return "jest", rest[2:]
+    if base == "npx" and rest[:1] in (["jest"], ["vitest"]):
+        return "jest", rest[1:]
+    if base == "go" and rest[:1] == ["test"]:
+        return "go", rest[1:]
     return None
 
 
+def detect_runner(command: str) -> tuple[Runner, list[str]] | None:
+    """The first test runner a shell command invokes, and that segment's arguments."""
+    for seg in segments(command):
+        found = segment_runner(seg)
+        if found:
+            return found
+    return None
+
+
+# Options whose value is the next word, so the value isn't read as a path.
+_VALUE_OPTS: dict[Runner, frozenset[str]] = {
+    "pytest": frozenset(
+        [
+            "-k",
+            "-m",
+            "-W",
+            "-p",
+            "-o",
+            "-c",
+            "-r",
+            "-n",
+            "--tb",
+            "--rootdir",
+            "--basetemp",
+            "--maxfail",
+            "--deselect",
+            "--ignore",
+            "--confcutdir",
+            "--durations",
+            "--junitxml",
+            "--log-level",
+            "--timeout",
+        ]
+    ),
+    "jest": frozenset(
+        [
+            "-t",
+            "-c",
+            "-w",
+            "--testNamePattern",
+            "--config",
+            "--maxWorkers",
+            "--reporters",
+            "--testTimeout",
+            "--selectProjects",
+            "--shard",
+        ]
+    ),
+    "go": frozenset(
+        [
+            "-run",
+            "-skip",
+            "-count",
+            "-timeout",
+            "-p",
+            "-parallel",
+            "-tags",
+            "-bench",
+            "-coverprofile",
+            "-covermode",
+            "-coverpkg",
+            "-o",
+            "-exec",
+            "-ldflags",
+            "-gcflags",
+        ]
+    ),
+}
+# Paths that mean "everything", not one folder or file.
+_WHOLE_SUITE = frozenset({".", "./", "tests", "tests/", "test", "test/", "./tests", "./..."})
+
+
+# A shell redirection word: 2>&1, >out.txt, &>log, <in. A bare > or < takes the
+# next word as its file.
+_REDIRECTION = re.compile(r"^(?:\d*[<>]{1,2}|&>{1,2})(.*)$")
+
+
+def positional(runner: Runner, args: list[str]) -> list[str]:
+    """The test paths or packages a command names, without option values or
+    shell redirections."""
+    out: list[str] = []
+    skip = False
+    for a in args:
+        redirection = _REDIRECTION.match(a)
+        if skip:
+            skip = False
+        elif redirection:
+            skip = not redirection.group(1)
+        elif a in _VALUE_OPTS[runner]:
+            skip = True
+        elif not a.startswith("-"):
+            out.append(a)
+    return out
+
+
 def _scope(runner: Runner, args: list[str]) -> Scope:
-    if runner == "pytest":
-        targeted = any(
-            "::" in a or a in ("-k", "-m", "--lf", "--last-failed") or a.endswith(".py")
-            for a in args
-        )
-    elif runner == "jest":
-        targeted = any(
-            a in ("-t", "--testNamePattern", "--onlyChanged", "-o")
-            or re.search(r"\.(test|spec)\.[cm]?[jt]sx?$", a)
-            for a in args
-        )
-    else:
-        pkgs = [a for a in args if not a.startswith("-")]
-        targeted = (
-            "-run" in args
-            or any(a.startswith("-run=") for a in args)
-            or (bool(pkgs) and not any(p.endswith("...") for p in pkgs))
-        )
+    flags = {a.split("=", 1)[0] for a in args if a.startswith("-")}
+    selecting = {
+        "pytest": {"-k", "-m", "--lf", "--last-failed"},
+        "jest": {"-t", "--testNamePattern", "--onlyChanged", "-o"},
+        "go": {"-run"},
+    }[runner]
+    targeted = bool(flags & selecting) or any(
+        p not in _WHOLE_SUITE for p in positional(runner, args)
+    )
     return "targeted" if targeted else "suite"
 
 
@@ -165,7 +270,7 @@ def _parse_pytest(text: str, args: list[str], run: TestRun) -> None:
                 run.failed += int(count)
     # pytest -q prints no per-test lines. When the command named exactly the
     # tests that ran, the summary settles each of them.
-    named = [a for a in args if "::" in a]
+    named = [a for a in positional("pytest", args) if "::" in a]
     if not run.cases and named and run.passed + run.failed == len(named):
         if run.failed == 0:
             run.cases = {n: "passed" for n in named}
@@ -199,17 +304,31 @@ _GO_STATUS: dict[str, TestStatus] = {"PASS": "passed", "FAIL": "failed", "SKIP":
 def _parse_go(text: str, run: TestRun) -> None:
     for status, name in _GO_CASE.findall(text):
         run.cases[name] = _GO_STATUS[status]
-    run.passed = len(run.passing())
+    # Without -v, go test prints one `ok  pkg` line per passing package and no
+    # per-test lines; `?  pkg [no test files]` counts as nothing.
+    run.passed = max(len(run.passing()), len(re.findall(r"^ok\s+\S+", text, re.M)))
     run.failed = len(run.failing()) + len(re.findall(r"^FAIL\s+\S+.*\[build failed\]", text, re.M))
 
 
-def parse_test_run(command: str, raw_output: str, exit_code: int | None) -> TestRun | None:
-    """Parse a shell command's output as a test run, or None if it isn't one."""
-    detected = detect_runner(command)
-    if detected is None:
-        return None
-    runner, args = detected
-    text = output_text(raw_output)
+_PYTEST_SUMMARY_LINE = re.compile(
+    r"^.*\d+ (?:passed|failed|errors?|skipped)\b.*\bin [\d.]+s\b.*$", re.M
+)
+
+
+def split_pytest_output(text: str) -> list[str]:
+    """One chunk per pytest run in the output, each ending at its summary line.
+    Text after the last summary belongs to no run."""
+    chunks, start = [], 0
+    for m in _PYTEST_SUMMARY_LINE.finditer(text):
+        chunks.append(text[start : m.end()])
+        start = m.end()
+    return chunks
+
+
+def build_test_run(
+    runner: Runner, args: list[str], command: str, text: str, exit_code: int | None
+) -> TestRun:
+    """A test run from one runner invocation's arguments and output text."""
     run = TestRun(runner=runner, command=command, scope=_scope(runner, args), exit_code=exit_code)
     if runner == "pytest":
         _parse_pytest(text, args, run)
@@ -218,3 +337,12 @@ def parse_test_run(command: str, raw_output: str, exit_code: int | None) -> Test
     else:
         _parse_go(text, run)
     return run
+
+
+def parse_test_run(command: str, raw_output: str, exit_code: int | None) -> TestRun | None:
+    """Parse a shell command's output as a test run, or None if it isn't one."""
+    detected = detect_runner(command)
+    if detected is None:
+        return None
+    runner, args = detected
+    return build_test_run(runner, args, command, output_text(raw_output), exit_code)

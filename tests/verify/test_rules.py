@@ -113,3 +113,72 @@ def test_ledger_ignores_non_post_action_and_tracks_seq() -> None:
     assert ledger.seq == 1 and ledger.entries == []
     [entry] = ledger.add(_post("Write", files=["b.py"]), None)
     assert entry.kind == "change" and ledger.last_change() is entry
+
+
+FAIL_Q = (
+    "test",
+    "pytest tests/test_a.py",
+    "FAILED tests/test_a.py::test_b - boom\n1 failed, 1 passed in 0.1s",
+    "1",
+)
+
+
+def test_quiet_failure_then_quiet_pass_is_supported() -> None:
+    """pytest -q names failing tests only; the passing rerun of the same file names
+    none, and still settles them."""
+    passed = ("test", "pytest tests/test_a.py", "..\n2 passed in 0.1s", "0")
+    assert rules.test_failed_then_passed(_ledger(FAIL_Q, EDIT, passed)).status == "supported"
+
+
+def test_a_pass_of_another_file_does_not_settle_the_failure() -> None:
+    other = ("test", "pytest tests/test_other.py", ".\n1 passed in 0.1s", "0")
+    r = rules.test_failed_then_passed(_ledger(FAIL_Q, EDIT, other))
+    assert r.status == "uncertain" and "tests/test_a.py::test_b" in r.reason
+
+
+def test_a_renamed_test_does_not_still_fail() -> None:
+    """A run that lists every test and no longer has the old name drops it."""
+    old = ("test", "pytest -v", "t.py::test_old FAILED\n1 failed in 0.1s", "1")
+    new = ("test", "pytest -v", "t.py::test_new PASSED\n1 passed in 0.1s", "0")
+    r = rules.test_failed_then_passed(_ledger(old, EDIT, new))
+    assert r.status != "refuted" and "test_old" not in r.reason
+
+
+def test_stash_check_in_one_call_is_supported() -> None:
+    """Fix stashed: the test fails; restored: it passes. One call, one output."""
+    check = (
+        "test",
+        "git stash -q -- app && pytest -q; git stash pop -q && pytest -q",
+        "FAILED t.py::test_t - boom\n1 failed, 1 passed in 0.1s\n..\n2 passed in 0.1s",
+        "0",
+    )
+    ledger = _ledger(EDIT, check)
+    assert rules.test_failed_then_passed(ledger).status == "supported"
+    assert rules.suite_passes_after_last_change(ledger).status == "supported"
+
+
+def test_a_heredoc_body_is_not_a_command() -> None:
+    """`x > 0` inside a heredoc script is not a redirect that changes files."""
+    command = "pytest -q\npython3 - <<'EOF'\nassert 1 > 0\nEOF"
+    script = ("test", command, "..\n2 passed in 0.1s", "0")
+    assert rules.suite_passes_after_last_change(_ledger(EDIT, script)).status == "supported"
+
+
+def test_failing_with_the_fix_stashed_counts_as_before_the_change() -> None:
+    """Tested with the fix, then stash, fail, pop with no rerun: the stashed run saw
+    the old code, and the run before it already covers the restored code."""
+    stash = (
+        "test",
+        "git stash -q -- app && pytest -q; git stash pop -q",
+        "FAILED t.py::test_t - boom\n1 failed, 1 passed in 0.1s",
+        "0",
+    )
+    ledger = _ledger(EDIT, SUITE_OK, stash)
+    assert rules.test_failed_then_passed(ledger).status == "supported"
+    assert rules.suite_passes_after_last_change(ledger).status == "supported"
+
+
+def test_a_stash_never_popped_is_a_change() -> None:
+    stash = ("test", "git stash -q && pytest -q", "FAILED t.py::test_t - x\n1 failed in 0.1s", "1")
+    r = rules.test_failed_then_passed(_ledger(EDIT, SUITE_OK, stash))
+    assert r.status == "refuted"

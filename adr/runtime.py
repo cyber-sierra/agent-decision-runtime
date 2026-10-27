@@ -445,7 +445,13 @@ class Runtime:
         for claim in required:
             if claim.status in ("supported", "waived"):
                 guardrails.clear(run, claim.id)
-        acknowledged = [c for c in unsatisfied if rec.matches[c.id].acknowledged_uncertain]
+        # Admitting uncertainty excuses a claim nobody checked, not one the
+        # evidence already refutes.
+        acknowledged = [
+            c
+            for c in unsatisfied
+            if c.status != "refuted" and rec.matches[c.id].acknowledged_uncertain
+        ]
         gaps = [c for c in unsatisfied if c not in acknowledged]
         supported = len(required) - len(unsatisfied)
 
@@ -595,9 +601,15 @@ class Runtime:
             return 0
         count = 0
         for line in claimed.read_text().splitlines():
-            if line.strip():
-                self._ingest_entry(json.loads(line))
-                count += 1
+            if not line.strip():
+                continue
+            try:
+                entry = json.loads(line)
+            except ValueError:
+                # One bad line must not lose the rest of the batch.
+                entry = {"reason": "unparsable spool line"}
+            self._ingest_entry(entry)
+            count += 1
         claimed.unlink()
         return count
 

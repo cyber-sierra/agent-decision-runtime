@@ -11,7 +11,7 @@ from typing import Literal
 
 from adr.core.claims import ClaimStatus, EvidenceRef
 from adr.verify.deterministic.ledger import Ledger, LedgerEntry
-from adr.verify.deterministic.parsers import TestStatus
+from adr.verify.deterministic.parsers import TestRun, TestStatus, detect_runner, positional
 
 
 @dataclass
@@ -35,13 +35,38 @@ def _names(names: list[str], limit: int = 3) -> str:
     return shown + (f" and {len(names) - limit} more" if len(names) > limit else "")
 
 
+def _covers(run: TestRun, name: str) -> bool:
+    """Whether ``run`` ran test ``name``: a suite run ran everything; a targeted
+    run ran the tests under the paths it names."""
+    if run.scope == "suite":
+        return True
+    detected = detect_runner(run.command)
+    for path in positional(detected[0], detected[1]) if detected else []:
+        path = path.removeprefix("./").rstrip("/")
+        if name == path or name.startswith((path + "/", path + "::")):
+            return True
+    return False
+
+
 def _timelines(ledger: Ledger) -> dict[str, list[tuple[LedgerEntry, TestStatus]]]:
     """Per test, every result in order. Runs without per-test lines are keyed by
-    their command, so `pytest -q` failing then passing still counts."""
+    their command. A run that names only some tests (pytest -q lists failures
+    only) still settles the others it covered: a passing run passes them, and a
+    run that lists every test drops the ones it no longer has (renamed or
+    deleted), so they can't "still fail"."""
     timelines: dict[str, list[tuple[LedgerEntry, TestStatus]]] = {}
     for entry in ledger.test_runs():
         run = entry.test_run
         assert run is not None
+        listed = sum(1 for s in run.cases.values() if s != "skipped")
+        lists_all = bool(run.cases) and 0 < run.passed + run.failed <= listed
+        for name in [n for n in timelines if not n.startswith("`") and n not in run.cases]:
+            if not _covers(run, name):
+                continue
+            if lists_all:
+                del timelines[name]
+            elif run.ok:
+                timelines[name].append((entry, "passed"))
         if run.cases:
             for name, status in run.cases.items():
                 timelines.setdefault(name, []).append((entry, status))

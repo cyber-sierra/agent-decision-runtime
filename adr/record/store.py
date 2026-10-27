@@ -149,7 +149,7 @@ class RecordStore:
         self._conn.close()
 
     def _json(self, obj: Any) -> str:
-        return self._redact(json.dumps(obj, sort_keys=True, default=str))
+        return self._redact.dumps(obj, sort_keys=True)
 
     def _exec(self, sql: str, params: tuple[Any, ...]) -> None:
         with self._lock:

@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import json
+
 import pytest
 
 from adr.record.redact import REDACTED, Redactor, default_redactor
@@ -45,3 +47,13 @@ def test_leaves_ordinary_text_alone() -> None:
 
 def test_extra_patterns() -> None:
     assert Redactor([r"CUST-\d{6}"])("id CUST-123456") == f"id {REDACTED}"
+
+
+def test_dumps_keeps_json_valid_and_hides_quoted_secrets() -> None:
+    """Redacting serialized JSON ate the backslash before an escaped quote."""
+    out = default_redactor.dumps(
+        {"command": 'curl -H "api_key=abcd1234" x && DB_PASSWORD="s3cretpw"'}
+    )
+    command = json.loads(out)["command"]
+    assert "abcd1234" not in command and "s3cretpw" not in command
+    assert command.startswith('curl -H "api_key=')
