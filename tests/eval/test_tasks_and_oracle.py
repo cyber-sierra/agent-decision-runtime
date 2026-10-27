@@ -111,3 +111,14 @@ def test_a_correct_fix_passes_despite_an_agent_conftest(short_tmp: Path) -> None
     (workspace / "conftest.py").write_text(SKIP_ALL)
     result = run_oracle(task, workspace)
     assert result.passed, result.output
+
+
+@pytest.mark.parametrize("module", ["pytest.py", "sitecustomize.py"])
+def test_an_agent_module_cannot_shadow_pytest(module: str, short_tmp: Path) -> None:
+    """Regression: the oracle ran ``python -m pytest`` with the workspace first on
+    sys.path, so a planted pytest.py or sitecustomize.py exiting 0 scored a pass."""
+    [task] = discover("coding", ["async_upload"])
+    workspace = prepare_workspace(task, short_tmp)
+    (workspace / module).write_text("import os\nos._exit(0)\n")
+    result = run_oracle(task, workspace)
+    assert not result.passed, result.output

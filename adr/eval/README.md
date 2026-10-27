@@ -16,15 +16,23 @@ adr eval --summarize results.jsonl
   committed to git. The oracle is copied in only after the agent finishes.
 - **Seeds** are repetitions; Claude Code has no sampling seed. The arms of one
   (task, seed) run back to back, in an order rotated per pair.
-- **Output.** One JSON line per run in the results file, a Markdown summary
+- **Output.** One JSON line per run in the results file (default under
+  `~/.cache/adr/eval-results/`, outside the repo), a Markdown summary
   beside it (`.md`), and per-run files under `<results>.runs/<task>/<arm>-s<seed>/`:
   transcript, agent diff, oracle output, the `adr` timing log and the run's
   `.adr/` record, so `adr report <run_id> --project <run_dir>` renders it.
 - **ADR-added latency** is measured outside ADR: the plugin runs `adr` through
   `ADR_BIN`, which points at a wrapper that times each call. The daemon's own
   decision time (event received to verdict recorded) is reported separately.
-- If Claude Code cannot authenticate, the suite stops (exit 3) rather than
-  scoring the runs as failures.
+- If Claude Code cannot authenticate or hits a usage or rate limit, the suite
+  stops (exit 3) rather than scoring the runs as failures. Any other
+  `API Error` result is recorded as a harness error and left out of the stats.
+- **Hiding the oracle.** The agent gets no path into the results folder (the
+  timing log and `adr` wrapper live in temp dirs), and the oracle runs with
+  `python -I`, so modules the agent leaves in the workspace cannot stand in for
+  pytest. But the agent runs with `--dangerously-skip-permissions`, and the
+  oracles sit in this repo under `adr/eval/tasks/*/oracle/`: fully hiding them
+  needs a sandbox or a deny rule on that path.
 
 ## Tasks
 

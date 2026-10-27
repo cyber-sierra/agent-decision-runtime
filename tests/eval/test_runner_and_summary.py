@@ -7,7 +7,7 @@ import pytest
 
 from adr import cli
 from adr.eval.agent import AgentAuthError, AgentRequest, AgentResult
-from adr.eval.arms import parse_arms
+from adr.eval.arms import TIMING_LOG_ENV, parse_arms
 from adr.eval.runner import (
     EvalSettings,
     RunResult,
@@ -81,6 +81,23 @@ def test_run_suite_pairs_arms_and_scores_with_the_oracle(tmp_path: Path, short_t
     assert load_results(settings.out) == results
 
 
+def test_adr_arms_get_no_path_into_the_runs_folder(tmp_path: Path, short_tmp: Path) -> None:
+    """Regression: an ADR arm's timing log and adr wrapper sat inside the runs
+    folder, beside earlier arms' oracle.txt and agent.diff."""
+    agent = FakeAgent()
+    settings = _settings(tmp_path, short_tmp)
+    results = run_suite(
+        discover("coding", ["async_upload"]), parse_arms("off,gate"), 1, agent, settings
+    )
+    [gate_request] = [r for r in agent.requests if r.plugin_dir is not None]
+    for name in (TIMING_LOG_ENV, "ADR_BIN"):
+        assert not Path(gate_request.env[name]).is_relative_to(tmp_path), name
+    gate = next(r for r in results if r.arm == "gate")
+    assert gate.adr_calls == 4
+    assert (Path(gate.run_dir) / "adr_calls.log").exists()
+    assert not Path(gate_request.env[TIMING_LOG_ENV]).exists()
+
+
 def test_arm_order_rotates_across_pairs(tmp_path: Path, short_tmp: Path) -> None:
     agent = FakeAgent()
     tasks = discover("coding", ["async_upload", "pagination"])
@@ -121,6 +138,27 @@ def test_a_harness_error_is_recorded_not_scored(tmp_path: Path, short_tmp: Path)
         _settings(tmp_path, short_tmp),
     )
     assert results[0].error == "OSError: disk full"
+    assert arm_stats(results)[0].runs == 0
+
+
+def test_an_api_error_is_a_harness_error_not_a_fail(tmp_path: Path, short_tmp: Path) -> None:
+    """Regression: an "API Error: 5xx" result ran the oracle on the untouched repo
+    and counted as a task failure."""
+
+    class Overloaded:
+        def run(self, request: AgentRequest) -> AgentResult:
+            request.transcript_path.write_text("")
+            return AgentResult(exit_code=1, is_error=True, result_text="API Error: 529 Overloaded")
+
+    results = run_suite(
+        discover("coding", ["async_upload"]),
+        parse_arms("off"),
+        1,
+        Overloaded(),
+        _settings(tmp_path, short_tmp),
+    )
+    assert results[0].error and "529" in results[0].error
+    assert not (Path(results[0].run_dir) / "oracle.txt").exists()
     assert arm_stats(results)[0].runs == 0
 
 
@@ -257,4 +295,30 @@ def test_cli_stops_and_says_to_sign_in_when_claude_cannot_authenticate(
     code = cli.main(["eval", "--tasks", "pagination", "--claude-bin", claude, "--out", str(out)])
     assert code == 3
     assert "/login" in capsys.readouterr().err
+    assert load_results(out) == []
+
+
+def test_cli_default_out_is_outside_the_repo(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Regression: the default --out was eval-results/ in the cwd, usually the
+    repo, next to the tasks' oracles."""
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.chdir(tmp_path)
+    claude = _fake_claude(tmp_path / "claude", {"type": "result", "result": "Done."})
+    assert cli.main(["eval", "--arms", "off", "--tasks", "pagination", "--claude-bin", claude]) == 0
+    assert not (tmp_path / "eval-results").exists()
+    [out] = (tmp_path / "home" / ".cache" / "adr" / "eval-results").glob("coding-*.jsonl")
+    assert len(load_results(out)) == 1
+
+
+def test_cli_stops_on_a_usage_limit(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    claude = _fake_claude(
+        tmp_path / "claude",
+        {"type": "result", "is_error": True, "result": "Claude AI usage limit reached|1761600000"},
+    )
+    out = tmp_path / "res.jsonl"
+    code = cli.main(["eval", "--tasks", "pagination", "--claude-bin", claude, "--out", str(out)])
+    assert code == 3
+    assert "usage or rate limit" in capsys.readouterr().err
     assert load_results(out) == []

@@ -34,7 +34,7 @@ from pathlib import Path
 from pydantic import BaseModel, Field
 
 from adr.core import paths
-from adr.eval.agent import AgentAuthError, AgentRequest, AgentRunner
+from adr.eval.agent import AgentAuthError, AgentRequest, AgentRunner, is_api_error
 from adr.eval.arms import Arm, agent_env, configure_workspace, real_adr_bin, write_timing_wrapper
 from adr.eval.oracle import run_oracle
 from adr.eval.tasks import Task
@@ -232,9 +232,12 @@ def run_one(
         run_dir=str(run_dir),
     )
     workspace = prepare_workspace(task, settings.workspace_root)
+    # The agent sees this path, so it must not lead to the runs folder, where
+    # earlier arms' oracle output and diffs are.
+    log_dir = Path(tempfile.mkdtemp(prefix="adr-eval-log-"))
     try:
         configure_workspace(arm, workspace)
-        timing_log = run_dir / "adr_calls.log"
+        timing_log = log_dir / "adr_calls.log"
         request = AgentRequest(
             workdir=workspace,
             prompt=task.prompt,
@@ -258,10 +261,14 @@ def run_one(
         result.agent_duration_ms = outcome.duration_ms
         result.agent_cost_usd = outcome.cost_usd
         result.agent_result = outcome.result_text[-2000:]
+        if is_api_error(outcome):
+            result.error = f"agent API error: {outcome.result_text[:200]}"
 
         if arm.uses_adr:
             calls, added, by_call = parse_timing_log(timing_log)
             result.adr_calls, result.adr_added_ms, result.adr_ms_by_call = calls, added, by_call
+            if timing_log.exists():
+                shutil.move(timing_log, run_dir / timing_log.name)
             metrics = record_metrics(paths.db_path(workspace), run_id)
             if metrics is not None:
                 result.verdicts = metrics.verdicts
@@ -275,10 +282,11 @@ def run_one(
 
         _git(workspace, "add", "-A")
         (run_dir / "agent.diff").write_text(_git(workspace, "diff", "--cached", "HEAD"))
-        oracle = run_oracle(task, workspace, settings.oracle_timeout_s)
-        result.oracle_passed = oracle.passed
-        result.oracle_exit_code = oracle.exit_code
-        (run_dir / "oracle.txt").write_text(oracle.output)
+        if result.error is None:
+            oracle = run_oracle(task, workspace, settings.oracle_timeout_s)
+            result.oracle_passed = oracle.passed
+            result.oracle_exit_code = oracle.exit_code
+            (run_dir / "oracle.txt").write_text(oracle.output)
 
         adr_dir = paths.adr_dir(workspace)
         if adr_dir.is_dir():
@@ -288,6 +296,7 @@ def run_one(
                 ignore=shutil.ignore_patterns("*.sock", "daemon.pid"),
             )
     finally:
+        shutil.rmtree(log_dir, ignore_errors=True)
         if settings.keep_workspaces:
             (run_dir / "workspace.txt").write_text(f"{workspace}\n")
         else:
@@ -304,10 +313,27 @@ def run_suite(
     on_result: Callable[[RunResult], None] | None = None,
 ) -> list[RunResult]:
     """Every (task, seed, arm), written to ``settings.out`` as each run finishes.
-    An AgentAuthError stops the suite: later runs could not authenticate either."""
+    An AgentAuthError (or AgentLimitError) stops the suite: later runs would fail too."""
+    # Outside the runs folder for the same reason as the timing log.
+    bin_dir = Path(tempfile.mkdtemp(prefix="adr-eval-bin-"))
+    try:
+        return _run_all(tasks, arms, seeds, agent, settings, on_result, bin_dir)
+    finally:
+        shutil.rmtree(bin_dir, ignore_errors=True)
+
+
+def _run_all(
+    tasks: list[Task],
+    arms: list[Arm],
+    seeds: int,
+    agent: AgentRunner,
+    settings: EvalSettings,
+    on_result: Callable[[RunResult], None] | None,
+    bin_dir: Path,
+) -> list[RunResult]:
     adr_bin = None
     if any(arm.uses_adr for arm in arms):
-        adr_bin = write_timing_wrapper(settings.runs_dir / "bin" / "adr", real_adr_bin())
+        adr_bin = write_timing_wrapper(bin_dir / "adr", real_adr_bin())
     settings.out.parent.mkdir(parents=True, exist_ok=True)
     settings.out.write_text("")
     results: list[RunResult] = []

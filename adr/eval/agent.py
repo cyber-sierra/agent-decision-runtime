@@ -22,10 +22,22 @@ _AUTH_MARKERS = (
     "not logged in",
 )
 
+# Phrases for a usage or rate limit: later runs would hit it too.
+_LIMIT_MARKERS = (
+    "usage limit",
+    "rate limit",
+    "rate_limit",
+    "hit your limit",
+)
+
 
 class AgentAuthError(RuntimeError):
     """The agent could not authenticate. No run after this one would work, and a
     failed run must not be scored as a task failure."""
+
+
+class AgentLimitError(AgentAuthError):
+    """The agent hit a usage or rate limit. Stops the suite like an auth failure."""
 
 
 @dataclass
@@ -59,6 +71,17 @@ class AgentRunner(Protocol):
 def looks_like_auth_failure(text: str) -> bool:
     lowered = text.lower()
     return any(marker in lowered for marker in _AUTH_MARKERS)
+
+
+def looks_like_limit(text: str) -> bool:
+    lowered = text.lower()
+    return any(marker in lowered for marker in _LIMIT_MARKERS)
+
+
+def is_api_error(result: AgentResult) -> bool:
+    """The API failed the run (a 5xx, an overload): the harness's problem, not the
+    agent's, so the run is not scored."""
+    return result.is_error and result.result_text.startswith("API Error")
 
 
 def parse_stream(lines: list[str]) -> dict[str, Any] | None:
@@ -135,6 +158,8 @@ class ClaudeCodeAgent:
         text = str(final.get("result") or "")
         if looks_like_auth_failure(text) or (not final and looks_like_auth_failure(stderr)):
             raise AgentAuthError(text or stderr.strip())
+        if looks_like_limit(text) or (not final and looks_like_limit(stderr)):
+            raise AgentLimitError(text or stderr.strip())
         if not final and stderr.strip():
             text = stderr.strip()[-2000:]
         cost = final.get("total_cost_usd")
