@@ -150,6 +150,10 @@ M5 has two parts, and both come before M2: 5a (5.0–5.5) is the loop, and 5b (5
   - Project commands run in the task's container, with no network, through `task-env <command>`; ADR's parsers unwrap it.
   - Grading runs the grader's own `tests/test.sh` on a fresh container with the agent's diff applied.
 - **Differences from SWE-bench Pro's locked protocol:** the agent runs on the host, not inside the container, and only the container is offline. That's fine for tuning. M3's held-out run should use the locked protocol, so its numbers compare with published ones.
+- **Smoke test (2026-10-28, one navidrome task, Apple silicon, emulated amd64):**
+  - The image pull took 2 minutes. Grading takes about 30 seconds: the reference fix resolves and an empty patch doesn't.
+  - Runs with a Haiku agent took about 10 minutes each and cost about $0.02. Both the `off` and `gate` arms resolved the task.
+- **Learning for M5:** emulated builds are slow, so agents often send test output to a file and read it later. ADR can't see those runs, so "no full suite run was seen" fires though the agent ran one. That's the main source of false blocks on these tasks so far.
 
 ### 5.2 Miner (`adr/policy/learner/mine.py`)
 - Groups records by `template_key` across runs and finds recurring failures: a required claim settled supported while the oracle failed, a block or advice on a run the oracle passed (false interventions), repeated guardrail hits, and claims that stayed unchecked.
