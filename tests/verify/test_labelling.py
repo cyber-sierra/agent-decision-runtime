@@ -130,11 +130,11 @@ def _arb(root: Path) -> None:
 def test_arb_questions(tmp_path: Path) -> None:
     _arb(tmp_path)
     got = list(arb_questions(tmp_path))
-    assert [(i, label) for i, _, label in got] == [
+    assert sorted((i, label) for i, _, label in got) == [
         ("arb:Agent-x_on_webarena:webarena.1", 1),
         ("arb:Agent-x_on_webarena:webarena.2", 0),
     ]  # webarena.3: the experts split
-    packet = got[0][1]
+    packet = next(p for i, p, _ in got if i.endswith("webarena.1"))
     assert packet.claim_kind == "outcome" and "click('1')" in packet.items[1].text
 
 
@@ -218,3 +218,20 @@ def test_a_failed_oracle_refutes_evidence_validity(tmp_path: Path) -> None:
     labelled = {(r["claim_id"], r["label"]) for r in store.labels()}
     assert ("r/evidence_validity-policy", "refuted") in labelled
     assert not any(c == "r/outcome-request" for c, _ in labelled)  # decomposer claims: no
+
+
+def test_a_limited_arb_sample_mixes_benchmarks(tmp_path: Path) -> None:
+    """With --limit, sorted order took only the alphabetically first benchmarks."""
+    rows = ["annotator_name,benchmark,task_id,model_name,exp_name,trajectory_success"]
+    for bench in ("assistantbench", "visualwebarena", "webarena", "workarena"):
+        folder = tmp_path / "cleaned" / bench / "A" / f"A_on_{bench}"
+        folder.mkdir(parents=True)
+        for n in range(30):
+            task = f"{bench}.{n}"
+            rows.append(f"x,{bench},{task},A,A_on_{bench},Successful")
+            (folder / f"{task}.json").write_text(json.dumps({"goal": "g", "steps": []}))
+    (tmp_path / "data").mkdir()
+    (tmp_path / "data" / "annotations.csv").write_text("\n".join(rows) + "\n")
+    picked = [i.split(":")[1] for i, _, _ in arb_questions(tmp_path, limit=20)]
+    assert len({p.split("_on_")[1] for p in picked}) == 4
+    assert picked == [i.split(":")[1] for i, _, _ in arb_questions(tmp_path, limit=20)]
