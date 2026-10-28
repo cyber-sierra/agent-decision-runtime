@@ -194,3 +194,18 @@ def test_tier_arms_copy_their_models_into_the_workspace(tmp_path: Path) -> None:
     check_tier_models([ARMS["gate+t2t3"]], models)
     with pytest.raises(ValueError, match="needs a judge model"):
         check_tier_models([ARMS["gate+t2t3"]], cfg.Config(decision=models.decision))
+
+
+def test_a_session_that_carries_on_adds_up_its_turns() -> None:
+    """Background tasks finishing after the first result add result messages;
+    keeping only the last one recorded a 24-turn run as 1 turn."""
+    lines = [
+        '{"type": "result", "num_turns": 24, "duration_ms": 349140, "total_cost_usd": 0.0218}',
+        '{"type": "assistant"}',
+        '{"type": "result", "num_turns": 1, "duration_ms": 4830, "total_cost_usd": 0.0226}',
+        '{"type": "result", "num_turns": 1, "duration_ms": 2861, "total_cost_usd": 0.0233}',
+    ]
+    final = parse_stream(lines)
+    assert final is not None
+    assert (final["num_turns"], final["duration_ms"]) == (26, 356831)
+    assert final["total_cost_usd"] == 0.0233  # already a running total

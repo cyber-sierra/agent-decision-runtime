@@ -150,3 +150,13 @@ def test_task_env_and_mocha() -> None:
     assert not run.ok
     passing = parse_test_run("task-env npx mocha test/translator.js", "  3 passing (1s)\n", 0)
     assert passing is not None and passing.ok
+
+
+def test_a_runner_inside_sh_c_is_found_and_quotes_stay_whole() -> None:
+    """Agents wrap slow suites in `sh -c '... | filter'` (seen on SWE-bench Pro)."""
+    assert detect_runner("task-env sh -c 'go test ./... 2>&1 | grep -v taglib'") == (
+        "go",
+        ["./...", "2>&1"],
+    )
+    assert detect_runner('bash -lc "pytest -q | tail -3"') == ("pytest", ["-q"])
+    assert detect_runner("echo 'pytest; go test' && ls") is None  # quoted text isn't a command

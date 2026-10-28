@@ -76,12 +76,47 @@ def _strip_heredocs(command: str) -> str:
     return "\n".join(kept)
 
 
+def _split_unquoted(text: str) -> list[str]:
+    """Split on && || ; | and newlines outside quotes, so `sh -c 'a | b'` stays whole."""
+    parts: list[str] = []
+    buf: list[str] = []
+    quote: str | None = None
+    i = 0
+    while i < len(text):
+        ch = text[i]
+        if quote is not None:
+            buf.append(ch)
+            if ch == quote:
+                quote = None
+            elif ch == "\\" and quote == '"' and i + 1 < len(text):
+                buf.append(text[i + 1])
+                i += 1
+        elif ch in "'\"":
+            quote = ch
+            buf.append(ch)
+        elif ch == "\\" and i + 1 < len(text):
+            buf.append(text[i : i + 2])
+            i += 1
+        elif text.startswith(("&&", "||"), i):
+            parts.append("".join(buf))
+            buf = []
+            i += 1
+        elif ch in ";|\n":
+            parts.append("".join(buf))
+            buf = []
+        else:
+            buf.append(ch)
+        i += 1
+    parts.append("".join(buf))
+    return parts
+
+
 def segments(command: str) -> list[list[str]]:
     """Split a shell command on && ; || | and newlines into token lists, in
-    order. A backslash-newline continues the line; heredoc bodies are skipped."""
+    order, leaving quoted text whole. A backslash-newline continues the line;
+    heredoc bodies are skipped."""
     text = _strip_heredocs(command.replace("\\\n", " "))
-    parts = re.split(r"&&|\|\||;|\||\n", text)
-    return [t for t in (_tokens(p) for p in parts) if t]
+    return [t for t in (_tokens(p) for p in _split_unquoted(text)) if t]
 
 
 _WRAPPERS: tuple[tuple[str, ...], ...] = (
@@ -113,12 +148,20 @@ def command_words(seg: list[str]) -> list[str]:
     return words
 
 
+_SHELLS = ("sh", "bash", "zsh", "dash")
+
+
 def segment_runner(seg: list[str]) -> tuple[Runner, list[str]] | None:
     """The test runner one command segment invokes, and its arguments."""
     words = command_words(seg)
     if not words:
         return None
     base, rest = words[0].rsplit("/", 1)[-1], words[1:]
+    if base in _SHELLS:  # sh -c 'go test ./... | tail': the runner is inside
+        flag = next((a for a in rest if re.fullmatch(r"-[a-zA-Z]*c[a-zA-Z]*", a)), None)
+        if flag is not None:
+            inner = next((a for a in rest[rest.index(flag) + 1 :] if not a.startswith("-")), None)
+            return detect_runner(inner) if inner is not None else None
     if base in ("pytest", "py.test"):
         return "pytest", rest
     if base.startswith("python") and rest[:2] == ["-m", "pytest"]:

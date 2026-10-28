@@ -85,8 +85,12 @@ def is_api_error(result: AgentResult) -> bool:
 
 
 def parse_stream(lines: list[str]) -> dict[str, Any] | None:
-    """The final ``result`` message of a stream-json transcript."""
-    for line in reversed(lines):
+    """The final ``result`` message of a stream-json transcript. A session that
+    carries on after its first result (background tasks finishing) reports one
+    result per segment: their turns and durations add up, while
+    ``total_cost_usd`` is already the session's running total."""
+    results = []
+    for line in lines:
         line = line.strip()
         if not line.startswith("{"):
             continue
@@ -95,8 +99,15 @@ def parse_stream(lines: list[str]) -> dict[str, Any] | None:
         except ValueError:
             continue
         if isinstance(message, dict) and message.get("type") == "result":
-            return message
-    return None
+            results.append(message)
+    if not results:
+        return None
+    final = dict(results[-1])
+    for key in ("num_turns", "duration_ms"):
+        values = [r.get(key) for r in results]
+        if all(isinstance(v, int) for v in values):
+            final[key] = sum(values)
+    return final
 
 
 class ClaudeCodeAgent:

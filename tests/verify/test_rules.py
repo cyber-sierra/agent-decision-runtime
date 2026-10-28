@@ -182,3 +182,12 @@ def test_a_stash_never_popped_is_a_change() -> None:
     stash = ("test", "git stash -q && pytest -q", "FAILED t.py::test_t - x\n1 failed in 0.1s", "1")
     r = rules.test_failed_then_passed(_ledger(EDIT, SUITE_OK, stash))
     assert r.status == "refuted"
+
+
+def test_a_run_whose_output_went_to_a_file_was_not_seen() -> None:
+    """`go test ./... > log` shows nothing; it used to count as a failed suite."""
+    hidden = ("test", "task-env go test ./... > /tmp/log 2>&1", "", "0")
+    ledger = _ledger(EDIT, SUITE_OK, EDIT, hidden)
+    assert rules.suite_passes_after_last_change(ledger).status == "uncertain"
+    failed_hidden = ("test", "go test ./... > /tmp/log", "", "1")
+    assert rules.suite_passes_after_last_change(_ledger(EDIT, failed_hidden)).status == "refuted"
