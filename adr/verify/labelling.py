@@ -10,6 +10,7 @@ the judge labelled questions before our own labels exist.
 from __future__ import annotations
 
 import csv
+import hashlib
 import json
 from collections import Counter, defaultdict
 from collections.abc import Iterator
@@ -159,7 +160,11 @@ def arb_questions(root: Path, limit: int | None = None) -> Iterator[tuple[str, P
             key = (row["benchmark"], row["model_name"], row["exp_name"], row["task_id"])
             votes[key].append(row["trajectory_success"])
     yielded = 0
-    for (benchmark, agent, experiment, task_id), answers in sorted(votes.items()):
+    # A fixed order hashed from each trajectory's id: a --limit sample then mixes
+    # all four benchmarks (sorted order took only the first two), and the same
+    # limit always picks the same questions.
+    order = sorted(votes.items(), key=lambda kv: hashlib.sha256("|".join(kv[0]).encode()).digest())
+    for (benchmark, agent, experiment, task_id), answers in order:
         counts = Counter(answers)
         if counts["Successful"] == counts["Unsuccessful"]:
             continue  # the experts split: no label

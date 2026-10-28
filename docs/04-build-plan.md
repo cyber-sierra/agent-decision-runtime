@@ -258,7 +258,7 @@ $100 makes the tiers run live and measured, and yields a pilot set of claims. It
 | Phase | What | Runs | Spend cap |
 |---|---|---|---|
 | A | Live pilot: our 4 tasks with `gate+t2t3`, on Haiku and Sonnet, 3 seeds. Measures real T2/T3 latency and cost (`adr models bench`), writes `docs/07-model-measurements.md`, and sets default budgets | about 24 | $10 |
-| B | Judge check: about 300 AgentRewardBench questions through `adr calibrate --arb --limit 300`. ECE and precision for the judge on web-task outcomes | none | $15 |
+| B | Judge check: about 300 AgentRewardBench questions through `adr calibrate --arb --limit 300`, mixed across its four benchmarks. ECE and precision for the judge on web-task outcomes. Trajectories are about 4 MB each, so download `data/` and the sampled ones (about 1.2 GB), not the whole dataset | none | $15 |
 | C | First development-set runs on SWE-bench Pro tasks (needs 5.0 and 5.1), Haiku and Sonnet, `gate+t2t3`. Stops at the cap: about 50–80 runs and as many claims to label | about 50–80 | $70 |
 | | Margin | | $5 |
 
