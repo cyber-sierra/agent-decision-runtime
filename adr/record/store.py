@@ -202,7 +202,8 @@ class RecordStore:
                     self._conn.execute(f"PRAGMA user_version = {i}")
                 self._conn.execute("COMMIT")
             except BaseException:
-                self._conn.execute("ROLLBACK")
+                if self._conn.in_transaction:  # SQLite may already have rolled back
+                    self._conn.execute("ROLLBACK")
                 raise
 
     @property
@@ -470,7 +471,8 @@ class RecordStore:
                     self._conn.execute(f"DELETE FROM {table} WHERE run_id IN ({marks})", ids)
                 self._conn.execute("COMMIT")
             except BaseException:
-                self._conn.execute("ROLLBACK")
+                if self._conn.in_transaction:  # SQLite may already have rolled back
+                    self._conn.execute("ROLLBACK")
                 raise
         return ids
 
@@ -492,6 +494,16 @@ class RecordStore:
     def vacuum(self) -> None:
         with self._lock:
             self._conn.execute("VACUUM")
+
+    def run_spend(self, run_id: str) -> tuple[float, bool]:
+        """What the run's checks have cost so far, and whether any cost is unknown."""
+        with self._lock:
+            total, unknown = self._conn.execute(
+                "SELECT COALESCE(SUM(cost_usd), 0), COALESCE(MAX(cost_unknown), 0)"
+                " FROM checks WHERE run_id = ?",
+                (run_id,),
+            ).fetchone()
+        return float(total), bool(unknown)
 
     def evidence_for_run(self, run_id: str) -> list[dict[str, Any]]:
         return self._all("SELECT * FROM evidence WHERE run_id = ? ORDER BY rowid", (run_id,))

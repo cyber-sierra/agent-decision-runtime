@@ -6,7 +6,7 @@
 | Effective capability | observe |
 | Policy version | `7@<hash>` |
 | Started | <time> |
-| Outcome | stopped (allow) |
+| Outcome | stopped (allow; would have been block) |
 | Cost | $0.0000 (no cap) |
 | Events | 6 (0 unchecked) |
 | Decisions | allow 6 |

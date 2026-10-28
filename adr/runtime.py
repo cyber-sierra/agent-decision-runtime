@@ -178,6 +178,12 @@ class Runtime:
         return effective_level(_harness_max(harness), self._user_levels.get(harness, DEFAULT_LEVEL))
 
     def _run_for(self, event: DecisionEvent) -> RunState:
+        # Events of different runs are handled in parallel threads, and this table
+        # is shared: reorder, evict and insert under one lock.
+        with self._run_locks_guard:
+            return self._run_for_locked(event)
+
+    def _run_for_locked(self, event: DecisionEvent) -> RunState:
         run = self._runs.get(event.run_id)
         if run is not None:
             # Most recently used last, so the oldest run is evicted first.
@@ -193,6 +199,8 @@ class Runtime:
                 config_hash=self._config_hash,
                 cost_cap_usd=self._cost_cap_usd,
             )
+            # A run evicted earlier keeps what it already spent, so its cap holds.
+            run.cost_spent_usd, run.cost_unknown = self.store.run_spend(event.run_id)
             self._runs[event.run_id] = run
             self._contexts[event.run_id] = _RunContext()
             self.store.ensure_run(run)
@@ -663,10 +671,11 @@ class Runtime:
         self.store.record_verdict(event, verdict, hits)
         if event.checkpoint == "pre_completion" and verdict.decision != "block":
             # The agent stopped. A session that carries on updates this at its next stop.
-            note = "; some model cost unknown" if run.cost_unknown else ""
-            self.store.finish_run(
-                run.run_id, f"stopped ({verdict.decision}){note}", run.cost_spent_usd
-            )
+            outcome = f"stopped ({verdict.decision}"
+            if verdict.downgraded_from:
+                outcome += f"; would have been {verdict.downgraded_from}"
+            outcome += "; some model cost unknown)" if run.cost_unknown else ")"
+            self.store.finish_run(run.run_id, outcome, run.cost_spent_usd)
         return verdict
 
     __call__ = handle
