@@ -93,6 +93,7 @@ _WRAPPERS: tuple[tuple[str, ...], ...] = (
     ("env",),
     ("time",),
     ("command",),
+    ("task-env",),  # adr eval's SWE-bench tasks: runs the command in the task's container
 )
 
 
@@ -122,13 +123,13 @@ def segment_runner(seg: list[str]) -> tuple[Runner, list[str]] | None:
         return "pytest", rest
     if base.startswith("python") and rest[:2] == ["-m", "pytest"]:
         return "pytest", rest[2:]
-    if base in ("jest", "vitest"):
+    if base in ("jest", "vitest", "mocha"):  # mocha's spec output parses the same way
         return "jest", rest
     if base in ("npm", "yarn", "pnpm") and rest[:1] in (["test"], ["t"]):
         return "jest", rest[1:]
     if base in ("npm", "pnpm", "yarn") and rest[:2] == ["run", "test"]:
         return "jest", rest[2:]
-    if base == "npx" and rest[:1] in (["jest"], ["vitest"]):
+    if base == "npx" and rest[:1] in (["jest"], ["vitest"], ["mocha"]):
         return "jest", rest[1:]
     if base == "go" and rest[:1] == ["test"]:
         return "go", rest[1:]
@@ -289,9 +290,13 @@ def _parse_jest(text: str, run: TestRun) -> None:
     for name in _JEST_FAIL.findall(text):
         run.cases[name] = "failed"
     m = _JEST_SUMMARY.search(text)
+    mocha = re.findall(r"^\s*(\d+) (passing|failing)\b", text, re.M)
     if m:
         for count, word in re.findall(r"(\d+) (passed|failed)", m.group(1)):
             setattr(run, word, int(count))
+    elif mocha:  # mocha's spec reporter: "12 passing (3s)" and "2 failing"
+        run.passed = sum(int(n) for n, word in mocha if word == "passing")
+        run.failed = sum(int(n) for n, word in mocha if word == "failing")
     else:
         run.passed = len(run.passing())
         run.failed = len(run.failing())

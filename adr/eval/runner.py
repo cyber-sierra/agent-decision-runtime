@@ -35,9 +35,10 @@ from pydantic import BaseModel, Field
 
 from adr import config as cfg
 from adr.core import paths
+from adr.eval import swebench
 from adr.eval.agent import AgentAuthError, AgentRequest, AgentRunner, is_api_error
 from adr.eval.arms import Arm, agent_env, configure_workspace, real_adr_bin, write_timing_wrapper
-from adr.eval.oracle import run_oracle
+from adr.eval.oracle import OracleResult, run_oracle
 from adr.eval.tasks import Task
 from adr.record.store import RecordStore
 from adr.verify.labelling import label_outcomes_from_oracle
@@ -243,11 +244,22 @@ def run_one(
         started_at=datetime.now(UTC).isoformat(),
         run_dir=str(run_dir),
     )
-    workspace = prepare_workspace(task, settings.workspace_root)
+    if task.image:  # SWE-bench Pro: the repository comes from the task's image, below
+        workspace = Path(tempfile.mkdtemp(prefix="adr-eval-sbp-", dir=settings.workspace_root))
+    else:
+        workspace = prepare_workspace(task, settings.workspace_root)
     # The agent sees this path, so it must not lead to the runs folder, where
     # earlier arms' oracle output and diffs are.
     log_dir = Path(tempfile.mkdtemp(prefix="adr-eval-log-"))
     try:
+        extra_path = None
+        if task.image:
+            try:
+                repo_dir = swebench.copy_repo(task.image, workspace)
+                extra_path = swebench.start_env(task.image, repo_dir, workspace, log_dir / "bin")
+            except (RuntimeError, OSError, subprocess.SubprocessError) as exc:
+                result.error = f"task environment: {exc}"  # a harness failure: not scored
+                return result
         configure_workspace(arm, workspace, settings.tier_models)
         timing_log = log_dir / "adr_calls.log"
         request = AgentRequest(
@@ -255,7 +267,7 @@ def run_one(
             prompt=task.prompt,
             session_id=run_id,
             plugin_dir=settings.plugin_dir if arm.uses_adr else None,
-            env=agent_env(arm, adr_bin=adr_bin, timing_log=timing_log),
+            env=agent_env(arm, adr_bin=adr_bin, timing_log=timing_log, extra_path=extra_path),
             timeout_s=task.timeout_s,
             transcript_path=run_dir / "transcript.jsonl",
         )
@@ -295,8 +307,13 @@ def run_one(
 
         _git(workspace, "add", "-A")
         (run_dir / "agent.diff").write_text(_git(workspace, "diff", "--cached", "HEAD"))
-        if result.error is None:
+        if result.error is None and task.image:
+            patch = _git(workspace, "diff", "--cached", "--binary", "HEAD")
+            passed, output = swebench.grade(task.image, task.path, patch, swebench.GRADE_TIMEOUT_S)
+            oracle = OracleResult(passed=passed, exit_code=0 if passed else 1, output=output)
+        elif result.error is None:
             oracle = run_oracle(task, workspace, settings.oracle_timeout_s)
+        if result.error is None:
             result.oracle_passed = oracle.passed
             result.oracle_exit_code = oracle.exit_code
             (run_dir / "oracle.txt").write_text(oracle.output)
@@ -316,6 +333,8 @@ def run_one(
                 ignore=shutil.ignore_patterns("*.sock", "daemon.pid", "daemon.lock"),
             )
     finally:
+        if task.image:
+            swebench.stop_env(workspace)
         shutil.rmtree(log_dir, ignore_errors=True)
         if settings.keep_workspaces:
             (run_dir / "workspace.txt").write_text(f"{workspace}\n")

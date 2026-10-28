@@ -31,7 +31,10 @@ _REDIRECTS = {">", ">>", ">|", "&>", "&>>"}
 _SHELLS = {"sh", "bash", "zsh", "dash", "ksh"}
 # Wrappers that run the command after them, and wrapper flags that take a value
 # (e.g. ``nice -n 5``).
-_WRAPPERS = {"sudo", "env", "time", "nohup", "nice", "timeout", "command", "exec", "builtin"}
+# task-env: adr eval's SWE-bench tasks run commands in the task's container through it.
+_WRAPPERS = {
+    "sudo", "env", "time", "nohup", "nice", "timeout", "command", "exec", "builtin", "task-env",
+}  # fmt: skip
 _WRAPPER_ARG_FLAGS = {"-u", "-g", "-n", "-s", "-k", "--signal", "--kill-after", "--user"}
 _GIT_GLOBAL_ARG = {"-C", "-c", "--git-dir", "--work-tree", "--namespace"}
 _GIT_GLOBAL_FLAG = {"--no-pager", "-P", "--no-optional-locks", "--bare", "--paginate", "-p"}

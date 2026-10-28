@@ -126,10 +126,30 @@ M5 has two parts, and both come before M2: 5a (5.0–5.5) is the loop, and 5b (5
 - The decisions below require the held-out set to be chosen before any policy tuning, and M5 is the first tuning. Choose the SWE-bench Pro subset for M3 (stratified by repo and language, sized for budget) and the SWE-rebench window after the current model's cutoff.
 - `adr/eval/suites/heldout.yaml` lists task IDs; its sha256 goes in this doc and in every M3 report. Nothing in M5 or M2 runs on it.
 
+**5.0 status (frozen 2026-10-28).**
+- **What's frozen:**
+  - `adr/eval/suites/heldout.yaml` holds 479 SWE-bench Pro V2 tasks from 8 repos: ansible, element-web, flipt, vuls, teleport, openlibrary, webclients and tutanota.
+  - It is pinned to the dataset's V2 (2.0.0) and the grader repo `scaleapi/SWE-bench_Pro-os@66f9276`.
+  - sha256 `5f7b91e88e301e1af945b18181d9f42bde53670a2ec8da2eece4a3f60db53596`.
+- **Order:** within a repo, by sha256 of the instance id; then repos interleaved round-robin. Any prefix is spread across repos and languages, so M3 declares how many held-out tasks it runs, from its budget, before running. That keeps the size open without reopening the freeze.
+- **Not loadable:** the held-out set can't be loaded by `adr eval` before M3.
+- **SWE-rebench window:** none exists yet. The newest monthly window is March 2026, before the current models' cutoff. Add one when a later window is published.
+
 ### 5.1 Development set and splits (`adr/eval/`)
 - Four tasks can't be split. The development set comes from public suites, not tasks we write: SWE-bench Pro tasks outside the held-out manifest, split by repo so no repo is on both sides, and SWE-rebench tasks from before the held-out window. Our four authored tasks stay in it as cheap, fast cases. New hand-written tasks only cover failure kinds the public suites miss.
 - `adr/eval/suites/dev.yaml` splits it into tuning (about 15 tasks), validation (about 30) and regression (replayed, so free); the M1 memo's failure counts can resize these.
 - Before the loop, a 1-seed check (about 10 public tasks plus our 4, at off, advise and gate: 42 runs) measures real per-run cost and time, replacing the estimates below. The learner's gate runs on validation, never on held-out. Step 4 of the design doc's loop says held-out; that conflicts with the decision that held-out is never tuned against, so validation takes its place.
+
+**5.1 status (2026-10-28).**
+- **Splits:** `adr/eval/suites/dev.yaml` (sha256 `dde0eee8…`) has 163 tasks from navidrome (Go), qutebrowser (Python) and NodeBB (JS). Tuning is 15 tasks (5 per repo), validation 30 (10 per repo), and 118 are spare.
+- **Running:** `adr eval --suite swebench-pro:<split>` runs them.
+- **How a task runs:**
+  - Its files are downloaded from the pinned grader commit and checked against its SHA256SUMS.
+  - The repository is copied out of the task's image (linux/amd64, emulated on Apple silicon).
+  - Claude Code runs on the host as for our own tasks, so ADR's plugin works unchanged.
+  - Project commands run in the task's container, with no network, through `task-env <command>`; ADR's parsers unwrap it.
+  - Grading runs the grader's own `tests/test.sh` on a fresh container with the agent's diff applied.
+- **Differences from SWE-bench Pro's locked protocol:** the agent runs on the host, not inside the container, and only the container is offline. That's fine for tuning. M3's held-out run should use the locked protocol, so its numbers compare with published ones.
 
 ### 5.2 Miner (`adr/policy/learner/mine.py`)
 - Groups records by `template_key` across runs and finds recurring failures: a required claim settled supported while the oracle failed, a block or advice on a run the oracle passed (false interventions), repeated guardrail hits, and claims that stayed unchecked.

@@ -156,6 +156,7 @@ def agent_env(
     *,
     adr_bin: Path | None = None,
     timing_log: Path | None = None,
+    extra_path: Path | None = None,
 ) -> dict[str, str]:
     """The agent's environment. This interpreter's bin directory goes first on
     PATH, so the agent's ``python`` and ``pytest`` are the oracle's."""
@@ -166,6 +167,8 @@ def agent_env(
     }
     bindir = str(Path(sys.executable).parent)
     env["PATH"] = os.pathsep.join([bindir, env["PATH"]]) if env.get("PATH") else bindir
+    if extra_path is not None:  # a SWE-bench task's `task-env`
+        env["PATH"] = os.pathsep.join([str(extra_path), env["PATH"]])
     if arm.uses_adr:
         if adr_bin is not None:
             env["ADR_BIN"] = str(adr_bin)
