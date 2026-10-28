@@ -145,3 +145,35 @@ def test_replay_cli(project: Path) -> None:
     )
     assert f"replayed {events} events" in proc.stdout
     assert paths.db_path(project).exists()
+
+
+def test_two_daemons_starting_at_once_leave_one_working(project: Path) -> None:
+    """Two sessions opening together used to start two daemons; the loser's
+    cleanup deleted the winner's socket and pid file, so every hook went
+    unchecked and `adr stop` couldn't find the orphan (audit finding 9)."""
+    procs = [
+        subprocess.Popen(
+            [sys.executable, "-m", "adr.cli", "serve", "--project", str(project)],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        for _ in range(2)
+    ]
+    try:
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline and all(p.poll() is None for p in procs):
+            time.sleep(0.05)
+        loser = next(p for p in procs if p.poll() is not None)
+        winner = next(p for p in procs if p is not loser)
+        assert b"already running" in loser.communicate()[1]
+        while time.monotonic() < deadline and not paths.socket_path(project).exists():
+            time.sleep(0.05)
+        assert winner.poll() is None and paths.socket_path(project).exists()
+        assert paths.pid_path(project).read_text() == str(winner.pid)
+        assert adr("status", "--project", str(project)).returncode == 0
+        assert adr("stop", "--project", str(project)).returncode == 0
+        winner.wait(timeout=10)
+    finally:
+        for p in procs:
+            if p.poll() is None:
+                p.kill()

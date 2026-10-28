@@ -37,8 +37,11 @@ def log_path(project: Path) -> Path:
 
 
 def socket_path(project: Path) -> Path:
+    # Resolved first: the hook may be given a symlinked path (/tmp on macOS) and
+    # the daemon the real one, and both must pick the same socket.
+    project = project.resolve()
     preferred = adr_dir(project) / "adr.sock"
     if len(str(preferred)) <= _MAX_SOCKET_PATH:
         return preferred
-    digest = hashlib.sha256(str(project.resolve()).encode()).hexdigest()[:12]
+    digest = hashlib.sha256(str(project).encode()).hexdigest()[:12]
     return Path("/tmp") / f"adr-{os.getuid()}" / f"{digest}.sock"

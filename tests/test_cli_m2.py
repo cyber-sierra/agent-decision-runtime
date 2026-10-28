@@ -212,3 +212,40 @@ def test_unknown_model_cost_is_unknown_in_the_eval(tmp_path: Path) -> None:
     store.close()
     metrics = record_metrics(paths.db_path(tmp_path), "r")
     assert metrics is not None and metrics.cost_usd is None and metrics.model_calls == 1
+
+
+def test_prune_deletes_old_unlabelled_runs_and_their_artifacts(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    import os
+    import sqlite3
+    import time
+
+    _prepare(tmp_path, 3)  # run0..run2, each with a stored evidence packet
+    from adr.core.session import RunState
+
+    store = RecordStore(paths.db_path(tmp_path))
+    for i in range(3):
+        store.ensure_run(
+            RunState(
+                run_id=f"run{i}", harness="claude_code", adapter_version="0", capability="gate"
+            )
+        )
+    store.add_label("run1/c", "run1", "supported", "human", "alice", None)
+    store.close()
+    conn = sqlite3.connect(paths.db_path(tmp_path))
+    conn.execute("UPDATE runs SET started_at = '2000-01-01T00:00:00+00:00'")
+    conn.commit()
+    conn.close()
+    artifacts = paths.artifacts_dir(tmp_path)
+    old = time.time() - 40 * 86400
+    for f in artifacts.glob("??/*"):
+        os.utime(f, (old, old))
+    fresh = ArtifactStore(artifacts).put_text("written just now, not yet recorded")
+
+    assert main(["prune", "--older-than", "30", "--project", str(tmp_path)]) == 0
+    assert "Deleted 2 runs and 2 artifacts" in capsys.readouterr().out
+    store = RecordStore(paths.db_path(tmp_path))
+    assert [v["run_id"] for v in store.model_verdicts()] == ["run1"]  # labelled: kept
+    store.close()
+    assert ArtifactStore(artifacts).exists(fresh)  # too new to prune

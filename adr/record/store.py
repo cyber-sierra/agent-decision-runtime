@@ -7,8 +7,10 @@ known at the end. Claim status history is kept as one row per change.
 from __future__ import annotations
 
 import json
+import re
 import sqlite3
 import threading
+import time
 import uuid
 from datetime import UTC, datetime
 from pathlib import Path
@@ -139,6 +141,22 @@ MIGRATIONS: tuple[str, ...] = (
 )
 
 
+_HASH = re.compile(r"\b[0-9a-f]{64}\b")
+
+
+def _statements(script: str) -> list[str]:
+    """Split a migration into its SQL statements, comments and strings respected."""
+    statements, current = [], ""
+    for line in script.splitlines(keepends=True):
+        current += line
+        if sqlite3.complete_statement(current):
+            statements.append(current)
+            current = ""
+    if current.strip():
+        statements.append(current)
+    return [s for s in statements if s.strip()]
+
+
 def _now() -> str:
     return datetime.now(UTC).isoformat()
 
@@ -149,16 +167,44 @@ class RecordStore:
             Path(path).parent.mkdir(parents=True, exist_ok=True)
         self._conn = sqlite3.connect(str(path), check_same_thread=False, isolation_level=None)
         self._conn.row_factory = sqlite3.Row
-        self._conn.execute("PRAGMA journal_mode=WAL")
+        self._wal()
         self._lock = threading.Lock()
         self._redact = redactor
         self._migrate()
 
+    def _wal(self) -> None:
+        """Switch to WAL. On a brand-new file two openers can collide here, and
+        SQLite's busy timeout doesn't cover this switch, so retry briefly."""
+        for attempt in range(50):
+            try:
+                self._conn.execute("PRAGMA journal_mode=WAL")
+                return
+            except sqlite3.OperationalError as exc:
+                if "locked" not in str(exc) or attempt == 49:
+                    raise
+                time.sleep(0.1)
+
     def _migrate(self) -> None:
+        """Bring the schema up to date. The write lock comes first and the version
+        is read under it, so two processes opening a new record at once (the
+        daemon and a CLI command) can't both create the tables."""
         with self._lock:
-            version = self._conn.execute("PRAGMA user_version").fetchone()[0]
-            for i, script in enumerate(MIGRATIONS[version:], start=version + 1):
-                self._conn.executescript(f"BEGIN;{script}PRAGMA user_version = {i};COMMIT;")
+            if self._conn.execute("PRAGMA user_version").fetchone()[0] == len(MIGRATIONS):
+                return
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                version = self._conn.execute("PRAGMA user_version").fetchone()[0]
+                for i, script in enumerate(MIGRATIONS[version:], start=version + 1):
+                    # One statement at a time: executescript would commit first,
+                    # dropping the lock.
+                    for statement in _statements(script):
+                        self._conn.execute(statement)
+                    self._conn.execute(f"PRAGMA user_version = {i}")
+                self._conn.execute("COMMIT")
+            except BaseException:
+                if self._conn.in_transaction:  # SQLite may already have rolled back
+                    self._conn.execute("ROLLBACK")
+                raise
 
     @property
     def schema_version(self) -> int:
@@ -390,6 +436,74 @@ class RecordStore:
             "   SELECT MAX(seq) FROM claims WHERE claim_id = k.claim_id)"
             " WHERE k.tier IN ('T2', 'T3') AND k.score IS NOT NULL ORDER BY k.rowid"
         )
+
+    _RUN_TABLES = (
+        "events",
+        "unchecked",
+        "claims",
+        "claim_edges",
+        "evidence",
+        "checks",
+        "objections",
+        "verdicts",
+        "runs",
+    )
+
+    def prune_runs(self, started_before: str) -> list[str]:
+        """Delete runs started before the ISO time, with everything recorded for
+        them, and return their ids. Runs with labels stay: labels are the ground
+        truth calibration fits against, and need their claims and verdicts."""
+        with self._lock:
+            ids = [
+                r[0]
+                for r in self._conn.execute(
+                    "SELECT run_id FROM runs WHERE started_at < ?"
+                    " AND run_id NOT IN (SELECT run_id FROM labels)",
+                    (started_before,),
+                ).fetchall()
+            ]
+            if not ids:
+                return []
+            marks = ",".join("?" * len(ids))
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                for table in self._RUN_TABLES:
+                    self._conn.execute(f"DELETE FROM {table} WHERE run_id IN ({marks})", ids)
+                self._conn.execute("COMMIT")
+            except BaseException:
+                if self._conn.in_transaction:  # SQLite may already have rolled back
+                    self._conn.execute("ROLLBACK")
+                raise
+        return ids
+
+    def referenced_hashes(self) -> set[str]:
+        """Every artifact hash the record still points at."""
+        found: set[str] = set()
+        with self._lock:
+            for sql in (
+                "SELECT artifact_hash FROM evidence",
+                "SELECT evidence_hash FROM checks WHERE evidence_hash IS NOT NULL",
+                "SELECT payload_json FROM events",
+                "SELECT claim_json FROM claims",
+                "SELECT verdict_json FROM verdicts",
+            ):
+                for (text,) in self._conn.execute(sql):
+                    found.update(_HASH.findall(text or ""))
+        return found
+
+    def vacuum(self) -> None:
+        with self._lock:
+            self._conn.execute("VACUUM")
+
+    def run_spend(self, run_id: str) -> tuple[float, bool]:
+        """What the run's checks have cost so far, and whether any cost is unknown."""
+        with self._lock:
+            total, unknown = self._conn.execute(
+                "SELECT COALESCE(SUM(cost_usd), 0), COALESCE(MAX(cost_unknown), 0)"
+                " FROM checks WHERE run_id = ?",
+                (run_id,),
+            ).fetchone()
+        return float(total), bool(unknown)
 
     def evidence_for_run(self, run_id: str) -> list[dict[str, Any]]:
         return self._all("SELECT * FROM evidence WHERE run_id = ? ORDER BY rowid", (run_id,))

@@ -6,6 +6,8 @@ import time
 from pathlib import Path
 from typing import Any
 
+import pytest
+
 from adr.core.events import ActionResult, Capability, DecisionEvent
 from adr.core.session import RunState
 from adr.core.verdict import Verdict
@@ -191,3 +193,40 @@ def test_different_runs_are_not_serialized(runtime: Runtime) -> None:
         v["run_id"]
         for v in runtime.store.verdicts_for_run("a") + runtime.store.verdicts_for_run("b")
     } == {"a", "b"}
+
+
+def test_the_daemon_keeps_a_bounded_number_of_runs(
+    runtime: Runtime, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Every session's state stayed in memory for the daemon's life (audit finding 18)."""
+    import adr.runtime as rt_module
+
+    monkeypatch.setattr(rt_module, "MAX_RUNS", 3)
+    for i in range(5):
+        runtime.handle(_event(run_id=f"r{i}"))
+    assert list(runtime._runs) == ["r2", "r3", "r4"]
+    runtime.handle(_event(run_id="r2"))  # touching a run keeps it
+    runtime.handle(_event(run_id="r5"))
+    assert list(runtime._runs) == ["r4", "r2", "r5"]
+
+
+def test_an_observed_stop_that_would_block_says_so(runtime: Runtime) -> None:
+    runtime.handle(_event(run_id="o1", capability="observe"))
+    run = runtime.store.get_run("o1")
+    assert run is not None and run["outcome"] == "stopped (allow; would have been block)"
+
+
+def test_an_evicted_run_keeps_its_spend(runtime: Runtime, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Coming back after eviction used to restart spend at $0, resetting the cap."""
+    import adr.runtime as rt_module
+
+    monkeypatch.setattr(rt_module, "MAX_RUNS", 2)
+    runtime.handle(_event(run_id="a"))
+    runtime.store.record_check(
+        run_id="a", claim_id="c", tier="T3", method="judge", result="x", cost_usd=0.4
+    )
+    runtime.handle(_event(run_id="b"))
+    runtime.handle(_event(run_id="c"))  # evicts "a"
+    assert "a" not in runtime._runs
+    runtime.handle(_event(run_id="a"))
+    assert runtime._runs["a"].cost_spent_usd == 0.4

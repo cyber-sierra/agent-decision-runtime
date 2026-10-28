@@ -48,3 +48,14 @@ class ArtifactStore:
 
     def exists(self, digest: str) -> bool:
         return self._path(digest).exists()
+
+    def prune(self, keep: set[str], older_than: float) -> int:
+        """Delete artifacts not in ``keep`` and last written before the epoch time
+        ``older_than``, so one a live run just stored and hasn't yet recorded
+        survives. Returns how many were deleted."""
+        deleted = 0
+        for path in self.root.glob("??/*"):
+            if path.name not in keep and path.stat().st_mtime < older_than:
+                path.unlink(missing_ok=True)
+                deleted += 1
+        return deleted

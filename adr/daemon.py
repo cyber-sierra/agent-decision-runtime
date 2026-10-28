@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import fcntl
 import hashlib
 import os
 import signal
@@ -145,11 +146,18 @@ def serve(project: Path) -> None:
     """Run the daemon in the foreground until SIGTERM or Ctrl-C."""
     project = project.resolve()
     sock = paths.socket_path(project)
-    if is_running(project):
-        raise SystemExit(f"adr daemon already running for {project}")
-    sock.parent.mkdir(parents=True, exist_ok=True)
     adr_dir = paths.adr_dir(project)
     adr_dir.mkdir(parents=True, exist_ok=True)
+    # One daemon per project. Two sessions starting together both get here; the
+    # lock lets one through, and only that one ever touches the socket and pid
+    # file, so the other can't delete the live daemon's files on its way out.
+    lock = open(adr_dir / "daemon.lock", "a")  # noqa: SIM115 - held for the process's life
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        lock.close()
+        raise SystemExit(f"adr daemon already running for {project}") from None
+    sock.parent.mkdir(parents=True, exist_ok=True)
     ignore = adr_dir / ".gitignore"
     if not ignore.exists():
         ignore.write_text("# ADR's local record and config; not for version control.\n*\n")
@@ -173,6 +181,7 @@ def serve(project: Path) -> None:
         pid_file.unlink(missing_ok=True)
         sock.unlink(missing_ok=True)
         runtime.store.close()
+        lock.close()
 
 
 def start(project: Path, wait_s: float = 5.0) -> bool:

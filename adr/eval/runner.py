@@ -313,7 +313,7 @@ def run_one(
             shutil.copytree(
                 adr_dir,
                 run_dir / paths.ADR_DIRNAME,
-                ignore=shutil.ignore_patterns("*.sock", "daemon.pid"),
+                ignore=shutil.ignore_patterns("*.sock", "daemon.pid", "daemon.lock"),
             )
     finally:
         shutil.rmtree(log_dir, ignore_errors=True)
