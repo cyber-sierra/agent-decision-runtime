@@ -77,6 +77,18 @@ def test_request_shape_and_result() -> None:
     assert client.timeout == 3
 
 
+def test_numeric_bounds_are_not_sent_to_claude() -> None:
+    from adr.verify.judge import SCHEMA as JUDGE_SCHEMA
+
+    client = StubClient(_reply("{}"))
+    AnthropicModel(client=client).generate(
+        system="s", prompt="p", schema=JUDGE_SCHEMA, max_tokens=100, timeout_s=3
+    )
+    sent = client.kwargs["output_config"]["format"]["schema"]
+    assert sent["properties"]["probability"] == {"type": "number"}
+    assert JUDGE_SCHEMA["properties"]["probability"]["maximum"] == 1  # not mutated
+
+
 def test_fallback_model_is_recorded_and_priced() -> None:
     client = StubClient(_reply("{}", model="claude-sonnet-5-5"))
     result = _generate(AnthropicModel(client=client))
@@ -186,6 +198,7 @@ def test_openai_compatible_model(stub_server: str, monkeypatch: pytest.MonkeyPat
     assert (result.input_tokens, result.output_tokens, result.cost_usd) == (10, 3, None)
     sent = _Stub.seen[0]
     assert sent["path"] == "/v1/chat/completions" and sent["auth"] == "Bearer sk-test"
+    assert sent["max_completion_tokens"] == 50 and "max_tokens" not in sent
     assert sent["response_format"]["json_schema"]["schema"] == {"type": "object"}
     _Stub.reply = {"choices": [{"message": {"refusal": "no"}}]}
     with pytest.raises(ModelError, match="refused"):

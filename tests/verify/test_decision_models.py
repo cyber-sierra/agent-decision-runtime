@@ -152,7 +152,7 @@ def test_build_and_cache(tmp_path: Path) -> None:
 )
 def test_jev_live() -> None:
     d = JevDecisions(
-        os.environ.get("ADR_JEV_MODEL", "jev-1.13"), os.environ["ADR_JEV_ENDPOINT"]
+        os.environ.get("ADR_JEV_MODEL", "jev-latest"), os.environ["ADR_JEV_ENDPOINT"]
     ).decide(PACKET, 10)
     assert 0 <= d.score <= 1
 
