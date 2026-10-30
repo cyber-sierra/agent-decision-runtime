@@ -223,3 +223,18 @@ def test_cached_model_pays_once(tmp_path: Path) -> None:
 def test_model_family() -> None:
     assert model_family("anthropic:claude-opus-5-5") == model_family("claude-opus-5") == "claude"
     assert model_family("openai:gpt-6-luna") == "gpt"
+
+
+def test_an_anthropic_model_can_read_its_key_from_a_named_variable(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    pytest.importorskip("anthropic")
+    model = model_from_spec("anthropic:claude-sonnet-5-5", api_key_env="ADR_ANTHROPIC_API_KEY")
+    assert isinstance(model, AnthropicModel) and model.api_key_env == "ADR_ANTHROPIC_API_KEY"
+    monkeypatch.delenv("ADR_ANTHROPIC_API_KEY", raising=False)
+    with pytest.raises(ModelError, match="ADR_ANTHROPIC_API_KEY is not set"):
+        model.generate(system="s", prompt="p", schema={}, max_tokens=10, timeout_s=1)
+    # Set, it is the key the client uses, whatever ANTHROPIC_API_KEY holds.
+    monkeypatch.setenv("ADR_ANTHROPIC_API_KEY", "sk-adr")
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-agent")
+    assert model._get_client().api_key == "sk-adr"
