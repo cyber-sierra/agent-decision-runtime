@@ -52,11 +52,16 @@ def test_agent_env_scrubs_adr_and_points_hooks_at_the_wrapper(tmp_path: Path) ->
         "ADR_DECOMPOSER_MODEL": "anthropic:x",
         "ADR_BIN": "/elsewhere/adr",
         "CLAUDE_PROJECT_DIR": "/elsewhere",
+        "ADR_POLICY": "/elsewhere/policy.yaml",
     }
     wrapper, log = tmp_path / "adr", tmp_path / "calls.log"
     gate = agent_env(ARMS["gate"], base, adr_bin=wrapper, timing_log=log)
     assert gate["ADR_BIN"] == str(wrapper) and gate[TIMING_LOG_ENV] == str(log)
     assert "ADR_DECOMPOSER_MODEL" not in gate and "CLAUDE_PROJECT_DIR" not in gate
+    assert "ADR_POLICY" not in gate
+    candidate = tmp_path / "candidate.yaml"
+    assert agent_env(ARMS["gate"], base, policy=candidate)["ADR_POLICY"] == str(candidate)
+    assert "ADR_POLICY" not in agent_env(ARMS["off"], base, policy=candidate)
     assert gate["PATH"].split(":")[0] == str(Path(sys.executable).parent)
     assert gate["HOME"] == "/home/x"
     off = agent_env(ARMS["off"], base, adr_bin=wrapper, timing_log=log)
@@ -194,3 +199,18 @@ def test_tier_arms_copy_their_models_into_the_workspace(tmp_path: Path) -> None:
     check_tier_models([ARMS["gate+t2t3"]], models)
     with pytest.raises(ValueError, match="needs a judge model"):
         check_tier_models([ARMS["gate+t2t3"]], cfg.Config(decision=models.decision))
+
+
+def test_a_session_that_carries_on_adds_up_its_turns() -> None:
+    """Background tasks finishing after the first result add result messages;
+    keeping only the last one recorded a 24-turn run as 1 turn."""
+    lines = [
+        '{"type": "result", "num_turns": 24, "duration_ms": 349140, "total_cost_usd": 0.0218}',
+        '{"type": "assistant"}',
+        '{"type": "result", "num_turns": 1, "duration_ms": 4830, "total_cost_usd": 0.0226}',
+        '{"type": "result", "num_turns": 1, "duration_ms": 2861, "total_cost_usd": 0.0233}',
+    ]
+    final = parse_stream(lines)
+    assert final is not None
+    assert (final["num_turns"], final["duration_ms"]) == (26, 356831)
+    assert final["total_cost_usd"] == 0.0233  # already a running total

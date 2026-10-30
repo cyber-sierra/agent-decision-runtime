@@ -2,6 +2,93 @@
 
 **Build order (2026-10-26):** M0 → M1 → M5 → M2 → M3 → M4 → M6. The learning loop comes before the model tiers. Milestone labels keep their numbers so references in the code and the design doc stay valid.
 
+## Revision, proposed 2026-10-30: cover every claim, not a few templates (for review)
+
+**Why.** ADR's aim is to cover as many failures as possible: break the user's request into claims that cover all of it, challenge them, verify each with the deterministic checks, the decision models (Jev, OpenAI Decisions) or the judge, record every decision, and learn from what the judges and the hidden tests say. The pieces exist, but the slice we run is much narrower:
+
+| The aim | Built | Used so far |
+|---|---|---|
+| Claims that cover the whole request | The LLM decomposer adds request-specific claims beside the templates | Never on in an eval: `configure_workspace` sets the level and tiers, not a decomposer. Every run so far had only the 2–3 template claims of its task type. Nothing measures whether the claims cover the request |
+| An adversarial check on the claims | The critic is designed (design doc, "Adversarial critic") | Configured only, never run; scheduled for M4 |
+| Each claim checked by a model when no deterministic check can settle it | T2 and T3 work live; the router climbs T0 → T3 | The decomposer may only pick deterministic checks (`DECOMPOSER_KINDS`). The models settle one kind, `evidence_validity`, which isn't required, and only advise until calibrated |
+| A decision at every step | Every hook event is recorded: the request, each tool call before and after, each stop | Per tool call. Claude Code has no hook per model turn |
+| Learning from judges and outcomes | The M5 loop: mine, propose, try, keep | Learns only from hidden-test outcomes, and may change only gate rules and templates |
+| The user picks the models | `/adr:setup` asks for the T2 model, decomposer, judge and level | Nothing prompts for it: until a user runs it, ADR runs deterministic checks only, every model role off |
+
+**Model roles are the user's choice.** The decomposer, T2 backend (Jev, OpenAI Decisions or an LLM), judge and critic are all picked in `/adr:setup`. The choices in this section are only for our own runs: Sonnet 5.5 for the decomposer and critic, OpenAI Decisions for T2.
+
+**Calibration changes from per-claim labels to run outcomes.** A model verdict still only advises until it is shown to be trustworthy. What changes is what "trustworthy" is measured on. Claims are ADR's means to a better outcome, not the outcome, and the benchmarks already label every run's outcome. So instead of labelling each claim by hand, we calibrate the decision ADR actually makes, "the agent is done", against the hidden tests:
+- **The bar:** when ADR lets the agent stop because every required claim is supported, the hidden tests pass at least 95% of the time (the 95% interval's lower bound), per (model, version) settling those claims.
+- **Finer labels for free:** SWE-bench graders list the fail-to-pass tests (the fix works) and the pass-to-pass tests (nothing else broke), giving separate outcome labels for `outcome` and `preserved_behavior` claims (to confirm against the pinned grader's output).
+- **Which claim or model was wrong** when a run fails with every claim supported is the learning loop's job (R6), not a precondition.
+- No hand labelling is needed. `adr label` stays for spot audits.
+
+**What stays.** The held-out freeze; advise-only until calibrated; the risk gate frozen against the proposer; adoption as a human decision; the M5 code (miner, regression suite, proposer, trial, keep, cycle), which gains signals rather than being replaced.
+
+### R1. The decomposer in every eval
+- New arms with request claims: `gate+d`, `gate+d+t2`, `gate+d+t2t3` (and `advise+...`), plus the same with the critic (R2). The decomposer model comes from the project config, like the tiers, and its claims and cost are in each result.
+- Measure: claims per run by kind, decomposer cost and latency, claims dropped by validation.
+
+### R2. Vetting the claims: a relevance check and the critic, right after the claims are made
+- **Relevance check, per claim:** the T2 decision model gets one yes/no question for each decomposer claim, "does the request require this?" (about 0.3 seconds and a fraction of a cent each). A "no" keeps the claim as advice only, so an invented requirement can't block. This asks whether a claim belongs to the request, not whether it holds in the code. It can err both ways: keep an invented claim (a false block now needs the decomposer and this check to both be wrong) or demote a real one (lost coverage). Both show up in the outcomes: an invented claim blocks on runs the hidden tests pass, and a demoted real one appears in coverage misses (R3).
+- **At task start,** the critic reviews the claim set against the request: requirements no claim covers, claims that don't follow from the request, claims that contradict or don't connect to each other. Missing claims are added with source `critic`; the rest become objections.
+- **At completion,** it challenges high-risk claims the router marked supported, as designed: at most three objections per claim, each with a check or an evidence pointer, settled by running the check, one round, no debate.
+- Its objections are settled by checks, so it needs no calibration to be useful. Valid objections feed the miner and the regression suite (as in the design doc). Measure: objection precision (share whose check refuted the claim), claims added per run, and paired outcomes with the critic on and off.
+- It is a separate model role in `/adr:setup`, ideally from a different family than the agent.
+
+### R3. Coverage and coherence as metrics
+- **Model-judged, per run:** the claim set's coverage of the request (the requirements left uncovered) and its coherence (contradictions, orphan claims, missing parent links). The critic produces this at task start (R2); a decision model can answer "is this requirement covered?" per requirement once they are listed.
+- **Objective, from outcomes:** a run where every required claim was supported but the hidden tests failed is a coverage miss, a requirement no claim captured (or a wrong verdict, which R6 separates). Its rate, per arm, is the ground-truth coverage number, and it scores the model-judged coverage above.
+- Reported per arm in every eval summary beside success, false interventions and cost.
+
+### R4. Request claims checked by the models
+- The decomposer may pick `decide` and `judge` checks for its claims, with evidence selectors (request, diff, test output, test source).
+- **Whether a decomposer claim can block** is decided from measurement, not by waiting for calibration:
+  - Decomposer claims that pass the relevance check (R2) are required, and in the eval they block at gate from day one, so the `gate+d` arms measure the false blocks they cause: blocks on runs whose hidden tests passed, per claim source (template, decomposer, critic).
+  - For gate users, decomposer claims block once that measured false-block rate is inside the trial's false-intervention bound; until then they advise. The shipped default level is `advise`, so this only affects users who opted into `gate`.
+- Separately, a model's verdict that a claim *holds* still only advises until that model is calibrated (R5). A required claim whose remaining checks are all uncalibrated model checks is not a gap: it advises and never blocks.
+- The router's thresholds grow from `evidence_validity` to every kind: `outcome`, `preserved_behavior`, `state`, `scope`, `assumption`.
+
+### R5. Calibration on run outcomes (the main line)
+Model verdicts can block only once calibrated, so outcome-labelled runs are the bottleneck. Sources, cheapest first:
+1. **Our own runs** (built): every eval run's hidden-test result, and the fail-to-pass / pass-to-pass split where the grader gives it.
+2. **Published SWE-bench Pro trajectories, dev repos only** (new): a converter from SWE-Agent trajectories to ADR events, so published runs of five models replay through ADR with the decomposer, the critic and the T2 backends, labelled by their published result. Thousands of judged, labelled runs without agent runs, and how often ADR would have flagged each model's failures and passes. Source: `tarsur385/swebench-pro-top5-trajectories` (about 840 MB); Scale's repo has per-task runs for other models. Held-out repos are never replayed.
+- Each backend a user can pick needs its own calibration; replaying these runs through a new backend costs cents. Jev's data terms must allow sending packets before Jev is calibrated on them.
+- Exit: per (model, version), the "done" decision clears the bar above, or that model stays advise-only.
+
+### R6. Learning from judges, critic and coverage, in Harness²'s fuller scope
+- New miner patterns: every claim supported but the hidden tests failed (a coverage miss or a wrong verdict, split by whether the critic or a later check found the gap); a model said refuted and the run passed anyway; valid critic objections; kinds the models mostly abstain on.
+- What the proposer may change grows from gate rules and templates to: evidence selectors and judge questions per claim kind, the decomposer's and critic's limits and guidance, and the feedback text the agent gets. The guidance and feedback text move from code into the policy file, so the learner still changes only the policy.
+- Still out of the learner's reach: the risk gate (as in 5.3), the 0.95 bar and calibration itself.
+- The trial is unchanged: regression suite, tuning, validation, then a person keeps or rejects.
+
+### R7. First-run setup in the plugin
+- When a project has no ADR config, the session-start message asks the user to run `/adr:setup`, so they pick their models before the first task rather than running with every model role off.
+- `/adr:setup` adds the critic as a role, and stops saying it stays off until M4.
+
+### R8. Per-turn records (later)
+- Each Claude Code hook payload names the session's transcript. Reading the assistant's turns from it at each hook would record what the agent said at every step, so its claims ("this fixes X") are reconciled as they're made, not only at the stop. Lower priority than R1–R7.
+
+### Order and what it replaces
+- R1 → R2 → R3 → R4 → R5 → R6, with R7 alongside R1 (small) and R8 after. R5's converter can start beside R1.
+- The critic moves from M4 to here. M4 keeps pentest, browsing and the SDK adapter.
+- M5's remaining step (5.8, the learned-policy arm and memo) is folded in: the memo reports R1–R6 as well.
+- M2's exit gate changes its precision bar from "per claim kind, on held-apart labels" to the run-outcome bar above; 2.6's hand labelling becomes optional audits.
+- The 1-seed check running now (deterministic gate only, plus a `gate+t2` arm) is the baseline R1–R6 are measured against.
+
+### Cost and risk
+- Per run: one decomposer call, one T2 relevance question per decomposer claim, one critic call at start and one at completion on high-risk runs, one T2 call per model-checked claim (fractions of a cent), and the judge only where T2 abstains, all under the per-run cost cap.
+- More claims and objections mean more advice, and the agent may spend turns on it. Advice volume and its effect on success and time are measured per arm.
+- Calibrating the "done" decision as a whole can hide a model that is good on one claim kind and poor on another. The per-kind miner patterns (R6) are how that shows up; if it does, the bar can be split per kind for that model.
+- Model-judged coverage is itself a model's opinion; it is trusted only as far as it agrees with the outcome-based coverage miss rate.
+- The converter is real work: SWE-Agent's edit and submit commands must map onto ADR's actions and test runs. It is checked against hand-read trajectories before its runs are used.
+
+### Decisions needed
+1. ~~The decomposer's model.~~ *Decided 2026-10-30:* every model role is the user's choice in `/adr:setup`; our runs use Sonnet 5.5 for the decomposer and critic, and OpenAI Decisions for T2.
+2. ~~Hand labelling.~~ *Decided 2026-10-30:* not needed; calibration uses run outcomes.
+3. ~~Whether decomposer claims may block.~~ *Decided 2026-10-30:* yes, after the relevance check (R2). They block in the eval from day one, and for gate users once their measured false-block rate is inside the trial's bound (R4).
+4. The 840 MB download for R5's second source.
+
 ## Context
 
 `docs/03-system-design.md` sets out the Agent Decision Runtime (ADR): a local Python daemon that sits beside an agent harness. It turns hook events into claims, settles them with the cheapest reliable check, and returns allow, advise, block or ask-human. Every verdict is written to a replayable decision record. The repo is currently empty apart from `LICENSE` (Apache-2.0) and `docs/`, so this is a greenfield build.
@@ -126,26 +213,75 @@ M5 has two parts, and both come before M2: 5a (5.0–5.5) is the loop, and 5b (5
 - The decisions below require the held-out set to be chosen before any policy tuning, and M5 is the first tuning. Choose the SWE-bench Pro subset for M3 (stratified by repo and language, sized for budget) and the SWE-rebench window after the current model's cutoff.
 - `adr/eval/suites/heldout.yaml` lists task IDs; its sha256 goes in this doc and in every M3 report. Nothing in M5 or M2 runs on it.
 
+**5.0 status (frozen 2026-10-28).**
+- **What's frozen:**
+  - `adr/eval/suites/heldout.yaml` holds 479 SWE-bench Pro V2 tasks from 8 repos: ansible, element-web, flipt, vuls, teleport, openlibrary, webclients and tutanota.
+  - It is pinned to the dataset's V2 (2.0.0) and the grader repo `scaleapi/SWE-bench_Pro-os@66f9276`.
+  - sha256 `5f7b91e88e301e1af945b18181d9f42bde53670a2ec8da2eece4a3f60db53596`.
+- **Order:** within a repo, by sha256 of the instance id; then repos interleaved round-robin. Any prefix is spread across repos and languages, so M3 declares how many held-out tasks it runs, from its budget, before running. That keeps the size open without reopening the freeze.
+- **Not loadable:** the held-out set can't be loaded by `adr eval` before M3.
+- **SWE-rebench window:** none exists yet. The newest monthly window is March 2026, before the current models' cutoff. Add one when a later window is published.
+
 ### 5.1 Development set and splits (`adr/eval/`)
 - Four tasks can't be split. The development set comes from public suites, not tasks we write: SWE-bench Pro tasks outside the held-out manifest, split by repo so no repo is on both sides, and SWE-rebench tasks from before the held-out window. Our four authored tasks stay in it as cheap, fast cases. New hand-written tasks only cover failure kinds the public suites miss.
 - `adr/eval/suites/dev.yaml` splits it into tuning (about 15 tasks), validation (about 30) and regression (replayed, so free); the M1 memo's failure counts can resize these.
 - Before the loop, a 1-seed check (about 10 public tasks plus our 4, at off, advise and gate: 42 runs) measures real per-run cost and time, replacing the estimates below. The learner's gate runs on validation, never on held-out. Step 4 of the design doc's loop says held-out; that conflicts with the decision that held-out is never tuned against, so validation takes its place.
 
+**5.1 status (2026-10-28).**
+- **Splits:** `adr/eval/suites/dev.yaml` (sha256 `dde0eee8…`) has 163 tasks from navidrome (Go), qutebrowser (Python) and NodeBB (JS). Tuning is 15 tasks (5 per repo), validation 30 (10 per repo), and 118 are spare.
+- **Running:** `adr eval --suite swebench-pro:<split>` runs them.
+- **How a task runs:**
+  - Its files are downloaded from the pinned grader commit and checked against its SHA256SUMS.
+  - The repository is copied out of the task's image (linux/amd64, emulated on Apple silicon).
+  - Claude Code runs on the host as for our own tasks, so ADR's plugin works unchanged.
+  - Project commands run in the task's container, with no network, through `task-env <command>`; ADR's parsers unwrap it.
+  - Grading runs the grader's own `tests/test.sh` on a fresh container with the agent's diff applied.
+- **Differences from SWE-bench Pro's locked protocol:** the agent runs on the host, not inside the container, and only the container is offline. That's fine for tuning. M3's held-out run should use the locked protocol, so its numbers compare with published ones.
+- **Smoke test (2026-10-28, one navidrome task, Apple silicon, emulated amd64):**
+  - The image pull took 2 minutes. Grading takes about 30 seconds: the reference fix resolves and an empty patch doesn't.
+  - Runs with a Haiku agent took about 10 minutes each and cost about $0.02. Both the `off` and `gate` arms resolved the task.
+- **Learning for M5:** emulated builds are slow, so agents often send test output to a file and read it later. ADR can't see those runs, so "no full suite run was seen" fires though the agent ran one. That's the main source of false blocks on these tasks so far.
+
 ### 5.2 Miner (`adr/policy/learner/mine.py`)
 - Groups records by `template_key` across runs and finds recurring failures: a required claim settled supported while the oracle failed, a block or advice on a run the oracle passed (false interventions), repeated guardrail hits, and claims that stayed unchecked.
 - Output: patterns ranked by count, each with example run IDs and the policy rules involved.
+
+**5.2 status (2026-10-30).** Built: `adr learn mine RESULTS...`. Each pattern counts once per run. A stop on a required claim that was refuted at the time is a catch, not a false intervention, even when the run went on to pass. `ADR_POLICY` (environment only, so the agent can't swap it) and `adr eval --policy FILE` pin a candidate policy, and each result records the `version@hash` that ran. Not yet run on real eval records.
 
 ### 5.3 Proposer (`adr/policy/learner/propose.py`)
 - A gateway model (the decomposer's provider; no new one is needed) drafts a policy diff aimed at one pattern. The diff must validate against `adr/policy/schema.py` and touch only the policy file.
 - The prompt version is pinned in the record. Rejected diffs are fingerprinted and not proposed again.
 
+**5.3 status (2026-10-30).** Built: `adr learn propose RESULTS... [--pattern N] [--model provider:model]` (default: the decomposer's model).
+- **What the model returns:** find-and-replace edits on the policy text, never code. ADR sets `version` and `parent` in place, so the file's comments survive and the review diff shows only the change.
+- **Validation:** the schema (check kinds from the catalog included); a real change in meaning; not a fingerprint in `rejected.txt`. A fingerprint is the sha256 of the validated policy without its version, so rewording YAML doesn't dodge a rejection. An unusable draft is retried with the reason, up to 3 times.
+- **Protected:** a candidate may not remove or make reversible any entry of `gate.commands.external` or `gate.tools.external`, nor change `gate.risk` or `gate.commands.unparsable`. A gate that never fires has no false alarms, so the trial would otherwise reward switching it off.
+- **Output:** `.adr/learn/proposals/<fingerprint>.yaml` plus a `.json` with the pattern, rationale, diff, model, prompt version (`propose-1`) and cost. It moves into the record's `policy_versions` table on adoption (5.5).
+- **First live call (Sonnet 5.5, fixture run, $0.014):** a valid one-line diff that made the outcome claim advisory. `adr learn regress` showed it fixed nothing, since the run was also blocked on another claim. That is what 5.4's trial is for.
+
 ### 5.4 Try and gate (`adr/policy/learner/trial.py`, `adr/eval/`)
 - A policy version is an eval arm. The candidate runs paired with the current policy on the same tuning tasks with 1 seed, and only candidates that improve on tuning go on to validation, also with 1 seed. Statistical power comes from more tasks rather than more seeds. The current policy's runs are reused across candidates until a new version is adopted.
-- Adopt only if validation success rises beyond the paired-bootstrap interval, false interventions and cost stay inside configured bounds, and the regression suite (5.6) passes.
+- Adopt only if validation success rises beyond the paired-bootstrap interval, false interventions and cost stay inside configured bounds, and the regression suite (5.6) passes. *Widened 2026-10-30:* a candidate that lowers false interventions may also be adopted without a success rise, if success shows no loss (see the 5.4 status).
+
+**5.4 status (2026-10-30).** Built: `adr learn try CANDIDATE --cases DIR [--parent FILE] [--arm gate] [--tuning swebench-pro:tuning] [--validation swebench-pro:validation]`.
+- **Order, cheapest first:** the regression suite (no agent; any regression rejects), then tuning, then validation. Each run is one seed, with the policy pinned through `ADR_POLICY`.
+- **Tuning's bar:** more tasks pass, or as many pass with fewer false interventions.
+- **Validation's bar, either of two paths:**
+  - *Success rises:* the success delta's paired-bootstrap 95% interval is above 0, and the false-intervention rate rises by at most `--max-false-rise` (default 0).
+  - *False interventions fall with no success loss (decided 2026-10-30):* the false-intervention rate drops, the success delta is at least 0, and its interval reaches no lower than `-max-success-loss` (default 0.1, about 3 of 30 validation tasks). This is a non-inferiority test: runs are noisy even under one policy, so "not one task lost" would reject nearly everything.
+  - On both paths, cost per run is at most `--max-cost-ratio` times the parent's (default 1.1), and unknown cost fails.
+- **False interventions are compared over the pairs both policies passed.** Only a passed run can have one, so a candidate that passes more would otherwise look worse.
+- **Parent runs** are cached in `.adr/learn/baselines/` per (parent hash, a hash of ADR's code and plugin, stage, arm, agent model, and the tier config for model-tier arms) and reused across candidates; only missing tasks run. Each trial writes `.adr/learn/trials/<hash>/report.json`.
+- Tested with a scripted agent only; no live trial has run.
 
 ### 5.5 Keep or reject (`adr/policy/store.py`, `adr/cli.py`)
 - An adopted diff becomes a new policy version with its `parent` set and its evidence attached: the run IDs, the paired deltas and the pattern it targeted. Rejections are logged with the same evidence.
 - `adr learn mine | propose | try | status`.
+
+**5.5 status (2026-10-30).** Built: `adr learn keep CANDIDATE [--to FILE] [--force]`, `adr learn reject CANDIDATE [--reason ...]` and `adr learn status`.
+- **Keep** writes the candidate over the current policy file (default: the checkout's `adr/policy/default.yaml`), so adoption is an ordinary diff to review and commit, and rollback is reverting it. The next cycle's parent is that file. It records the version in the record's `policy_versions` table with its parent hash, the diff, and the evidence: the proposal's pattern and rationale, and the trial report with its paired deltas and run IDs.
+- **Keep refuses** a candidate with no trial report, a trial that didn't adopt, or a trial run against a policy other than the current one. `--force` overrides the first two and the third, and is recorded as forced.
+- **Reject** adds the fingerprint to `rejected.txt`, so it's never proposed or kept again. Both decisions append to `.adr/learn/decisions.jsonl`; `adr learn status` lists every proposal with its trial result and decision.
 
 ### 5b: Making it safe to keep running
 
@@ -153,9 +289,20 @@ M5 has two parts, and both come before M2: 5a (5.0–5.5) is the loop, and 5b (5
 - Every refuted required claim and every false intervention becomes a content-addressed case: a recorded trajectory plus the expected verdict.
 - The replay adapter runs the suite against each candidate policy with no live agent runs, so it is cheap enough to run on every candidate and in CI.
 
+**5.6 status (2026-10-30).** Built in `adr/eval/regression.py`: `adr learn cases RESULTS... --into DIR` and `adr learn regress DIR --policy FILE [--parent FILE]`.
+- **Cases:** the run's events up to one verdict, tool output put back from the artifact store, named by sha256. "Intervene" for a stop on a refuted required claim or on a failed run (one per claim per run); "allow" for a passed run's first unjustified intervention.
+- **The gate is relative:** a candidate fails on any case its parent passes. "Allow" cases start out failing under the current policy; they are what candidates try to fix.
+- **Limits:** replay runs the deterministic tiers only, with no workspace, so a check that reads the repository settles differently than it did live; both policies replay under the same conditions. Cases live wherever `--into` puts them; where the shared suite is kept (repo or cache) is still to decide, since SWE-bench cases carry tool output.
+
 ### 5.7 Repeatable cycles (`adr learn run`)
 - One command runs mine → propose → try → gate as a full cycle, with a spend cap per cycle. Each cycle writes a report to the record.
 - Adoption is never automatic: a winning candidate opens a policy diff for human review. Rollback means pinning the parent version.
+
+**5.7 status (2026-10-30).** Built: `adr learn run RESULTS... --cases DIR --max-spend-usd X [--candidates 5] [--model ...]`, with the same trial options as `try`.
+- **One cycle:** the results become regression cases (new ones join the suite); the top `--candidates` patterns each get one proposal, and a pattern without a usable proposal is skipped; each candidate is tried against the parent in turn.
+- **Spend cap (required):** every proposal's model cost and every eval run's agent and ADR cost count, and a run whose cost is unknown counts as zero. The cap is checked after each run, so a cycle stops at most one run past it; the rest of the cycle is marked "stopped at cap", and cached parent runs are kept for next time.
+- **Report:** `.adr/learn/cycles/<time>.json`, and a table with each pattern's outcome. Candidates that cleared every bar are listed with their `adr learn keep` command; the cycle never keeps one itself.
+- Tested with a scripted agent and model only.
 
 ### 5.8 Learned-policy arm and results
 - `adr eval` gains a "learned policy" arm (runs pinned to the adopted version) beside the hand-written one.
@@ -238,18 +385,18 @@ Steps are ordered so the milestone can stop early with something useful: 2.1–2
 |---|---|---|
 | 2.1 Gateway | Anthropic and OpenAI-compatible providers, a role per model (decomposer, judge, critic) with its own effort, timeout and token cap, a response cache, the evidence-packet hash on every check | – |
 | 2.2 Evidence packets | Selectors, caps with marked truncation, redaction before anything leaves | – |
-| 2.3 T2 decision models | LLM fallback; Jev (System One) and OpenAI Decisions backends built to their documented request shapes, with contract tests on recorded replies | A live call to each: Jev access and terms; OpenAI Decisions beta access. Opt-in live tests run with ADR_JEV_TOKEN + ADR_JEV_ENDPOINT, or ADR_OPENAI_DECISIONS_TOKEN |
-| 2.4 T3 judge | Cited-evidence rule, pinned prompt version, same-family warning in setup | – |
+| 2.3 T2 decision models | LLM fallback; Jev (System One) and OpenAI Decisions backends built to their documented request shapes, with contract tests on recorded replies | Jev's data terms. Both backends answered live on 2026-10-29 (Jev `jev-latest`, serving `jev-1.14.0`, at `https://api.typesafe.ai`, 250–380 ms; OpenAI Decisions `gpt-6-luna`, 300–850 ms). Opt-in live tests run with ADR_JEV_TOKEN + ADR_JEV_ENDPOINT, or ADR_OPENAI_DECISIONS_TOKEN |
+| 2.4 T3 judge | Cited-evidence rule, pinned prompt version, same-family warning in setup; answers live on Claude and current OpenAI models (fixed 2026-10-29) | – |
 | 2.5 Router ladder | T0 → T3 within the budget at pre-completion, advise-only until calibrated; policy v7 evidence-validity claims, not required | Making them required once calibrated, for the exit gate's async-upload block |
 | 2.6 Labels and calibration | Labels table, `adr label` (blind, kappa), oracle labels from the eval, AgentRewardBench importer, isotonic/temperature calibration measured on held-apart labels, content-addressed and pinned per run | The labels themselves: two or three labellers and about 200 claims per kind. Clearing 0.95 on the interval's lower bound takes about 73 correct held-apart "supported" verdicts per kind |
-| 2.7 Measurements | `adr models bench` | Running it with real models (a spend budget), writing `docs/07-model-measurements.md`, and setting default budgets from it |
+| 2.7 Measurements | `adr models bench` | Precision against labels in `adr models bench`, so both T2 backends can be scored on the same labelled packets. Running it with real models (a spend budget), writing `docs/07-model-measurements.md`, and setting default budgets from it |
 | 2.8 Setup | Every role, the decision backend, `--test` latency calls | – |
 | 2.9 Eval | Tier arms, oracle labels, model spend and calls in the summary | The paired development-set run, which needs the public tasks from 5.1 |
 
 **Calibration budget (decided 2026-10-27).**
 - **Spend:** $100 in total, all on model calls and agent runs.
 - **Agent models:** a mix of Haiku 5 and Sonnet 5.5. Weaker agents fail more often, which gives the tiers real evidence-validity failures to learn from.
-- **T2 decision model:** the LLM fallback on Haiku.
+- **T2 decision model:** Jev or OpenAI Decisions, chosen by measurement (revised 2026-10-29). Both answer in under a second at a small fraction of an LLM call's cost, so the LLM fallback is dropped from the comparison and stays a backstop for users without either. The runs use one backend live; every labelled packet is then replayed through both, which costs cents, and the backend with the higher precision on supported wins, with latency and cost as tie-breakers. Jev's data terms must allow sending benchmark trajectories before Phase C sends it any.
 - **T3 judge:** an OpenAI model, so it isn't from the agent's family.
 - **Labellers:** decided later.
 
@@ -257,18 +404,18 @@ $100 makes the tiers run live and measured, and yields a pilot set of claims. It
 
 | Phase | What | Runs | Spend cap |
 |---|---|---|---|
-| A | Live pilot: our 4 tasks with `gate+t2t3`, on Haiku and Sonnet, 3 seeds. Measures real T2/T3 latency and cost (`adr models bench`), writes `docs/07-model-measurements.md`, and sets default budgets | about 24 | $10 |
+| A | Live pilot: our 4 tasks with `gate+t2t3`, on Haiku and Sonnet, 3 seeds. Measures real T2/T3 latency and cost (`adr models bench`, run once with each T2 backend), writes `docs/07-model-measurements.md`, and sets default budgets | about 24 | $10 |
 | B | Judge check: about 300 AgentRewardBench questions through `adr calibrate --arb --limit 300`, mixed across its four benchmarks. ECE and precision for the judge on web-task outcomes. Trajectories are about 4 MB each, so download `data/` and the sampled ones (about 1.2 GB), not the whole dataset | none | $15 |
-| C | First development-set runs on SWE-bench Pro tasks (needs 5.0 and 5.1), Haiku and Sonnet, `gate+t2t3`. Stops at the cap: about 50–80 runs and as many claims to label | about 50–80 | $70 |
+| C | First development-set runs on SWE-bench Pro tasks (needs 5.0 and 5.1), Haiku and Sonnet, `gate+t2t3`. Stops at the cap: about 50–80 runs and as many claims to label. Once labelled, every packet is replayed through both T2 backends to pick one | about 50–80 | $70 |
 | | Margin | | $5 |
 
-Each phase runs with `--max-budget-usd` per run and a per-run `cost_cap_usd`, and stops at its cap. Phase A's measured costs replace the per-run estimates for B and C. The model tiers need `ANTHROPIC_API_KEY` (T2 on Haiku) and `OPENAI_API_KEY` (the judge) set in the environment; agent runs use the Claude Code login.
+Each phase runs with `--max-budget-usd` per run and a per-run `cost_cap_usd`, and stops at its cap. Phase A's measured costs replace the per-run estimates for B and C. The model tiers need `OPENAI_API_KEY` (the judge and OpenAI Decisions) and the TypeSafe key, as `ADR_JEV_TOKEN` or the env var named in setup, set in the environment; agent runs use the Claude Code login.
 
 **M2 exit gate:** in a live Claude Code session, an evidence-validity claim is settled by T2 or T3 with a calibrated score, and the async-upload run is blocked because its test checks acceptance, not completion. For each claim kind with a model tier, precision on supported is at least 0.95 on held-apart labels with its interval reported, or that tier ships off for that kind. Measured latencies and default budgets are documented. The held-out manifest is frozen. The paired development-set run shows whether the model tiers add success over the learned deterministic gate; if they don't beyond the interval, they ship off by default (the design's kill criterion).
 
 **Can run in parallel.** 2.1 with 2.2, and the labels table from 2.6. Then 2.3 (fallback first) with 2.4. 2.5 needs both. Jev's backend waits only on access, and the rest doesn't wait for it.
 
-**Needed from outside the code:** Jev API docs, access and data terms; OpenAI Decisions access; the names of two or three labellers; and a model-spend budget for calibration and the 3-seed arms.
+**Needed from outside the code:** Jev's data terms (access and the API work as of 2026-10-29); the names of two or three labellers; and a model-spend budget for calibration and the 3-seed arms.
 
 ---
 

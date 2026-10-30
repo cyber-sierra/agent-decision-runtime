@@ -112,7 +112,17 @@ def _shell_steps(command: str, text: str, exit_code: int | None) -> list[Step]:
     runs = [s for s in steps if isinstance(s, TestRun)]
     if runs:
         runs[-1].exit_code = exit_code
-    return steps
+    # A run that shows no results and didn't fail (output sent to a file, or cut
+    # off) wasn't seen: it supports and refutes nothing. A failing exit still counts.
+    return [
+        s
+        for s in steps
+        if not isinstance(s, TestRun)
+        or s.cases
+        or s.passed
+        or s.failed
+        or s.exit_code not in (0, None)
+    ]
 
 
 class Ledger:

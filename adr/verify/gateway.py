@@ -71,6 +71,16 @@ def cost_usd(model: str, input_tokens: int, output_tokens: int) -> float | None:
     return (input_tokens * price[0] + output_tokens * price[1]) / 1_000_000
 
 
+def _without_bounds(schema: Any) -> Any:
+    """The schema minus numeric bounds, which Claude's structured outputs reject;
+    callers range-check the values they read."""
+    if isinstance(schema, dict):
+        return {k: _without_bounds(v) for k, v in schema.items() if k not in ("minimum", "maximum")}
+    if isinstance(schema, list):
+        return [_without_bounds(v) for v in schema]
+    return schema
+
+
 class AnthropicModel:
     """Claude through the official SDK (the optional ``anthropic`` extra), with
     structured outputs (``output_config.format``) for schema-valid JSON.
@@ -118,7 +128,7 @@ class AnthropicModel:
             "messages": [{"role": "user", "content": prompt}],
             "output_config": {
                 "effort": self.effort,
-                "format": {"type": "json_schema", "schema": schema},
+                "format": {"type": "json_schema", "schema": _without_bounds(schema)},
             },
         }
         if self.fallbacks:
@@ -210,7 +220,8 @@ class OpenAICompatibleModel:
             raise ModelError(f"{self.api_key_env} is not set")
         body = {
             "model": self.model,
-            "max_tokens": max_tokens,
+            # Current OpenAI models reject max_tokens; they take max_completion_tokens.
+            "max_completion_tokens": max_tokens,
             "messages": [
                 {"role": "system", "content": system},
                 {"role": "user", "content": prompt},

@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from pathlib import Path
+
 import pytest
 import yaml
 from pydantic import ValidationError
@@ -12,6 +14,23 @@ def test_default_policy_loads_and_is_pinned_by_hash() -> None:
     a, b = load_policy(), load_policy()
     assert a.hash == b.hash and len(a.hash) == 64
     assert set(a.policy.required_claims) == {"bugfix", "feature", "refactor"}
+
+
+def test_adr_policy_names_a_candidate(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    raw = _raw()
+    raw["version"] = "candidate"
+    candidate = tmp_path / "candidate.yaml"
+    candidate.write_text(yaml.safe_dump(raw))
+    monkeypatch.setenv("ADR_POLICY", str(candidate))
+    loaded = load_policy()
+    assert (
+        loaded.policy.version == "candidate"
+        and loaded.hash != load_policy(DEFAULT_POLICY_PATH).hash
+    )
+    # A named file that's missing raises rather than quietly using the default.
+    monkeypatch.setenv("ADR_POLICY", str(tmp_path / "missing.yaml"))
+    with pytest.raises(FileNotFoundError):
+        load_policy()
 
 
 @pytest.mark.parametrize(
@@ -84,3 +103,10 @@ def test_decomposer_bounds() -> None:
     raw["decomposer"] = {"max_claims": 2, "surprise": True}
     with pytest.raises(ValidationError):
         Policy.model_validate(raw)
+
+
+def test_a_policy_with_broken_yaml_is_a_value_error(tmp_path: Path) -> None:
+    broken = tmp_path / "broken.yaml"
+    broken.write_text("version: '7\n  task_types: [")
+    with pytest.raises(ValueError, match="not valid YAML"):
+        load_policy(broken)

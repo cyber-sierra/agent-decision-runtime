@@ -283,3 +283,9 @@ def test_reads_and_downloads_are_not_external(command: str) -> None:
 def test_commands_that_run_hidden_commands(command: str) -> None:
     """Each of these ran a command the gate didn't see (audit finding 8)."""
     assert classify_command(command, GATE).side_effect_class != "read_only", command
+
+
+def test_task_env_commands_are_judged_by_what_they_run() -> None:
+    assert classify_command("task-env go test ./...", GATE).side_effect_class == "local_write"
+    assert classify_command("task-env git push origin main", GATE).side_effect_class == "external"
+    assert classify_command("task-env cat README.md", GATE).side_effect_class == "read_only"

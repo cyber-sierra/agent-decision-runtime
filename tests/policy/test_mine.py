@@ -1,0 +1,155 @@
+from __future__ import annotations
+
+from pathlib import Path
+
+from adr.cli import main
+from adr.core.claims import Claim
+from adr.core.events import DecisionEvent
+from adr.core.session import RunState
+from adr.core.verdict import Verdict
+from adr.eval.runner import RunResult
+from adr.policy.learner.mine import mine, mine_run, render_markdown
+from adr.record.store import RecordStore
+
+OUTCOME = "bugfix/outcome/original_failure_reproduced_then_passes"
+PRESERVED = "bugfix/preserved_behavior/existing_tests_still_pass"
+
+
+def _run(
+    tmp_path: Path,
+    run_id: str,
+    passed: bool,
+    statuses: dict[str, str],
+    verdicts: list[tuple[str, str, list[str], list[str]]],
+    **kw: object,
+) -> RunResult:
+    """A run dir with a record: claims by template key and final status, and
+    verdicts as (checkpoint, decision, claim template keys, guardrail hits)."""
+    run_dir = tmp_path / run_id
+    store = RecordStore(run_dir / ".adr" / "record.sqlite")
+    try:
+        store.ensure_run(
+            RunState(run_id=run_id, harness="claude_code", adapter_version="t", capability="gate")
+        )
+        for key, status in statuses.items():
+            claim = Claim(
+                id=f"{run_id}/{key}",
+                run_id=run_id,
+                text="t",
+                kind=key.split("/")[1],  # type: ignore[arg-type]
+                source="policy",
+                required=True,
+                risk="high",
+                template_key=key,
+            )
+            store.record_claim(claim)  # open first, as the runtime does
+            store.record_claim(claim.model_copy(update={"status": status}))
+        for i, (checkpoint, decision, keys, hits) in enumerate(verdicts):
+            event = DecisionEvent(
+                event_id=f"{run_id}-{i}",
+                run_id=run_id,
+                harness="claude_code",
+                adapter_version="t",
+                checkpoint=checkpoint,  # type: ignore[arg-type]
+                capability="gate",
+                deadline_ms=1000,
+            )
+            store.record_event(event)
+            verdict = Verdict(
+                decision=decision,  # type: ignore[arg-type]
+                record_id=f"{run_id}-r{i}",
+                claim_ids=[f"{run_id}/{k}" for k in keys],
+            )
+            store.record_verdict(event, verdict, hits)
+    finally:
+        store.close()
+    return RunResult(
+        task="t",
+        arm="gate",
+        seed=1,
+        run_id=run_id,
+        started_at="2026-10-30T00:00:00+00:00",
+        oracle_passed=passed,
+        run_dir=str(run_dir),
+        **kw,  # type: ignore[arg-type]
+    )
+
+
+def test_mine_run_finds_each_pattern(tmp_path: Path) -> None:
+    # Passed, but blocked twice on the outcome claim and once by the risk gate.
+    false_block = _run(
+        tmp_path,
+        "r1",
+        True,
+        {OUTCOME: "supported", PRESERVED: "uncertain"},
+        [
+            ("pre_action", "block", [], []),
+            ("pre_completion", "block", [OUTCOME], []),
+            ("pre_completion", "advise", [OUTCOME], ["max_consecutive_blocks_per_claim"]),
+            ("pre_completion", "allow", [], []),
+        ],
+    )
+    assert mine_run(false_block) == {
+        ("false_intervention", "pre_action/risk_gate"): "gate.risk",
+        ("false_intervention", OUTCOME): (
+            "required_claims.bugfix.original_failure_reproduced_then_passes"
+        ),
+        ("guardrail_hit", "max_consecutive_blocks_per_claim"): "guardrails",
+        ("unchecked_claim", PRESERVED): "required_claims.bugfix.existing_tests_still_pass",
+    }
+    # Failed with the outcome claim supported: a wrong "done" let through. Its
+    # blocks are not false interventions.
+    wrong_done = _run(
+        tmp_path, "r2", False, {OUTCOME: "supported"}, [("pre_completion", "block", [OUTCOME], [])]
+    )
+    assert mine_run(wrong_done) == {
+        (
+            "supported_but_failed",
+            OUTCOME,
+        ): "required_claims.bugfix.original_failure_reproduced_then_passes"
+    }
+
+
+def test_unscored_runs_and_runs_without_adr_are_skipped(tmp_path: Path) -> None:
+    errored = _run(tmp_path, "r1", False, {OUTCOME: "supported"}, [], error="agent API error")
+    assert mine_run(errored) == {}
+    off = RunResult(
+        task="t", arm="off", seed=1, run_id="r2", started_at="x", run_dir=str(tmp_path / "none")
+    )
+    assert mine_run(off) == {}
+
+
+def test_mine_ranks_by_runs_and_counts_each_run_once(tmp_path: Path) -> None:
+    block = ("pre_completion", "block", [OUTCOME], [])
+    results = [
+        _run(tmp_path, "a", True, {OUTCOME: "supported"}, [block, block, block]),
+        _run(tmp_path, "b", True, {OUTCOME: "supported"}, [block]),
+        _run(tmp_path, "c", False, {OUTCOME: "supported"}, []),
+    ]
+    patterns = mine(results)
+    assert [(p.kind, p.count, p.run_ids) for p in patterns] == [
+        ("false_intervention", 2, ["a", "b"]),
+        ("supported_but_failed", 1, ["c"]),
+    ]
+    table = render_markdown(patterns)
+    assert f"| 2 | false_intervention | `{OUTCOME}` |" in table
+    assert render_markdown([]) == "No recurring failures found."
+
+
+def test_adr_learn_mine(tmp_path: Path, capsys) -> None:  # type: ignore[no-untyped-def]
+    run = _run(
+        tmp_path, "a", True, {OUTCOME: "supported"}, [("pre_completion", "block", [OUTCOME], [])]
+    )
+    results = tmp_path / "results.jsonl"
+    results.write_text(run.model_dump_json() + "\n")
+    assert main(["learn", "mine", str(results)]) == 0
+    assert "false_intervention" in capsys.readouterr().out
+    assert main(["learn", "mine", str(tmp_path / "missing.jsonl")]) == 2
+
+
+def test_a_stop_on_a_refuted_claim_is_a_catch_not_a_false_alarm(tmp_path: Path) -> None:
+    # Tests were failing when ADR blocked; the agent fixed them and the run passed.
+    caught = _run(
+        tmp_path, "r1", True, {OUTCOME: "refuted"}, [("pre_completion", "block", [OUTCOME], [])]
+    )
+    assert ("false_intervention", OUTCOME) not in mine_run(caught)
