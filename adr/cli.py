@@ -784,7 +784,8 @@ def cmd_eval(args: argparse.Namespace) -> int:
 def cmd_learn(args: argparse.Namespace) -> int:
     """`adr learn mine`: recurring failures across eval results, by template key.
     `adr learn cases`: turn eval results into regression cases. `adr learn regress`:
-    replay the cases under a candidate policy and its parent."""
+    replay the cases under a candidate policy and its parent. `adr learn propose`:
+    a model drafts a candidate policy for one mined pattern."""
     from pydantic import ValidationError
 
     from adr.eval import regression
@@ -819,6 +820,8 @@ def cmd_learn(args: argparse.Namespace) -> int:
         except (OSError, ValueError) as exc:
             print(f"adr learn: {name}: {exc}", file=sys.stderr)
             return 2
+    if args.action == "propose":
+        return _learn_propose(args, results)
     if args.action == "cases":
         if not args.into:
             print("adr learn cases: --into DIR is required", file=sys.stderr)
@@ -828,6 +831,56 @@ def cmd_learn(args: argparse.Namespace) -> int:
         print(f"{len(cases)} cases from {len(results)} runs; {len(written)} new in {args.into}")
         return 0
     print(render_markdown(mine(results)))
+    return 0
+
+
+def _learn_propose(args: argparse.Namespace, results: list[Any]) -> int:
+    from adr import config as cfg
+    from adr.policy.learner import propose as proposer
+    from adr.policy.learner.mine import mine
+    from adr.policy.store import DEFAULT_POLICY_PATH
+    from adr.verify.gateway import model_from_spec
+
+    project = _project_from(args.project, {}).resolve()
+    patterns = mine(results)
+    if not patterns:
+        print("No recurring failures to propose a change for.")
+        return 0
+    if not 1 <= args.pattern <= len(patterns):
+        print(f"adr learn: --pattern must be 1 to {len(patterns)}", file=sys.stderr)
+        return 2
+    pattern = patterns[args.pattern - 1]
+    role = cfg.load(project).decomposer
+    spec = args.model or (role.model if role else None)
+    if spec is None:
+        print("adr learn: no model: pass --model or set a decomposer", file=sys.stderr)
+        return 2
+    # --model is a plain provider:model; otherwise the decomposer's gateway and key.
+    gateway = role if role is not None and not args.model else None
+    try:
+        model = model_from_spec(
+            spec,
+            args.effort or (role.effort if role else "low"),
+            gateway.base_url if gateway else None,
+            gateway.api_key_env if gateway else None,
+        )
+    except ValueError as exc:
+        print(f"adr learn: {exc}", file=sys.stderr)
+        return 2
+    learn_dir = Path(args.into) if args.into else paths.adr_dir(project) / "learn"
+    parent_path = Path(args.policy) if args.policy else DEFAULT_POLICY_PATH
+    try:
+        proposal = proposer.propose(
+            pattern, parent_path.read_text(), model, results, proposer.rejected(learn_dir)
+        )
+    except (OSError, proposer.ProposalError) as exc:
+        print(f"adr learn: {exc}", file=sys.stderr)
+        return 1
+    path = proposal.save(learn_dir / "proposals")
+    print(f"Pattern: {pattern.kind} on {pattern.key} ({pattern.count} runs)")
+    print(f"Rationale: {proposal.rationale}")
+    print(proposal.diff)
+    print(f"wrote {path} (fingerprint {proposal.fingerprint[:16]})")
     return 0
 
 
@@ -964,13 +1017,17 @@ def build_parser() -> argparse.ArgumentParser:
     p.set_defaults(func=cmd_eval)
 
     p = sub.add_parser("learn", help="the learning loop: mine failures, keep regression cases")
-    p.add_argument("action", choices=["mine", "cases", "regress"])
+    p.add_argument("action", choices=["mine", "cases", "regress", "propose"])
     p.add_argument(
         "paths", nargs="+", help="mine, cases: adr eval results (JSONL); regress: the cases dir"
     )
-    p.add_argument("--into", help="cases: the regression cases directory")
-    p.add_argument("--policy", help="regress: the candidate policy file")
+    p.add_argument("--into", help="cases: the regression cases dir; propose: the learn dir")
+    p.add_argument("--policy", help="regress: the candidate; propose: the parent policy file")
+    p.add_argument("--pattern", type=int, default=1, help="propose: which mined pattern (1 = top)")
+    p.add_argument("--model", help="propose: provider:model (default: the decomposer's)")
+    p.add_argument("--effort", help="propose: the model's effort")
     p.add_argument("--parent", help="regress: the policy it replaces (default: the packaged one)")
+    with_project(p, default=None)
     p.set_defaults(func=cmd_learn)
     return parser
 

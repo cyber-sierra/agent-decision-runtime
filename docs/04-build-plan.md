@@ -165,6 +165,13 @@ M5 has two parts, and both come before M2: 5a (5.0–5.5) is the loop, and 5b (5
 - A gateway model (the decomposer's provider; no new one is needed) drafts a policy diff aimed at one pattern. The diff must validate against `adr/policy/schema.py` and touch only the policy file.
 - The prompt version is pinned in the record. Rejected diffs are fingerprinted and not proposed again.
 
+**5.3 status (2026-10-30).** Built: `adr learn propose RESULTS... [--pattern N] [--model provider:model]` (default: the decomposer's model).
+- **What the model returns:** find-and-replace edits on the policy text, never code. ADR sets `version` and `parent` in place, so the file's comments survive and the review diff shows only the change.
+- **Validation:** the schema (check kinds from the catalog included); a real change in meaning; not a fingerprint in `rejected.txt`. A fingerprint is the sha256 of the validated policy without its version, so rewording YAML doesn't dodge a rejection. An unusable draft is retried with the reason, up to 3 times.
+- **Protected:** a candidate may not remove any entry from `gate.commands.external` or `gate.tools.external`, so tuning away false alarms can't drop the guard on `git push` or `rm -rf`.
+- **Output:** `.adr/learn/proposals/<fingerprint>.yaml` plus a `.json` with the pattern, rationale, diff, model, prompt version (`propose-1`) and cost. It moves into the record's `policy_versions` table on adoption (5.5).
+- **First live call (Sonnet 5.5, fixture run, $0.014):** a valid one-line diff that made the outcome claim advisory. `adr learn regress` showed it fixed nothing, since the run was also blocked on another claim. That is what 5.4's trial is for.
+
 ### 5.4 Try and gate (`adr/policy/learner/trial.py`, `adr/eval/`)
 - A policy version is an eval arm. The candidate runs paired with the current policy on the same tuning tasks with 1 seed, and only candidates that improve on tuning go on to validation, also with 1 seed. Statistical power comes from more tasks rather than more seeds. The current policy's runs are reused across candidates until a new version is adopted.
 - Adopt only if validation success rises beyond the paired-bootstrap interval, false interventions and cost stay inside configured bounds, and the regression suite (5.6) passes.
