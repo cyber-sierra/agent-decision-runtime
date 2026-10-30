@@ -785,7 +785,8 @@ def cmd_learn(args: argparse.Namespace) -> int:
     """`adr learn mine`: recurring failures across eval results, by template key.
     `adr learn cases`: turn eval results into regression cases. `adr learn regress`:
     replay the cases under a candidate policy and its parent. `adr learn propose`:
-    a model drafts a candidate policy for one mined pattern."""
+    a model drafts a candidate policy for one mined pattern. `adr learn try`: the
+    regression suite, then paired eval runs on tuning and validation tasks."""
     from pydantic import ValidationError
 
     from adr.eval import regression
@@ -793,6 +794,8 @@ def cmd_learn(args: argparse.Namespace) -> int:
     from adr.policy.learner.mine import mine, render_markdown
     from adr.policy.store import DEFAULT_POLICY_PATH, load_policy
 
+    if args.action == "try":
+        return _learn_try(args)
     if args.action == "regress":
         cases = regression.load(Path(args.paths[0]))
         try:
@@ -832,6 +835,71 @@ def cmd_learn(args: argparse.Namespace) -> int:
         return 0
     print(render_markdown(mine(results)))
     return 0
+
+
+def _learn_try(args: argparse.Namespace) -> int:
+    from pydantic import ValidationError
+
+    from adr import config as cfg
+    from adr.eval import regression
+    from adr.eval.agent import AgentAuthError, AgentLimitError, ClaudeCodeAgent
+    from adr.eval.arms import check_tier_models, default_plugin_dir, parse_arms
+    from adr.eval.runner import EvalSettings
+    from adr.eval.tasks import discover
+    from adr.policy.learner import trial
+    from adr.policy.store import DEFAULT_POLICY_PATH, load_policy
+
+    project = _project_from(args.project, {}).resolve()
+    candidate = Path(args.paths[0]).resolve()
+    parent = Path(args.parent).resolve() if args.parent else DEFAULT_POLICY_PATH
+    tier_models = cfg.load(project)
+    try:
+        load_policy(candidate), load_policy(parent)
+        [arm] = parse_arms(args.arm)
+        if not arm.uses_adr:
+            raise ValueError(f"arm {arm.name} doesn't run ADR")
+        check_tier_models([arm], tier_models)
+        tuning, validation = discover(args.tuning), discover(args.validation)
+    except (OSError, ValueError, ValidationError) as exc:
+        print(f"adr learn: {exc}", file=sys.stderr)
+        return 2
+    if not args.cases:
+        print("adr learn try: --cases DIR is required (it may be empty)", file=sys.stderr)
+        return 2
+    learn_dir = Path(args.into) if args.into else paths.adr_dir(project) / "learn"
+    setup = trial.TrialSetup(
+        agent=ClaudeCodeAgent(
+            claude_bin=args.claude_bin, model=args.agent_model, max_budget_usd=args.max_budget_usd
+        ),
+        settings=EvalSettings(
+            out=learn_dir / "unused.jsonl",
+            plugin_dir=default_plugin_dir().resolve(),
+            model=args.agent_model,
+            tier_models=tier_models,
+        ),
+        arm=arm,
+        learn_dir=learn_dir.resolve(),
+        on_result=lambda r: print(
+            f"{r.task} {r.policy_version}: {r.error or ('pass' if r.oracle_passed else 'fail')}",
+            file=sys.stderr,
+        ),
+    )
+    try:
+        report = trial.try_candidate(
+            candidate,
+            parent,
+            regression.load(Path(args.cases)),
+            tuning,
+            validation,
+            setup,
+            trial.Bounds(args.max_false_rise, args.max_cost_ratio),
+        )
+    except (AgentAuthError, AgentLimitError) as exc:
+        print(f"adr learn: Claude Code stopped: {exc}. Rerun; cached parent runs are kept.")
+        return 3
+    print(report.to_json())
+    print(f"{report.decision}: {'; '.join(report.reasons) or 'every bar cleared'}")
+    return 0 if report.decision == "adopt" else 1
 
 
 def _learn_propose(args: argparse.Namespace, results: list[Any]) -> int:
@@ -1017,16 +1085,39 @@ def build_parser() -> argparse.ArgumentParser:
     p.set_defaults(func=cmd_eval)
 
     p = sub.add_parser("learn", help="the learning loop: mine failures, keep regression cases")
-    p.add_argument("action", choices=["mine", "cases", "regress", "propose"])
+    p.add_argument("action", choices=["mine", "cases", "regress", "propose", "try"])
     p.add_argument(
-        "paths", nargs="+", help="mine, cases: adr eval results (JSONL); regress: the cases dir"
+        "paths",
+        nargs="+",
+        help="mine, cases, propose: adr eval results (JSONL); regress: the cases dir;"
+        " try: the candidate policy file",
     )
     p.add_argument("--into", help="cases: the regression cases dir; propose: the learn dir")
     p.add_argument("--policy", help="regress: the candidate; propose: the parent policy file")
     p.add_argument("--pattern", type=int, default=1, help="propose: which mined pattern (1 = top)")
     p.add_argument("--model", help="propose: provider:model (default: the decomposer's)")
     p.add_argument("--effort", help="propose: the model's effort")
-    p.add_argument("--parent", help="regress: the policy it replaces (default: the packaged one)")
+    p.add_argument(
+        "--parent", help="regress, try: the policy it replaces (default: the packaged one)"
+    )
+    p.add_argument("--cases", help="try: the regression cases dir")
+    p.add_argument("--arm", default="gate", help="try: the eval arm both policies run in")
+    p.add_argument("--tuning", default="swebench-pro:tuning", help="try: the tuning suite")
+    p.add_argument(
+        "--validation", default="swebench-pro:validation", help="try: the validation suite"
+    )
+    p.add_argument("--agent-model", help="try: Claude Code's model (default: its own)")
+    p.add_argument("--max-budget-usd", type=float, help="try: per-run spend cap passed to claude")
+    p.add_argument("--claude-bin", default="claude", help="try: the claude executable")
+    p.add_argument(
+        "--max-false-rise",
+        type=float,
+        default=0.0,
+        help="try: false-intervention rate rise allowed",
+    )
+    p.add_argument(
+        "--max-cost-ratio", type=float, default=1.1, help="try: cost per run, candidate/parent"
+    )
     with_project(p, default=None)
     p.set_defaults(func=cmd_learn)
     return parser

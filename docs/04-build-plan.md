@@ -176,6 +176,15 @@ M5 has two parts, and both come before M2: 5a (5.0–5.5) is the loop, and 5b (5
 - A policy version is an eval arm. The candidate runs paired with the current policy on the same tuning tasks with 1 seed, and only candidates that improve on tuning go on to validation, also with 1 seed. Statistical power comes from more tasks rather than more seeds. The current policy's runs are reused across candidates until a new version is adopted.
 - Adopt only if validation success rises beyond the paired-bootstrap interval, false interventions and cost stay inside configured bounds, and the regression suite (5.6) passes.
 
+**5.4 status (2026-10-30).** Built: `adr learn try CANDIDATE --cases DIR [--parent FILE] [--arm gate] [--tuning swebench-pro:tuning] [--validation swebench-pro:validation]`.
+- **Order, cheapest first:** the regression suite (no agent; any regression rejects), then tuning, then validation. Each run is one seed, with the policy pinned through `ADR_POLICY`.
+- **Tuning's bar:** more tasks pass, or as many pass with fewer false interventions.
+- **Validation's bar:** the success delta's paired-bootstrap 95% interval is above 0; the false-intervention rate rises by at most `--max-false-rise` (default 0); cost per run is at most `--max-cost-ratio` times the parent's (default 1.1), and unknown cost fails.
+- **False interventions are compared over the pairs both policies passed.** Only a passed run can have one, so a candidate that passes more would otherwise look worse.
+- **Parent runs** are cached in `.adr/learn/baselines/` per (parent hash, stage, arm, agent model) and reused across candidates; only missing tasks run. Each trial writes `.adr/learn/trials/<hash>/report.json`.
+- **Open question:** under this plan's rule a candidate that only removes false interventions, without raising success, clears tuning but can never be adopted. Whether a false-intervention fix with no success loss should be adoptable is a decision to make before the first cycle.
+- Tested with a scripted agent only; no live trial has run.
+
 ### 5.5 Keep or reject (`adr/policy/store.py`, `adr/cli.py`)
 - An adopted diff becomes a new policy version with its `parent` set and its evidence attached: the run IDs, the paired deltas and the pattern it targeted. Rejections are logged with the same evidence.
 - `adr learn mine | propose | try | status`.
