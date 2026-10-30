@@ -170,7 +170,7 @@ def test_record_metrics_and_timing_log(tmp_path: Path) -> None:
     assert metrics is not None
     assert metrics.blocks == 2 and metrics.verdicts == {"block": 2}
     assert metrics.blocks_by_checkpoint == {"pre_action": 1, "pre_completion": 1}
-    assert metrics.decision_ms >= 0
+    assert metrics.decision_ms >= 0 and metrics.policy_version == "7@abc"
     assert record_metrics(tmp_path / "missing.sqlite", "run1") is None
 
     store = RecordStore(tmp_path / ".adr" / "record.sqlite")

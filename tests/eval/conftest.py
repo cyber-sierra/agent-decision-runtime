@@ -53,7 +53,13 @@ def write_record(
     store = RecordStore(workspace / ".adr" / "record.sqlite")
     try:
         store.ensure_run(
-            RunState(run_id=run_id, harness="claude_code", adapter_version="t", capability=level)  # type: ignore[arg-type]
+            RunState(
+                run_id=run_id,
+                harness="claude_code",
+                adapter_version="t",
+                capability=level,  # type: ignore[arg-type]
+                policy_version="7@abc",
+            )
         )
         for i, (checkpoint, decision) in enumerate(decisions):
             event = DecisionEvent(

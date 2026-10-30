@@ -703,6 +703,17 @@ def cmd_eval(args: argparse.Namespace) -> int:
     if args.seeds < 1:
         print("adr eval: --seeds must be at least 1", file=sys.stderr)
         return 2
+    policy = Path(args.policy).resolve() if args.policy else None
+    if policy is not None:
+        from pydantic import ValidationError
+
+        from adr.policy.store import load_policy
+
+        try:
+            load_policy(policy)  # the daemon would fail open on a bad file, unscored
+        except (OSError, ValueError, ValidationError) as exc:
+            print(f"adr eval: --policy {policy}: {exc}", file=sys.stderr)
+            return 2
     plugin_dir = Path(args.plugin_dir) if args.plugin_dir else default_plugin_dir()
     if any(a.uses_adr for a in arms) and not (plugin_dir / ".claude-plugin").is_dir():
         print(
@@ -726,6 +737,7 @@ def cmd_eval(args: argparse.Namespace) -> int:
         model=args.model,
         keep_workspaces=args.keep_workspaces,
         tier_models=tier_models,
+        policy=policy,
     )
     agent = ClaudeCodeAgent(
         claude_bin=args.claude_bin, model=args.model, max_budget_usd=args.max_budget_usd
@@ -766,6 +778,22 @@ def cmd_eval(args: argparse.Namespace) -> int:
     md_path.write_text(markdown)
     print(markdown)
     print(f"wrote {settings.out} and {md_path}", file=sys.stderr)
+    return 0
+
+
+def cmd_learn(args: argparse.Namespace) -> int:
+    """`adr learn mine`: recurring failures across eval results, by template key."""
+    from adr.eval.runner import load_results
+    from adr.policy.learner.mine import mine, render_markdown
+
+    results = []
+    for name in args.results:
+        try:
+            results += load_results(Path(name))
+        except (OSError, ValueError) as exc:
+            print(f"adr learn: {name}: {exc}", file=sys.stderr)
+            return 2
+    print(render_markdown(mine(results)))
     return 0
 
 
@@ -897,8 +925,14 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--claude-bin", default="claude", help="the claude executable")
     p.add_argument("--plugin-dir", help="the ADR plugin (default: plugin/ in this checkout)")
     p.add_argument("--keep-workspaces", action="store_true", help="keep each run's workspace")
+    p.add_argument("--policy", help="policy file for the ADR arms (default: the packaged one)")
     p.add_argument("--summarize", metavar="RESULTS", help="only render a results file's summary")
     p.set_defaults(func=cmd_eval)
+
+    p = sub.add_parser("learn", help="the learning loop: mine recurring failures from eval runs")
+    p.add_argument("action", choices=["mine"])
+    p.add_argument("results", nargs="+", help="adr eval results files (JSONL)")
+    p.set_defaults(func=cmd_learn)
     return parser
 
 

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import os
 import re
 from dataclasses import dataclass
 from pathlib import Path
@@ -12,6 +13,9 @@ import yaml
 from adr.policy.schema import Policy
 
 DEFAULT_POLICY_PATH = Path(__file__).with_name("default.yaml")
+# A candidate policy for this process, such as an eval arm's. Environment only:
+# the agent can write .adr/adr.yaml, and must not swap in a weaker policy.
+POLICY_ENV = "ADR_POLICY"
 
 
 @dataclass(frozen=True)
@@ -28,7 +32,13 @@ class LoadedPolicy:
         return self.policy.task_types.default
 
 
-def load_policy(path: Path = DEFAULT_POLICY_PATH) -> LoadedPolicy:
+def load_policy(path: Path | None = None) -> LoadedPolicy:
+    """The policy at ``path``, else at $ADR_POLICY, else the packaged default. A
+    named file that is missing or invalid raises: falling back to the default
+    would score a candidate as if it were the default."""
+    if path is None:
+        named = os.environ.get(POLICY_ENV)
+        path = Path(named) if named else DEFAULT_POLICY_PATH
     raw = path.read_bytes()
     policy = Policy.model_validate(yaml.safe_load(raw))
     return LoadedPolicy(policy=policy, hash=hashlib.sha256(raw).hexdigest())

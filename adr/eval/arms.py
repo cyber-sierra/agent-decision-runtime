@@ -23,6 +23,7 @@ from pathlib import Path
 from adr import config as cfg
 from adr.core import paths
 from adr.core.events import Capability
+from adr.policy.store import POLICY_ENV
 
 HARNESS = "claude_code"
 TIMING_LOG_ENV = "ADR_EVAL_TIMING_LOG"
@@ -37,6 +38,7 @@ _SCRUBBED_ENV = (
     "ADR_JUDGE_EFFORT",
     "ADR_CRITIC_MODEL",
     "ADR_COST_CAP_USD",
+    POLICY_ENV,
     TIMING_LOG_ENV,
     "CLAUDE_PROJECT_DIR",
     "CLAUDE_PLUGIN_ROOT",
@@ -157,9 +159,11 @@ def agent_env(
     adr_bin: Path | None = None,
     timing_log: Path | None = None,
     extra_path: Path | None = None,
+    policy: Path | None = None,
 ) -> dict[str, str]:
     """The agent's environment. This interpreter's bin directory goes first on
-    PATH, so the agent's ``python`` and ``pytest`` are the oracle's."""
+    PATH, so the agent's ``python`` and ``pytest`` are the oracle's. ``policy``
+    pins the ADR daemon's policy file; it inherits this environment."""
     env = {
         k: v
         for k, v in (dict(os.environ) if base is None else base).items()
@@ -174,4 +178,6 @@ def agent_env(
             env["ADR_BIN"] = str(adr_bin)
         if timing_log is not None:
             env[TIMING_LOG_ENV] = str(timing_log)
+        if policy is not None:
+            env[POLICY_ENV] = str(policy)
     return env

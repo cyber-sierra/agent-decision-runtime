@@ -80,6 +80,7 @@ class RunResult(BaseModel):
     would_block: int = 0  # blocks the level downgraded (advice or observe instead)
     blocks_by_checkpoint: dict[str, int] = Field(default_factory=dict)
     unchecked: int = 0
+    policy_version: str | None = None  # version@hash, as the record pinned it
     run_dir: str = ""
 
 
@@ -94,6 +95,7 @@ class RecordMetrics:
     unchecked: int
     cost_usd: float | None
     model_calls: int = 0
+    policy_version: str | None = None
 
 
 @dataclass
@@ -105,6 +107,7 @@ class EvalSettings:
     workspace_root: Path = Path("/tmp")
     oracle_timeout_s: float = 300
     tier_models: cfg.Config | None = None  # the decision model and judge the tier arms use
+    policy: Path | None = None  # the ADR arms' policy file (default: the packaged one)
 
     @property
     def runs_dir(self) -> Path:
@@ -137,6 +140,7 @@ def record_metrics(db: Path, run_id: str) -> RecordMetrics | None:
             " COALESCE(MAX(cost_unknown), 0) FROM checks WHERE run_id = ?",
             (run_id,),
         ).fetchone()
+        run = conn.execute("SELECT policy_version FROM runs WHERE run_id = ?", (run_id,)).fetchone()
     finally:
         conn.close()
     decisions: Counter[str] = Counter()
@@ -162,6 +166,7 @@ def record_metrics(db: Path, run_id: str) -> RecordMetrics | None:
         unchecked=int(unchecked),
         cost_usd=None if spend[2] else float(spend[0]),
         model_calls=int(spend[1]),
+        policy_version=run["policy_version"] if run else None,
     )
 
 
@@ -267,7 +272,13 @@ def run_one(
             prompt=task.prompt,
             session_id=run_id,
             plugin_dir=settings.plugin_dir if arm.uses_adr else None,
-            env=agent_env(arm, adr_bin=adr_bin, timing_log=timing_log, extra_path=extra_path),
+            env=agent_env(
+                arm,
+                adr_bin=adr_bin,
+                timing_log=timing_log,
+                extra_path=extra_path,
+                policy=settings.policy,
+            ),
             timeout_s=task.timeout_s,
             transcript_path=run_dir / "transcript.jsonl",
         )
@@ -304,6 +315,7 @@ def run_one(
                 result.unchecked = metrics.unchecked
                 result.adr_cost_usd = metrics.cost_usd
                 result.model_calls = metrics.model_calls
+                result.policy_version = metrics.policy_version
 
         _git(workspace, "add", "-A")
         (run_dir / "agent.diff").write_text(_git(workspace, "diff", "--cached", "HEAD"))

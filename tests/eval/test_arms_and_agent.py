@@ -52,11 +52,16 @@ def test_agent_env_scrubs_adr_and_points_hooks_at_the_wrapper(tmp_path: Path) ->
         "ADR_DECOMPOSER_MODEL": "anthropic:x",
         "ADR_BIN": "/elsewhere/adr",
         "CLAUDE_PROJECT_DIR": "/elsewhere",
+        "ADR_POLICY": "/elsewhere/policy.yaml",
     }
     wrapper, log = tmp_path / "adr", tmp_path / "calls.log"
     gate = agent_env(ARMS["gate"], base, adr_bin=wrapper, timing_log=log)
     assert gate["ADR_BIN"] == str(wrapper) and gate[TIMING_LOG_ENV] == str(log)
     assert "ADR_DECOMPOSER_MODEL" not in gate and "CLAUDE_PROJECT_DIR" not in gate
+    assert "ADR_POLICY" not in gate
+    candidate = tmp_path / "candidate.yaml"
+    assert agent_env(ARMS["gate"], base, policy=candidate)["ADR_POLICY"] == str(candidate)
+    assert "ADR_POLICY" not in agent_env(ARMS["off"], base, policy=candidate)
     assert gate["PATH"].split(":")[0] == str(Path(sys.executable).parent)
     assert gate["HOME"] == "/home/x"
     off = agent_env(ARMS["off"], base, adr_bin=wrapper, timing_log=log)
