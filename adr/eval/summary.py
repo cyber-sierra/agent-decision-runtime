@@ -149,6 +149,49 @@ def _fmt(value: float | None, spec: str = "") -> str:
     return "–" if value is None else format(value, spec)
 
 
+def _claims_table(results: list[RunResult]) -> list[str]:
+    """Claims per run by where they came from, and what the decomposer cost. Empty
+    when no run recorded claims (the off arm, or an older results file)."""
+    by_arm: dict[str, list[RunResult]] = defaultdict(list)
+    for r in scored(results):
+        if r.claims:
+            by_arm[r.arm].append(r)
+    if not by_arm:
+        return []
+
+    def count(r: RunResult, source: str) -> float:
+        return float(sum(n for key, n in r.claims.items() if key.startswith(f"{source}/")))
+
+    lines = [
+        "",
+        "## Claims per arm",
+        "",
+        "| Arm | Runs | Median template claims | Median request claims | Median agent claims"
+        " | Decomposer median (ms) | Decomposer cost ($) | Dropped | Fallbacks |",
+        "|---|---|---|---|---|---|---|---|---|",
+    ]
+    for arm in arm_order(results):
+        runs = by_arm.get(arm)
+        if not runs:
+            continue
+        decomposed = [r for r in runs if r.decomposer_ms is not None]
+        costs = [r.decomposer_cost_usd for r in decomposed]
+        cost = (
+            round(sum(c for c in costs if c is not None), 4)
+            if decomposed and None not in costs
+            else None
+        )
+        lines.append(
+            f"| {arm} | {len(runs)} | {_fmt(_median([count(r, 'policy') for r in runs]))}"
+            f" | {_fmt(_median([count(r, 'request') for r in runs]))}"
+            f" | {_fmt(_median([count(r, 'agent') for r in runs]))}"
+            f" | {_fmt(_median([float(r.decomposer_ms or 0) for r in decomposed]))}"
+            f" | {_fmt(cost)} | {sum(r.decomposer_dropped for r in runs)}"
+            f" | {sum(r.decomposer_fallback is not None for r in runs)} |"
+        )
+    return lines
+
+
 def render_markdown(results: list[RunResult], title: str = "ADR eval") -> str:
     lines = [f"# {title}", ""]
     tasks = sorted({r.task for r in results})
@@ -190,6 +233,7 @@ def render_markdown(results: list[RunResult], title: str = "ADR eval") -> str:
                 f"| {p.arm} | {p.pairs} | {p.both} | {p.arm_only} | {p.baseline_only}"
                 f" | {p.neither} | {p.delta * 100:+.0f} pp | {_fmt(p.median_wall_delta_s, '+')} |"
             )
+    lines += _claims_table(results)
     arms = arm_order(results)
     lines += [
         "",

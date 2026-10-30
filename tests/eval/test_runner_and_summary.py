@@ -340,3 +340,80 @@ def test_cli_stops_on_a_usage_limit(tmp_path: Path, capsys: pytest.CaptureFixtur
     assert code == 3
     assert "usage or rate limit" in capsys.readouterr().err
     assert load_results(out) == []
+
+
+def test_claims_and_decomposer_metrics_come_from_the_record(tmp_path: Path) -> None:
+    from adr.core.claims import Claim
+
+    write_record(tmp_path, "run1", "gate", [("pre_completion", "block")])
+    store = RecordStore(tmp_path / ".adr" / "record.sqlite")
+    for i, (source, kind) in enumerate(
+        [("policy", "outcome"), ("request", "outcome"), ("request", "state"), ("agent", "outcome")]
+    ):
+        claim = Claim(
+            id=f"run1/c{i}",
+            run_id="run1",
+            text="t",
+            kind=kind,  # type: ignore[arg-type]
+            source=source,  # type: ignore[arg-type]
+            required=True,
+            risk="low",
+            template_key=f"k{i}",
+        )
+        store.record_claim(claim)
+        store.record_claim(claim.model_copy(update={"status": "supported"}))  # counted once
+    store.record_check(
+        run_id="run1",
+        claim_id="*",
+        tier="decompose",
+        method="decomposer",
+        latency_ms=900,
+        cost_usd=0.004,
+        result="added 2 claims; dropped 2: claim x: bad; check y",
+    )
+    store.close()
+    metrics = record_metrics(tmp_path / ".adr" / "record.sqlite", "run1")
+    assert metrics is not None
+    assert metrics.claims == {
+        "policy/outcome": 1,
+        "request/outcome": 1,
+        "request/state": 1,
+        "agent/outcome": 1,
+    }
+    assert (metrics.decomposer_ms, metrics.decomposer_cost_usd) == (900, 0.004)
+    assert (metrics.decomposer_dropped, metrics.decomposer_fallback) == (2, None)
+
+    write_record(tmp_path, "run2", "gate", [])
+    store = RecordStore(tmp_path / ".adr" / "record.sqlite")
+    store.record_check(
+        run_id="run2",
+        claim_id="*",
+        tier="decompose",
+        method="decomposer",
+        result="fallback: timeout",
+    )
+    store.close()
+    failed = record_metrics(tmp_path / ".adr" / "record.sqlite", "run2")
+    assert failed is not None and failed.decomposer_fallback == "fallback: timeout"
+    assert failed.claims == {} and failed.decomposer_dropped == 0
+
+
+def test_the_summary_shows_claims_per_arm() -> None:
+    plain = render_markdown(SYNTHETIC)
+    assert "## Claims per arm" not in plain  # no run recorded claims
+    with_claims = [
+        _result("a", 1, "gate", True, claims={"policy/outcome": 2}),
+        _result(
+            "a",
+            1,
+            "gate+d",
+            True,
+            claims={"policy/outcome": 2, "request/outcome": 3, "request/state": 1},
+            decomposer_ms=1200,
+            decomposer_cost_usd=0.01,
+            decomposer_dropped=1,
+        ),
+    ]
+    text = render_markdown(with_claims)
+    assert "| gate | 1 | 2.0 | 0.0 | 0.0 | – | – | 0 | 0 |" in text
+    assert "| gate+d | 1 | 2.0 | 4.0 | 0.0 | 1200.0 | 0.01 | 1 | 0 |" in text

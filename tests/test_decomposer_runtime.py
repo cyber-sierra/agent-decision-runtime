@@ -212,7 +212,7 @@ def test_dropped_items_are_recorded(runtime: Runtime, tmp_path: Path) -> None:
     s = Session(runtime, FakeModel({"claims": [good, bad]}), tmp_path)
     s.start()
     [check] = [c for c in s.rt.store.checks_for_run("s") if c["tier"] == "decompose"]
-    assert check["result"].startswith("added 1 claims; dropped: claim bad check 0:")
+    assert check["result"].startswith("added 1 claims; dropped 2: claim bad check 0:")
 
 
 def test_no_model_means_no_decomposer(runtime: Runtime) -> None:

@@ -19,6 +19,8 @@ rotated per pair so no arm always goes first.
 
 from __future__ import annotations
 
+import json
+import re
 import shutil
 import sqlite3
 import subprocess
@@ -27,7 +29,7 @@ import time
 import uuid
 from collections import Counter, defaultdict
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -81,6 +83,13 @@ class RunResult(BaseModel):
     blocks_by_checkpoint: dict[str, int] = Field(default_factory=dict)
     unchecked: int = 0
     policy_version: str | None = None  # version@hash, as the record pinned it
+    # Claims at the end of the run, by "<source>/<kind>": policy templates, the
+    # decomposer's request claims, the agent's own.
+    claims: dict[str, int] = Field(default_factory=dict)
+    decomposer_ms: int | None = None  # None: no decomposer ran
+    decomposer_cost_usd: float | None = None
+    decomposer_dropped: int = 0  # proposed checks and claims that failed validation
+    decomposer_fallback: str | None = None  # why it added nothing, when it failed
     run_dir: str = ""
 
 
@@ -96,6 +105,11 @@ class RecordMetrics:
     cost_usd: float | None
     model_calls: int = 0
     policy_version: str | None = None
+    claims: dict[str, int] = field(default_factory=dict)
+    decomposer_ms: int | None = None
+    decomposer_cost_usd: float | None = None
+    decomposer_dropped: int = 0
+    decomposer_fallback: str | None = None
 
 
 @dataclass
@@ -141,8 +155,25 @@ def record_metrics(db: Path, run_id: str) -> RecordMetrics | None:
             (run_id,),
         ).fetchone()
         run = conn.execute("SELECT policy_version FROM runs WHERE run_id = ?", (run_id,)).fetchone()
+        # Each claim's latest row: its source and kind don't change, so any row would do.
+        claim_rows = conn.execute(
+            "SELECT claim_json FROM claims WHERE run_id = ? GROUP BY claim_id", (run_id,)
+        ).fetchall()
+        decompose = conn.execute(
+            "SELECT latency_ms, cost_usd, cost_unknown, result FROM checks"
+            " WHERE run_id = ? AND tier = 'decompose'",
+            (run_id,),
+        ).fetchone()
     finally:
         conn.close()
+    claims: Counter[str] = Counter()
+    for row in claim_rows:
+        claim = json.loads(row["claim_json"])
+        claims[f"{claim['source']}/{claim['kind']}"] += 1
+    dropped = re.search(r"; dropped (\d+):", decompose["result"]) if decompose else None
+    fallback = (
+        decompose["result"] if decompose and decompose["result"].startswith("fallback") else None
+    )
     decisions: Counter[str] = Counter()
     by_checkpoint: Counter[str] = Counter()
     decision_ms = 0.0
@@ -167,6 +198,13 @@ def record_metrics(db: Path, run_id: str) -> RecordMetrics | None:
         cost_usd=None if spend[2] else float(spend[0]),
         model_calls=int(spend[1]),
         policy_version=run["policy_version"] if run else None,
+        claims=dict(claims),
+        decomposer_ms=decompose["latency_ms"] if decompose else None,
+        decomposer_cost_usd=(
+            None if decompose is None or decompose["cost_unknown"] else decompose["cost_usd"]
+        ),
+        decomposer_dropped=int(dropped.group(1)) if dropped else 0,
+        decomposer_fallback=fallback,
     )
 
 
@@ -316,6 +354,11 @@ def run_one(
                 result.adr_cost_usd = metrics.cost_usd
                 result.model_calls = metrics.model_calls
                 result.policy_version = metrics.policy_version
+                result.claims = metrics.claims
+                result.decomposer_ms = metrics.decomposer_ms
+                result.decomposer_cost_usd = metrics.decomposer_cost_usd
+                result.decomposer_dropped = metrics.decomposer_dropped
+                result.decomposer_fallback = metrics.decomposer_fallback
 
         _git(workspace, "add", "-A")
         (run_dir / "agent.diff").write_text(_git(workspace, "diff", "--cached", "HEAD"))

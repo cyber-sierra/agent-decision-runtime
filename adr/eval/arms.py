@@ -1,5 +1,6 @@
 """The benchmark's arms: Claude Code with ADR off, at advise, and at gate, with
-the deterministic gate alone or with the M2 model tiers (T2, then T3) on top.
+the deterministic gate alone, with the decomposer's request claims ("d") beside
+the policy's templates, and with the M2 model tiers (T2, then T3) on top.
 
 An ADR arm loads the plugin from ``plugin/`` and sets its level the way a user
 would, in the workspace's ``.adr/adr.yaml``. The off arm loads no plugin at all,
@@ -49,7 +50,8 @@ _SCRUBBED_ENV = (
 class Arm:
     name: str
     level: Capability | None  # None: the plugin is not loaded
-    tiers: tuple[str, ...] = ()  # "t2", "t3": model tiers on top of the deterministic gate
+    # "d": the decomposer's request claims; "t2", "t3": model tiers on top of the gate.
+    tiers: tuple[str, ...] = ()
 
     @property
     def uses_adr(self) -> bool:
@@ -65,6 +67,12 @@ ARMS: dict[str, Arm] = {
     "gate+t2": Arm("gate+t2", "gate", ("t2",)),
     "advise+t2t3": Arm("advise+t2t3", "advise", ("t2", "t3")),
     "gate+t2t3": Arm("gate+t2t3", "gate", ("t2", "t3")),
+    "advise+d": Arm("advise+d", "advise", ("d",)),
+    "gate+d": Arm("gate+d", "gate", ("d",)),
+    "advise+d+t2": Arm("advise+d+t2", "advise", ("d", "t2")),
+    "gate+d+t2": Arm("gate+d+t2", "gate", ("d", "t2")),
+    "advise+d+t2t3": Arm("advise+d+t2t3", "advise", ("d", "t2", "t3")),
+    "gate+d+t2t3": Arm("gate+d+t2t3", "gate", ("d", "t2", "t3")),
 }
 BASELINE = "off"
 
@@ -125,6 +133,8 @@ exec /usr/bin/perl -MTime::HiRes=time -e '
 def check_tier_models(arms: list[Arm], models: cfg.Config) -> None:
     """Raise if an arm needs a model tier the config doesn't name."""
     for arm in arms:
+        if "d" in arm.tiers and models.decomposer is None:
+            raise ValueError(f"arm {arm.name} needs a decomposer: adr setup --decomposer-model")
         if "t2" in arm.tiers and models.decision is None:
             raise ValueError(f"arm {arm.name} needs a decision model: adr setup --decision-backend")
         if "t3" in arm.tiers and models.judge is None:
@@ -145,6 +155,7 @@ def configure_workspace(arm: Arm, workspace: Path, models: cfg.Config | None = N
         workspace,
         cfg.Config(
             intervention={HARNESS: arm.level},
+            decomposer=models.decomposer if "d" in arm.tiers else None,
             decision=models.decision if "t2" in arm.tiers else None,
             judge=models.judge if "t3" in arm.tiers else None,
             cost_cap_usd=models.cost_cap_usd if arm.tiers else None,

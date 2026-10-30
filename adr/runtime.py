@@ -282,8 +282,8 @@ class Runtime:
             if result.fallback_reason
             else f"added {len(result.claims)} claims"
         )
-        if result.dropped:
-            outcome += "; dropped: " + "; ".join(result.dropped)
+        if result.dropped:  # the count first: a reason may itself contain "; "
+            outcome += f"; dropped {len(result.dropped)}: " + "; ".join(result.dropped)
         self.store.record_check(
             run_id=event.run_id,
             claim_id="*",

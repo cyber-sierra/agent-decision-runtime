@@ -28,6 +28,11 @@
 ### R1. The decomposer in every eval
 - New arms with request claims: `gate+d`, `gate+d+t2`, `gate+d+t2t3` (and `advise+...`), plus the same with the critic (R2). The decomposer model comes from the project config, like the tiers, and its claims and cost are in each result.
 - Measure: claims per run by kind, decomposer cost and latency, claims dropped by validation.
+- **Status (2026-10-30): built.**
+  - **Arms:** `advise+d`, `gate+d`, `advise+d+t2`, `gate+d+t2`, `advise+d+t2t3`, `gate+d+t2t3`. The decomposer comes from the project config (`adr setup --decomposer-model`), and an arm with "d" refuses to run without one.
+  - **Recorded per result:** claims by source and kind (`policy`, `request`, `agent`), the decomposer's latency and cost, the checks and claims it proposed that failed validation, and why it added nothing when it failed. Its cost is also in the run's ADR cost and counts against the cost cap.
+  - **Summary:** a "Claims per arm" table with median template, request and agent claims, decomposer latency and cost, drops and fallbacks.
+  - Not yet run live.
 
 ### R2. Vetting the claims: a relevance check and the critic, right after the claims are made
 - **Relevance check, per claim:** the T2 decision model gets one yes/no question for each decomposer claim, "does the request require this?" (about 0.3 seconds and a fraction of a cent each). A "no" keeps the claim as advice only, so an invented requirement can't block. This asks whether a claim belongs to the request, not whether it holds in the code. It can err both ways: keep an invented claim (a false block now needs the decomposer and this check to both be wrong) or demote a real one (lost coverage). Both show up in the outcomes: an invented claim blocks on runs the hidden tests pass, and a demoted real one appears in coverage misses (R3).
