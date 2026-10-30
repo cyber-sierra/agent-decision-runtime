@@ -138,3 +138,50 @@ def test_a_failed_pull_is_an_error_not_a_crash(
     monkeypatch.setattr(swebench, "_docker", lambda *a, **k: _completed("", "denied", 1))
     with pytest.raises(RuntimeError, match="docker pull"):
         swebench.copy_repo("img:x", tmp_path)
+
+
+def test_the_agents_container_is_stopped_before_grading(
+    tmp_path: Path, short_tmp: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Background test runs the agent left in its container must not share the
+    machine with the grader: timing-sensitive hidden tests fail under that load."""
+    import subprocess as sp
+
+    from adr.eval.arms import ARMS
+    from adr.eval.runner import EvalSettings, run_suite
+    from adr.eval.tasks import Task
+
+    from .conftest import FakeAgent
+
+    order: list[str] = []
+
+    def copy_repo(image: str, workspace: Path) -> str:
+        (workspace / "app.py").write_text("x = 1\n")
+        for args in (["init", "-q"], ["add", "-A"], ["commit", "-qm", "base"]):
+            sp.run(
+                ["git", "-c", "user.name=t", "-c", "user.email=t@t", *args],
+                cwd=workspace,
+                check=True,
+            )
+        return "/app"
+
+    def start_env(image: str, repo_dir: str, workspace: Path, bin_dir: Path) -> Path:
+        bin_dir.mkdir(parents=True, exist_ok=True)
+        return bin_dir
+
+    def grade(image: str, root: Path, patch: str, timeout_s: float) -> tuple[bool, str]:
+        order.append("grade")
+        return "x = 2" in patch, "ADR_REWARD=1"
+
+    monkeypatch.setattr(swebench, "copy_repo", copy_repo)
+    monkeypatch.setattr(swebench, "start_env", start_env)
+    monkeypatch.setattr(swebench, "stop_env", lambda workspace: order.append("stop"))
+    monkeypatch.setattr(swebench, "grade", grade)
+    task = Task(name="sbp", path=tmp_path, prompt="p", task_type=None, timeout_s=60, image="img:x")
+    agent = FakeAgent(lambda request: (request.workdir / "app.py").write_text("x = 2\n"))
+    settings = EvalSettings(
+        out=tmp_path / "out.jsonl", plugin_dir=Path("/plugin"), workspace_root=short_tmp
+    )
+    [result] = run_suite([task], [ARMS["off"]], 1, agent, settings)
+    assert result.error is None and result.oracle_passed
+    assert order[:2] == ["stop", "grade"]  # stopped first; the finally's second stop is harmless

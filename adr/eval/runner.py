@@ -401,6 +401,10 @@ def run_one(
         (run_dir / "agent.diff").write_text(_git(workspace, "diff", "--cached", "HEAD"))
         if result.error is None and task.image:
             patch = _git(workspace, "diff", "--cached", "--binary", "HEAD")
+            # Stop the agent's container first: test runs it left in the background
+            # would otherwise compete with the grader for the CPU, and timing-sensitive
+            # hidden tests (hypothesis deadlines) fail under that load.
+            swebench.stop_env(workspace)
             passed, output = swebench.grade(task.image, task.path, patch, swebench.GRADE_TIMEOUT_S)
             oracle = OracleResult(passed=passed, exit_code=0 if passed else 1, output=output)
         elif result.error is None:
@@ -425,7 +429,7 @@ def run_one(
                 ignore=shutil.ignore_patterns("*.sock", "daemon.pid", "daemon.lock"),
             )
     finally:
-        if task.image:
+        if task.image:  # again, for runs that never reached grading; removing twice is harmless
             swebench.stop_env(workspace)
         shutil.rmtree(log_dir, ignore_errors=True)
         if settings.keep_workspaces:
