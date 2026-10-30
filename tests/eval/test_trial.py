@@ -181,3 +181,25 @@ def test_adr_learn_try_checks_its_inputs(
     assert main([*base, "--cases", str(tmp_path), "--arm", "off"]) == 2
     assert main(["learn", "try", str(tmp_path / "missing.yaml"), "--cases", str(tmp_path)]) == 2
     assert "doesn't run ADR" in capsys.readouterr().err
+
+
+def test_the_parent_cache_key_follows_code_and_tier_config(tmp_path: Path, short_tmp: Path) -> None:
+    from adr import config as cfg
+
+    plugin = tmp_path / "plugin"
+    plugin.mkdir()
+    (plugin / "hooks.json").write_text("{}")
+    setup = _setup(tmp_path, short_tmp, FakeAgent())
+    setup.settings.plugin_dir = plugin
+    key = trial._cache_key("a" * 64, "tuning", setup)
+    assert key == trial._cache_key("a" * 64, "tuning", setup)  # stable
+    (plugin / "hooks.json").write_text('{"changed": true}')  # new ADR code
+    assert trial._cache_key("a" * 64, "tuning", setup) != key
+    # Tier config matters only for the arms that use the tiers.
+    gate = trial._cache_key("a" * 64, "tuning", setup)
+    setup.settings.tier_models = cfg.Config(cost_cap_usd=1.0)
+    assert trial._cache_key("a" * 64, "tuning", setup) == gate
+    setup.arm = ARMS["gate+t2"]
+    with_tiers = trial._cache_key("a" * 64, "tuning", setup)
+    setup.settings.tier_models = cfg.Config(cost_cap_usd=2.0)
+    assert trial._cache_key("a" * 64, "tuning", setup) != with_tiers

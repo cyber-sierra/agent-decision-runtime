@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
 from typing import Any
 
@@ -112,3 +113,23 @@ def test_adr_learn_propose(
     assert "Pattern: false_intervention" in out and "+version:" in out
     assert len(list((tmp_path / ".adr" / "learn" / "proposals").glob("*.yaml"))) == 1
     assert main([*args, "--model", "openai:x", "--pattern", "99"]) == 2
+
+
+@pytest.mark.parametrize(
+    ("old", "new", "error"),
+    [
+        ("check_threshold: 0.6", "check_threshold: 1.0", "gate.risk"),
+        ("external: 0.7}", "external: 0.1}", "gate.risk"),
+        ("unparsable: external", "unparsable: read_only", "gate.commands.unparsable"),
+        (PUSH, PUSH + "        reversible: true\n", "made reversible: ['git push\\\\b']"),
+    ],
+)
+def test_the_risk_gate_cannot_be_switched_off_without_removing_a_rule(
+    old: str, new: str, error: str
+) -> None:
+    parent = load_policy().policy
+    with pytest.raises(ValueError, match=re.escape(error)):
+        proposer.validate(proposer.apply_edits(PARENT, [{"old": old, "new": new}]), parent, set())
+    # Adding a guard is still allowed.
+    stricter = PUSH + "      - match: 'git send-email\\b'\n        why: sends email\n"
+    proposer.validate(proposer.apply_edits(PARENT, [{"old": PUSH, "new": stricter}]), parent, set())

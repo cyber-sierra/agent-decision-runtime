@@ -15,7 +15,8 @@ In order, cheapest first, stopping at the first failure:
      (non-inferiority, since runs are noisy even under one policy).
    Either way, cost per run must stay inside its bound.
 
-The parent's runs are cached per (parent hash, suite, arm, agent model) and
+The parent's runs are cached per (parent hash, ADR's code, stage, arm, agent
+model, and the tier config for model-tier arms) and
 reused across candidates until a new version is adopted; only missing tasks run.
 Statistical power comes from more tasks, not more seeds.
 
@@ -24,6 +25,7 @@ Adoption itself (5.5) is a separate, human step: this only decides and reports.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import random
 import re
@@ -33,6 +35,7 @@ from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from typing import Literal
 
+import adr
 from adr.core import paths
 from adr.eval.agent import AgentRunner
 from adr.eval.arms import Arm
@@ -200,8 +203,24 @@ class TrialSetup:
     on_result: Callable[[RunResult], None] | None = None
 
 
-def _model_tag(setup: TrialSetup) -> str:
-    return re.sub(r"[^A-Za-z0-9.-]+", "_", setup.settings.model or "default")
+def code_id(plugin_dir: Path) -> str:
+    """ADR's own code and plugin, so runs cached under older code are never
+    compared with a candidate's runs under newer code."""
+    digest = hashlib.sha256()
+    for root, pattern in ((Path(adr.__file__).parent, "*.py"), (plugin_dir, "*")):
+        for path in sorted(p for p in root.rglob(pattern) if p.is_file()):
+            digest.update(str(path.relative_to(root)).encode() + b"\0" + path.read_bytes())
+    return digest.hexdigest()[:12]
+
+
+def _cache_key(parent_hash: str, stage: Stage, setup: TrialSetup) -> str:
+    """Everything that changes the parent's runs besides the tasks."""
+    model = re.sub(r"[^A-Za-z0-9.-]+", "_", setup.settings.model or "default")
+    key = (
+        f"{parent_hash[:12]}-{code_id(setup.settings.plugin_dir)}-{stage}-{setup.arm.name}-{model}"
+    )
+    tiers = setup.settings.tier_models
+    return f"{key}-{tiers.hash[:12]}" if setup.arm.tiers and tiers is not None else key
 
 
 def _run(tasks: list[Task], policy: Path, out: Path, setup: TrialSetup) -> list[RunResult]:
@@ -214,11 +233,7 @@ def parent_runs(
 ) -> list[RunResult]:
     """The parent's runs on ``tasks``, from the cache, running only what's missing."""
     loaded = load_policy(parent)
-    cache = (
-        setup.learn_dir
-        / "baselines"
-        / f"{loaded.hash[:12]}-{stage}-{setup.arm.name}-{_model_tag(setup)}"
-    )
+    cache = setup.learn_dir / "baselines" / _cache_key(loaded.hash, stage, setup)
     have: dict[str, RunResult] = {}
     for batch in sorted(cache.glob("*.jsonl")):
         for r in load_results(batch):

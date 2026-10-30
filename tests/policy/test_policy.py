@@ -103,3 +103,10 @@ def test_decomposer_bounds() -> None:
     raw["decomposer"] = {"max_claims": 2, "surprise": True}
     with pytest.raises(ValidationError):
         Policy.model_validate(raw)
+
+
+def test_a_policy_with_broken_yaml_is_a_value_error(tmp_path: Path) -> None:
+    broken = tmp_path / "broken.yaml"
+    broken.write_text("version: '7\n  task_types: [")
+    with pytest.raises(ValueError, match="not valid YAML"):
+        load_policy(broken)

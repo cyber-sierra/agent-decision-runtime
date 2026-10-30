@@ -40,5 +40,9 @@ def load_policy(path: Path | None = None) -> LoadedPolicy:
         named = os.environ.get(POLICY_ENV)
         path = Path(named) if named else DEFAULT_POLICY_PATH
     raw = path.read_bytes()
-    policy = Policy.model_validate(yaml.safe_load(raw))
+    try:
+        data = yaml.safe_load(raw)
+    except yaml.YAMLError as exc:  # callers handle ValueError, as for a bad schema
+        raise ValueError(f"{path}: not valid YAML: {exc}") from exc
+    policy = Policy.model_validate(data)
     return LoadedPolicy(policy=policy, hash=hashlib.sha256(raw).hexdigest())

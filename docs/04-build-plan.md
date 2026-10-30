@@ -168,7 +168,7 @@ M5 has two parts, and both come before M2: 5a (5.0–5.5) is the loop, and 5b (5
 **5.3 status (2026-10-30).** Built: `adr learn propose RESULTS... [--pattern N] [--model provider:model]` (default: the decomposer's model).
 - **What the model returns:** find-and-replace edits on the policy text, never code. ADR sets `version` and `parent` in place, so the file's comments survive and the review diff shows only the change.
 - **Validation:** the schema (check kinds from the catalog included); a real change in meaning; not a fingerprint in `rejected.txt`. A fingerprint is the sha256 of the validated policy without its version, so rewording YAML doesn't dodge a rejection. An unusable draft is retried with the reason, up to 3 times.
-- **Protected:** a candidate may not remove any entry from `gate.commands.external` or `gate.tools.external`, so tuning away false alarms can't drop the guard on `git push` or `rm -rf`.
+- **Protected:** a candidate may not remove or make reversible any entry of `gate.commands.external` or `gate.tools.external`, nor change `gate.risk` or `gate.commands.unparsable`. A gate that never fires has no false alarms, so the trial would otherwise reward switching it off.
 - **Output:** `.adr/learn/proposals/<fingerprint>.yaml` plus a `.json` with the pattern, rationale, diff, model, prompt version (`propose-1`) and cost. It moves into the record's `policy_versions` table on adoption (5.5).
 - **First live call (Sonnet 5.5, fixture run, $0.014):** a valid one-line diff that made the outcome claim advisory. `adr learn regress` showed it fixed nothing, since the run was also blocked on another claim. That is what 5.4's trial is for.
 
@@ -184,7 +184,7 @@ M5 has two parts, and both come before M2: 5a (5.0–5.5) is the loop, and 5b (5
   - *False interventions fall with no success loss (decided 2026-10-30):* the false-intervention rate drops, the success delta is at least 0, and its interval reaches no lower than `-max-success-loss` (default 0.1, about 3 of 30 validation tasks). This is a non-inferiority test: runs are noisy even under one policy, so "not one task lost" would reject nearly everything.
   - On both paths, cost per run is at most `--max-cost-ratio` times the parent's (default 1.1), and unknown cost fails.
 - **False interventions are compared over the pairs both policies passed.** Only a passed run can have one, so a candidate that passes more would otherwise look worse.
-- **Parent runs** are cached in `.adr/learn/baselines/` per (parent hash, stage, arm, agent model) and reused across candidates; only missing tasks run. Each trial writes `.adr/learn/trials/<hash>/report.json`.
+- **Parent runs** are cached in `.adr/learn/baselines/` per (parent hash, a hash of ADR's code and plugin, stage, arm, agent model, and the tier config for model-tier arms) and reused across candidates; only missing tasks run. Each trial writes `.adr/learn/trials/<hash>/report.json`.
 - Tested with a scripted agent only; no live trial has run.
 
 ### 5.5 Keep or reject (`adr/policy/store.py`, `adr/cli.py`)
