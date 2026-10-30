@@ -262,18 +262,18 @@ Steps are ordered so the milestone can stop early with something useful: 2.1–2
 |---|---|---|
 | 2.1 Gateway | Anthropic and OpenAI-compatible providers, a role per model (decomposer, judge, critic) with its own effort, timeout and token cap, a response cache, the evidence-packet hash on every check | – |
 | 2.2 Evidence packets | Selectors, caps with marked truncation, redaction before anything leaves | – |
-| 2.3 T2 decision models | LLM fallback; Jev (System One) and OpenAI Decisions backends built to their documented request shapes, with contract tests on recorded replies | A live call to each: Jev access and terms; OpenAI Decisions beta access. Opt-in live tests run with ADR_JEV_TOKEN + ADR_JEV_ENDPOINT, or ADR_OPENAI_DECISIONS_TOKEN |
-| 2.4 T3 judge | Cited-evidence rule, pinned prompt version, same-family warning in setup | – |
+| 2.3 T2 decision models | LLM fallback; Jev (System One) and OpenAI Decisions backends built to their documented request shapes, with contract tests on recorded replies | Jev's data terms. Both backends answered live on 2026-10-29 (Jev `jev-latest`, serving `jev-1.14.0`, at `https://api.typesafe.ai`, 250–380 ms; OpenAI Decisions `gpt-6-luna`, 300–850 ms). Opt-in live tests run with ADR_JEV_TOKEN + ADR_JEV_ENDPOINT, or ADR_OPENAI_DECISIONS_TOKEN |
+| 2.4 T3 judge | Cited-evidence rule, pinned prompt version, same-family warning in setup; answers live on Claude and current OpenAI models (fixed 2026-10-29) | – |
 | 2.5 Router ladder | T0 → T3 within the budget at pre-completion, advise-only until calibrated; policy v7 evidence-validity claims, not required | Making them required once calibrated, for the exit gate's async-upload block |
 | 2.6 Labels and calibration | Labels table, `adr label` (blind, kappa), oracle labels from the eval, AgentRewardBench importer, isotonic/temperature calibration measured on held-apart labels, content-addressed and pinned per run | The labels themselves: two or three labellers and about 200 claims per kind. Clearing 0.95 on the interval's lower bound takes about 73 correct held-apart "supported" verdicts per kind |
-| 2.7 Measurements | `adr models bench` | Running it with real models (a spend budget), writing `docs/07-model-measurements.md`, and setting default budgets from it |
+| 2.7 Measurements | `adr models bench` | Precision against labels in `adr models bench`, so both T2 backends can be scored on the same labelled packets. Running it with real models (a spend budget), writing `docs/07-model-measurements.md`, and setting default budgets from it |
 | 2.8 Setup | Every role, the decision backend, `--test` latency calls | – |
 | 2.9 Eval | Tier arms, oracle labels, model spend and calls in the summary | The paired development-set run, which needs the public tasks from 5.1 |
 
 **Calibration budget (decided 2026-10-27).**
 - **Spend:** $100 in total, all on model calls and agent runs.
 - **Agent models:** a mix of Haiku 5 and Sonnet 5.5. Weaker agents fail more often, which gives the tiers real evidence-validity failures to learn from.
-- **T2 decision model:** the LLM fallback on Haiku.
+- **T2 decision model:** Jev or OpenAI Decisions, chosen by measurement (revised 2026-10-29). Both answer in under a second at a small fraction of an LLM call's cost, so the LLM fallback is dropped from the comparison and stays a backstop for users without either. The runs use one backend live; every labelled packet is then replayed through both, which costs cents, and the backend with the higher precision on supported wins, with latency and cost as tie-breakers. Jev's data terms must allow sending benchmark trajectories before Phase C sends it any.
 - **T3 judge:** an OpenAI model, so it isn't from the agent's family.
 - **Labellers:** decided later.
 
@@ -281,18 +281,18 @@ $100 makes the tiers run live and measured, and yields a pilot set of claims. It
 
 | Phase | What | Runs | Spend cap |
 |---|---|---|---|
-| A | Live pilot: our 4 tasks with `gate+t2t3`, on Haiku and Sonnet, 3 seeds. Measures real T2/T3 latency and cost (`adr models bench`), writes `docs/07-model-measurements.md`, and sets default budgets | about 24 | $10 |
+| A | Live pilot: our 4 tasks with `gate+t2t3`, on Haiku and Sonnet, 3 seeds. Measures real T2/T3 latency and cost (`adr models bench`, run once with each T2 backend), writes `docs/07-model-measurements.md`, and sets default budgets | about 24 | $10 |
 | B | Judge check: about 300 AgentRewardBench questions through `adr calibrate --arb --limit 300`, mixed across its four benchmarks. ECE and precision for the judge on web-task outcomes. Trajectories are about 4 MB each, so download `data/` and the sampled ones (about 1.2 GB), not the whole dataset | none | $15 |
-| C | First development-set runs on SWE-bench Pro tasks (needs 5.0 and 5.1), Haiku and Sonnet, `gate+t2t3`. Stops at the cap: about 50–80 runs and as many claims to label | about 50–80 | $70 |
+| C | First development-set runs on SWE-bench Pro tasks (needs 5.0 and 5.1), Haiku and Sonnet, `gate+t2t3`. Stops at the cap: about 50–80 runs and as many claims to label. Once labelled, every packet is replayed through both T2 backends to pick one | about 50–80 | $70 |
 | | Margin | | $5 |
 
-Each phase runs with `--max-budget-usd` per run and a per-run `cost_cap_usd`, and stops at its cap. Phase A's measured costs replace the per-run estimates for B and C. The model tiers need `ANTHROPIC_API_KEY` (T2 on Haiku) and `OPENAI_API_KEY` (the judge) set in the environment; agent runs use the Claude Code login.
+Each phase runs with `--max-budget-usd` per run and a per-run `cost_cap_usd`, and stops at its cap. Phase A's measured costs replace the per-run estimates for B and C. The model tiers need `OPENAI_API_KEY` (the judge and OpenAI Decisions) and the TypeSafe key, as `ADR_JEV_TOKEN` or the env var named in setup, set in the environment; agent runs use the Claude Code login.
 
 **M2 exit gate:** in a live Claude Code session, an evidence-validity claim is settled by T2 or T3 with a calibrated score, and the async-upload run is blocked because its test checks acceptance, not completion. For each claim kind with a model tier, precision on supported is at least 0.95 on held-apart labels with its interval reported, or that tier ships off for that kind. Measured latencies and default budgets are documented. The held-out manifest is frozen. The paired development-set run shows whether the model tiers add success over the learned deterministic gate; if they don't beyond the interval, they ship off by default (the design's kill criterion).
 
 **Can run in parallel.** 2.1 with 2.2, and the labels table from 2.6. Then 2.3 (fallback first) with 2.4. 2.5 needs both. Jev's backend waits only on access, and the rest doesn't wait for it.
 
-**Needed from outside the code:** Jev API docs, access and data terms; OpenAI Decisions access; the names of two or three labellers; and a model-spend budget for calibration and the 3-seed arms.
+**Needed from outside the code:** Jev's data terms (access and the API work as of 2026-10-29); the names of two or three labellers; and a model-spend budget for calibration and the 3-seed arms.
 
 ---
 
