@@ -174,15 +174,17 @@ M5 has two parts, and both come before M2: 5a (5.0–5.5) is the loop, and 5b (5
 
 ### 5.4 Try and gate (`adr/policy/learner/trial.py`, `adr/eval/`)
 - A policy version is an eval arm. The candidate runs paired with the current policy on the same tuning tasks with 1 seed, and only candidates that improve on tuning go on to validation, also with 1 seed. Statistical power comes from more tasks rather than more seeds. The current policy's runs are reused across candidates until a new version is adopted.
-- Adopt only if validation success rises beyond the paired-bootstrap interval, false interventions and cost stay inside configured bounds, and the regression suite (5.6) passes.
+- Adopt only if validation success rises beyond the paired-bootstrap interval, false interventions and cost stay inside configured bounds, and the regression suite (5.6) passes. *Widened 2026-10-30:* a candidate that lowers false interventions may also be adopted without a success rise, if success shows no loss (see the 5.4 status).
 
 **5.4 status (2026-10-30).** Built: `adr learn try CANDIDATE --cases DIR [--parent FILE] [--arm gate] [--tuning swebench-pro:tuning] [--validation swebench-pro:validation]`.
 - **Order, cheapest first:** the regression suite (no agent; any regression rejects), then tuning, then validation. Each run is one seed, with the policy pinned through `ADR_POLICY`.
 - **Tuning's bar:** more tasks pass, or as many pass with fewer false interventions.
-- **Validation's bar:** the success delta's paired-bootstrap 95% interval is above 0; the false-intervention rate rises by at most `--max-false-rise` (default 0); cost per run is at most `--max-cost-ratio` times the parent's (default 1.1), and unknown cost fails.
+- **Validation's bar, either of two paths:**
+  - *Success rises:* the success delta's paired-bootstrap 95% interval is above 0, and the false-intervention rate rises by at most `--max-false-rise` (default 0).
+  - *False interventions fall with no success loss (decided 2026-10-30):* the false-intervention rate drops, the success delta is at least 0, and its interval reaches no lower than `-max-success-loss` (default 0.1, about 3 of 30 validation tasks). This is a non-inferiority test: runs are noisy even under one policy, so "not one task lost" would reject nearly everything.
+  - On both paths, cost per run is at most `--max-cost-ratio` times the parent's (default 1.1), and unknown cost fails.
 - **False interventions are compared over the pairs both policies passed.** Only a passed run can have one, so a candidate that passes more would otherwise look worse.
 - **Parent runs** are cached in `.adr/learn/baselines/` per (parent hash, stage, arm, agent model) and reused across candidates; only missing tasks run. Each trial writes `.adr/learn/trials/<hash>/report.json`.
-- **Open question:** under this plan's rule a candidate that only removes false interventions, without raising success, clears tuning but can never be adopted. Whether a false-intervention fix with no success loss should be adoptable is a decision to make before the first cycle.
 - Tested with a scripted agent only; no live trial has run.
 
 ### 5.5 Keep or reject (`adr/policy/store.py`, `adr/cli.py`)

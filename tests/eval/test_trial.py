@@ -81,16 +81,39 @@ def test_bootstrap_and_compare() -> None:
     assert c.candidate_cost == c.parent_cost == 1.0 and trial.improved(c)
 
 
+def _validation(
+    delta: float,
+    interval: tuple[float, float],
+    false: tuple[float, float],
+    cost: float | None = 1.0,
+) -> trial.Comparison:
+    return trial.Comparison("validation", 30, 0, 0, delta, interval, *false, cost, 1.0)
+
+
 def test_the_gate_names_every_failed_bar() -> None:
-    ok = trial.Comparison("validation", 30, 20, 10, 1 / 3, (0.1, 0.5), 0.1, 0.1, 1.0, 1.0)
-    assert trial.gate(ok, trial.Bounds()) == []
-    bad = trial.Comparison("validation", 30, 11, 10, 1 / 30, (-0.1, 0.2), 0.3, 0.1, 1.5, 1.0)
-    reasons = trial.gate(bad, trial.Bounds())
-    assert len(reasons) == 3
-    assert "not above 0" in reasons[0] and "false interventions" in reasons[1]
-    assert "1.50x" in reasons[2]
-    unknown = trial.Comparison("validation", 30, 20, 10, 1 / 3, (0.1, 0.5), 0.1, 0.1, None, 1.0)
-    assert trial.gate(unknown, trial.Bounds()) == ["cost per run is unknown for some runs"]
+    bounds = trial.Bounds()
+    # Success rises beyond the interval.
+    assert trial.gate(_validation(0.3, (0.1, 0.5), (0.1, 0.1)), bounds) == []
+    [reason] = trial.gate(_validation(0.3, (0.1, 0.5), (0.3, 0.1)), bounds)
+    assert reason.startswith("false interventions rose by 0.200")
+    # Neither a success rise nor fewer false interventions.
+    [reason] = trial.gate(_validation(0.03, (-0.1, 0.2), (0.1, 0.1)), bounds)
+    assert reason.endswith("is not above 0, and false interventions did not fall")
+    # Fewer false interventions, and success holds within the margin.
+    assert trial.gate(_validation(0.0, (-0.1, 0.1), (0.0, 0.2)), bounds) == []
+    # Fewer false interventions, but success may have dropped.
+    [reason] = trial.gate(_validation(0.0, (-0.2, 0.1), (0.0, 0.2)), bounds)
+    assert "success may have dropped" in reason and "allowed down to -0.100" in reason
+    [reason] = trial.gate(_validation(-0.03, (-0.1, 0.03), (0.0, 0.2)), bounds)
+    assert "success may have dropped" in reason
+    assert (
+        trial.gate(_validation(0.0, (-0.2, 0.1), (0.0, 0.2)), trial.Bounds(success_loss=0.2)) == []
+    )
+    # Cost holds on either path.
+    [reason] = trial.gate(_validation(0.3, (0.1, 0.5), (0.1, 0.1), cost=1.5), bounds)
+    assert reason == "cost per run rose 1.50x"
+    unknown = _validation(0.3, (0.1, 0.5), (0.1, 0.1), cost=None)
+    assert trial.gate(unknown, bounds) == ["cost per run is unknown for some runs"]
     # Tuning also counts as many passes with fewer false interventions.
     assert trial.improved(trial.Comparison("tuning", 5, 3, 3, 0.0, (0, 0), 0.0, 0.4, 1, 1))
 

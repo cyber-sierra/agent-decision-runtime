@@ -7,9 +7,13 @@ In order, cheapest first, stopping at the first failure:
 2. Tuning: the candidate runs on the tuning tasks, one seed, paired by task with
    the parent's runs. It goes on only if it improves: more tasks pass, or as
    many pass with fewer false interventions.
-3. Validation: the same on the validation tasks. Adopt only if the success
-   difference's paired-bootstrap 95% interval is above zero, and false
-   interventions and cost per run stay inside the bounds.
+3. Validation: the same on the validation tasks. Adopt if either
+   - success rises: the difference's paired-bootstrap 95% interval is above
+     zero, and false interventions rise no more than the bound; or
+   - false interventions fall with no success loss: the difference is at least
+     zero and its interval's low end is no lower than ``-success_loss``
+     (non-inferiority, since runs are noisy even under one policy).
+   Either way, cost per run must stay inside its bound.
 
 The parent's runs are cached per (parent hash, suite, arm, agent model) and
 reused across candidates until a new version is adopted; only missing tasks run.
@@ -50,6 +54,9 @@ class Bounds:
     false_intervention_rise: float = 0.0
     # Mean cost per run (agent plus ADR's model calls), candidate over parent, at most.
     cost_ratio: float = 1.1
+    # A false-intervention fix may be adopted without a success rise, if the success
+    # difference's 95% interval reaches no lower than this below zero.
+    success_loss: float = 0.1
 
 
 @dataclass
@@ -159,14 +166,22 @@ def improved(c: Comparison) -> bool:
 def gate(c: Comparison, bounds: Bounds) -> list[str]:
     """Why validation does not adopt the candidate; empty when it does."""
     reasons = []
-    if c.interval[0] <= 0:
-        lo, hi = c.interval
-        reasons.append(
-            f"validation success delta {c.delta:+.3f} [{lo:+.3f}, {hi:+.3f}] is not above 0"
-        )
+    lo, hi = c.interval
     rise = c.candidate_false_rate - c.parent_false_rate
-    if rise > bounds.false_intervention_rise:
-        reasons.append(f"false interventions rose by {rise:.3f} of runs")
+    if lo > 0:
+        if rise > bounds.false_intervention_rise:
+            reasons.append(f"false interventions rose by {rise:.3f} of runs")
+    elif rise >= 0:
+        reasons.append(
+            f"validation success delta {c.delta:+.3f} [{lo:+.3f}, {hi:+.3f}] is not above 0,"
+            " and false interventions did not fall"
+        )
+    elif c.delta < 0 or lo < -bounds.success_loss:
+        reasons.append(
+            f"false interventions fell by {-rise:.3f} of runs, but success may have dropped:"
+            f" delta {c.delta:+.3f} [{lo:+.3f}, {hi:+.3f}], allowed down to"
+            f" {-bounds.success_loss:+.3f}"
+        )
     if c.candidate_cost is None or c.parent_cost is None:
         reasons.append("cost per run is unknown for some runs")
     elif c.parent_cost > 0 and c.candidate_cost / c.parent_cost > bounds.cost_ratio:

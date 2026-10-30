@@ -892,7 +892,7 @@ def _learn_try(args: argparse.Namespace) -> int:
             tuning,
             validation,
             setup,
-            trial.Bounds(args.max_false_rise, args.max_cost_ratio),
+            trial.Bounds(args.max_false_rise, args.max_cost_ratio, args.max_success_loss),
         )
     except (AgentAuthError, AgentLimitError) as exc:
         print(f"adr learn: Claude Code stopped: {exc}. Rerun; cached parent runs are kept.")
@@ -1117,6 +1117,12 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p.add_argument(
         "--max-cost-ratio", type=float, default=1.1, help="try: cost per run, candidate/parent"
+    )
+    p.add_argument(
+        "--max-success-loss",
+        type=float,
+        default=0.1,
+        help="try: how far below 0 the success interval may reach for a false-intervention fix",
     )
     with_project(p, default=None)
     p.set_defaults(func=cmd_learn)
