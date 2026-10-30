@@ -794,6 +794,11 @@ def cmd_learn(args: argparse.Namespace) -> int:
     from adr.policy.learner.mine import mine, render_markdown
     from adr.policy.store import DEFAULT_POLICY_PATH, load_policy
 
+    if args.action in ("keep", "reject", "status"):
+        return _learn_decide(args)
+    if not args.paths:
+        print(f"adr learn {args.action}: give at least one path", file=sys.stderr)
+        return 2
     if args.action == "try":
         return _learn_try(args)
     if args.action == "regress":
@@ -834,6 +839,41 @@ def cmd_learn(args: argparse.Namespace) -> int:
         print(f"{len(cases)} cases from {len(results)} runs; {len(written)} new in {args.into}")
         return 0
     print(render_markdown(mine(results)))
+    return 0
+
+
+def _learn_decide(args: argparse.Namespace) -> int:
+    """`adr learn keep | reject CANDIDATE`, and `adr learn status`."""
+    from pydantic import ValidationError
+
+    from adr.policy.learner import keep
+    from adr.policy.store import DEFAULT_POLICY_PATH
+    from adr.record.store import RecordStore
+
+    project = _project_from(args.project, {}).resolve()
+    learn_dir = Path(args.into) if args.into else paths.adr_dir(project) / "learn"
+    target = Path(args.to) if args.to else DEFAULT_POLICY_PATH
+    try:
+        if args.action == "status":
+            print(keep.status(learn_dir, target))
+            return 0
+        if len(args.paths) != 1:
+            print(f"adr learn {args.action}: give one candidate policy file", file=sys.stderr)
+            return 2
+        candidate = Path(args.paths[0])
+        if args.action == "reject":
+            label = keep.reject(candidate, learn_dir, args.reason or "")
+            print(f"rejected {label}: it won't be proposed again")
+            return 0
+        store = RecordStore(paths.db_path(project))
+        try:
+            label = keep.keep(candidate, target, learn_dir, store, force=args.force)
+        finally:
+            store.close()
+    except (OSError, ValueError, ValidationError, keep.KeepError) as exc:
+        print(f"adr learn {args.action}: {exc}", file=sys.stderr)
+        return 1
+    print(f"kept {label} as {target}. Review and commit the change; reverting it rolls back.")
     return 0
 
 
@@ -1085,14 +1125,21 @@ def build_parser() -> argparse.ArgumentParser:
     p.set_defaults(func=cmd_eval)
 
     p = sub.add_parser("learn", help="the learning loop: mine failures, keep regression cases")
-    p.add_argument("action", choices=["mine", "cases", "regress", "propose", "try"])
+    p.add_argument(
+        "action", choices=["mine", "cases", "regress", "propose", "try", "keep", "reject", "status"]
+    )
     p.add_argument(
         "paths",
-        nargs="+",
+        nargs="*",
         help="mine, cases, propose: adr eval results (JSONL); regress: the cases dir;"
-        " try: the candidate policy file",
+        " try, keep, reject: the candidate policy file",
     )
-    p.add_argument("--into", help="cases: the regression cases dir; propose: the learn dir")
+    p.add_argument("--to", help="keep, status: the policy file to replace (default: the packaged)")
+    p.add_argument("--reason", help="reject: why, for the log")
+    p.add_argument("--force", action="store_true", help="keep without an adopting trial")
+    p.add_argument(
+        "--into", help="cases: the regression cases dir; propose, try, keep, reject: the learn dir"
+    )
     p.add_argument("--policy", help="regress: the candidate; propose: the parent policy file")
     p.add_argument("--pattern", type=int, default=1, help="propose: which mined pattern (1 = top)")
     p.add_argument("--model", help="propose: provider:model (default: the decomposer's)")

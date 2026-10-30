@@ -191,6 +191,11 @@ M5 has two parts, and both come before M2: 5a (5.0–5.5) is the loop, and 5b (5
 - An adopted diff becomes a new policy version with its `parent` set and its evidence attached: the run IDs, the paired deltas and the pattern it targeted. Rejections are logged with the same evidence.
 - `adr learn mine | propose | try | status`.
 
+**5.5 status (2026-10-30).** Built: `adr learn keep CANDIDATE [--to FILE] [--force]`, `adr learn reject CANDIDATE [--reason ...]` and `adr learn status`.
+- **Keep** writes the candidate over the current policy file (default: the checkout's `adr/policy/default.yaml`), so adoption is an ordinary diff to review and commit, and rollback is reverting it. The next cycle's parent is that file. It records the version in the record's `policy_versions` table with its parent hash, the diff, and the evidence: the proposal's pattern and rationale, and the trial report with its paired deltas and run IDs.
+- **Keep refuses** a candidate with no trial report, a trial that didn't adopt, or a trial run against a policy other than the current one. `--force` overrides the first two and the third, and is recorded as forced.
+- **Reject** adds the fingerprint to `rejected.txt`, so it's never proposed or kept again. Both decisions append to `.adr/learn/decisions.jsonl`; `adr learn status` lists every proposal with its trial result and decision.
+
 ### 5b: Making it safe to keep running
 
 ### 5.6 Regression suite (`adr/eval/regression/`, replay adapter)

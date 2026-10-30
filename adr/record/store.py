@@ -407,6 +407,20 @@ class RecordStore:
             (run_id,),
         )
 
+    def record_policy_version(
+        self, hash: str, version: str, parent_hash: str | None, diff: str, evidence_json: str
+    ) -> None:
+        """An adopted policy version, with its parent and the evidence it was kept on."""
+        self._exec(
+            "INSERT OR REPLACE INTO policy_versions"
+            " (hash, version, parent_hash, diff, adoption_evidence_json, created_at)"
+            " VALUES (?, ?, ?, ?, ?, ?)",
+            (hash, version, parent_hash, diff, evidence_json, _now()),
+        )
+
+    def policy_versions(self) -> list[dict[str, Any]]:
+        return self._all("SELECT * FROM policy_versions ORDER BY created_at, rowid")
+
     def claim_history(self, run_id: str) -> list[dict[str, Any]]:
         """Every row of every claim in the run: each status it passed through."""
         return self._all("SELECT * FROM claims WHERE run_id = ? ORDER BY seq, rowid", (run_id,))

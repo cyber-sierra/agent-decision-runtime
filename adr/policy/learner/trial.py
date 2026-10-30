@@ -77,6 +77,7 @@ class Comparison:
     parent_false_rate: float
     candidate_cost: float | None  # mean per run; None when any run's cost is unknown
     parent_cost: float | None
+    run_ids: list[tuple[str, str]] = field(default_factory=list)  # (candidate, parent) per pair
 
 
 @dataclass
@@ -156,6 +157,7 @@ def compare(stage: Stage, candidate: list[RunResult], parent: list[RunResult]) -
         parent_false_rate=_false_rate([y for x, y in both]),
         candidate_cost=_cost(ca),
         parent_cost=_cost(pb),
+        run_ids=[(x.run_id, y.run_id) for x, y in zip(ca, pb, strict=True)],
     )
 
 
