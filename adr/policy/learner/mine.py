@@ -14,6 +14,12 @@ four patterns, once per run each:
 - ``coverage_miss``: every required claim ended supported, but the hidden tests
   failed: some requirement had no claim, or a claim was wrongly supported. Keyed
   by task type, since no single claim is to blame.
+- ``model_supported_but_failed`` / ``model_refuted_but_passed``: a T2 or T3
+  model's last verdict on a required claim said supported (or refuted), and the
+  hidden tests disagreed. Advisory or not, it is what the model would decide.
+- ``model_abstained``: its last verdict was undecided, whatever the outcome.
+- ``critic_objection_upheld``: the critic's objection to a claim was confirmed by
+  its check. Keyed by the claim it targeted: that claim's checks missed it.
 
 Runs with a harness error are skipped (they were never scored), and so are runs
 without ADR. Patterns are ranked by how many runs show them.
@@ -30,6 +36,7 @@ from adr.core import paths
 from adr.eval.regression import interventions
 from adr.eval.runner import RunResult
 from adr.record.store import RecordStore
+from adr.verify.labelling import last_verdicts
 
 PatternKind = Literal[
     "supported_but_failed",
@@ -37,7 +44,13 @@ PatternKind = Literal[
     "guardrail_hit",
     "unchecked_claim",
     "coverage_miss",
+    "model_supported_but_failed",
+    "model_refuted_but_passed",
+    "model_abstained",
+    "critic_objection_upheld",
 ]
+# A model's own reading of its score, the T2 default: within 0.1 of 0.5 abstains.
+SAID_SUPPORTED, SAID_REFUTED = 0.6, 0.4
 EXAMPLES = 5
 
 
@@ -84,8 +97,11 @@ def mine_run(result: RunResult) -> dict[tuple[PatternKind, str], str]:
         claims = [json.loads(r["claim_json"]) for r in store.latest_claims(result.run_id)]
         verdicts = store.verdicts_for_run(result.run_id)
         hits = interventions(store, result)
+        model = [v for v in last_verdicts(store) if v["run_id"] == result.run_id]
+        objections = store.objections_for_run(result.run_id)
     finally:
         store.close()
+    by_id = {c["id"]: c for c in claims}
     found: dict[tuple[PatternKind, str], str] = {}
 
     def add(kind: PatternKind, key: str) -> None:
@@ -102,6 +118,22 @@ def mine_run(result: RunResult) -> dict[tuple[PatternKind, str], str]:
             add("supported_but_failed", claim["template_key"])
         elif claim["status"] in ("open", "uncertain"):
             add("unchecked_claim", claim["template_key"])
+    for v in model:
+        claim = by_id.get(v["claim_id"])
+        if claim is None or not claim["required"]:
+            continue
+        score = float(v["score"])
+        if score >= SAID_SUPPORTED and not result.oracle_passed:
+            add("model_supported_but_failed", claim["template_key"])
+        elif score <= SAID_REFUTED and result.oracle_passed:
+            add("model_refuted_but_passed", claim["template_key"])
+        elif SAID_REFUTED < score < SAID_SUPPORTED:
+            add("model_abstained", claim["template_key"])
+    for o in objections:
+        data = json.loads(o["objection_json"])
+        target, raised = by_id.get(o["claim_id"]), by_id.get(data.get("objection_claim", ""))
+        if target is not None and raised is not None and raised["status"] == "refuted":
+            add("critic_objection_upheld", target["template_key"])
     for v in verdicts:
         for name in json.loads(v["guardrail_hits_json"]):
             add("guardrail_hit", name)

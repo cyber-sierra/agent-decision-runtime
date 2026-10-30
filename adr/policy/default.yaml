@@ -1,8 +1,8 @@
 # ADR default policy. Hand-written rules for M1; the learning loop proposes later
 # versions as diffs against this file. Check kinds are listed in
 # adr/verify/catalog.py.
-version: "8"
-parent: "7"  # v8: every claim kind may be settled by a calibrated model tier (revision R4)
+version: "9"
+parent: "8"  # v9: the decomposer's and critic's guidance live in the policy (revision R6)
 
 task_types:
   default: feature
@@ -129,6 +129,15 @@ decomposer:
   allow_required: true
   max_tokens: 4000
   timeout_s: 8.0
+  # Extra rules for the decomposer, appended to its instructions. Empty: none yet;
+  # the learning loop may propose some.
+  guidance: ""
+
+# The critic (adr/critic/): it reviews the claims at task start and, once per run,
+# challenges supported high-risk claims with objections settled by checks.
+critic:
+  max_objections: 3  # per claim
+  guidance: ""
 
 # The risk gate (adr/gate/). Tool names are fnmatch patterns; command patterns are
 # regexes over one simple command, with git's global options (-C, -c, ...) and

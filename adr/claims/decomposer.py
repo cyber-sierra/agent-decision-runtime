@@ -104,6 +104,15 @@ def output_schema(kinds: dict[str, Any] = DECOMPOSER_KINDS) -> dict[str, Any]:
     }
 
 
+def with_guidance(system: str, guidance: str) -> str:
+    """The instructions, plus the policy's own guidance when it has any."""
+    return (
+        f"{system}\nPolicy guidance (from the project's policy):\n{guidance.strip()}\n"
+        if guidance.strip()
+        else system
+    )
+
+
 def _catalog_text(kinds: dict[str, Any] = DECOMPOSER_KINDS) -> str:
     lines = []
     for kind in kinds.values():
@@ -348,7 +357,7 @@ class Decomposer:
         )
         try:
             result = self.model.generate(
-                system=SYSTEM,
+                system=with_guidance(SYSTEM, self.limits.guidance),
                 prompt=prompt,
                 schema=output_schema(),
                 max_tokens=self.limits.max_tokens,

@@ -169,3 +169,53 @@ def test_a_coverage_miss_needs_every_required_claim_supported(tmp_path: Path) ->
     assert _rule("bugfix/state/decomposed:file_contains") == "decomposer"
     assert _rule("bugfix/state/objection:file_contains") == "critic"
     assert _rule("bugfix/state/critic:file_exists") == "critic"
+
+
+def _model_verdict(run: RunResult, key: str, score: float) -> None:
+    store = RecordStore(Path(run.run_dir) / ".adr" / "record.sqlite")
+    store.record_check(
+        run_id=run.run_id,
+        claim_id=f"{run.run_id}/{key}",
+        tier="T2",
+        method="decision_model",
+        model="m",
+        model_version="v",
+        result="x",
+        score=score,
+        evidence_hash="h",
+    )
+    store.close()
+
+
+def test_model_verdicts_that_the_hidden_tests_contradict(tmp_path: Path) -> None:
+    failed = _run(tmp_path, "f", False, {OUTCOME: "uncertain", PRESERVED: "uncertain"}, [])
+    _model_verdict(failed, OUTCOME, 0.9)  # said supported; tests failed
+    _model_verdict(failed, PRESERVED, 0.5)  # undecided
+    found = mine_run(failed)
+    assert ("model_supported_but_failed", OUTCOME) in found
+    assert ("model_abstained", PRESERVED) in found
+    passed = _run(tmp_path, "p", True, {OUTCOME: "uncertain"}, [])
+    _model_verdict(passed, OUTCOME, 0.1)  # said refuted; tests passed
+    assert ("model_refuted_but_passed", OUTCOME) in mine_run(passed)
+
+
+def test_an_upheld_critic_objection_points_at_the_claim_it_targeted(tmp_path: Path) -> None:
+    run = _run(tmp_path, "r", True, {OUTCOME: "supported"}, [])
+    store = RecordStore(Path(run.run_dir) / ".adr" / "record.sqlite")
+    objection = Claim(
+        id="r/o/0",
+        run_id="r",
+        text="Objection",
+        kind="outcome",
+        source="critic",
+        required=True,
+        risk="high",
+        status="refuted",
+        template_key="bugfix/outcome/objection:file_contains",
+    )
+    store.record_claim(objection)
+    store.record_objection("r", f"r/{OUTCOME}", {"stage": "challenge", "objection_claim": "r/o/0"})
+    store.close()
+    assert mine_run(run)[("critic_objection_upheld", OUTCOME)] == (
+        "required_claims.bugfix.original_failure_reproduced_then_passes"
+    )

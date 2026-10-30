@@ -87,6 +87,11 @@ Model verdicts can block only once calibrated, so outcome-labelled runs are the 
 - What the proposer may change grows from gate rules and templates to: evidence selectors and judge questions per claim kind, the decomposer's and critic's limits and guidance, and the feedback text the agent gets. The guidance and feedback text move from code into the policy file, so the learner still changes only the policy.
 - Still out of the learner's reach: the risk gate (as in 5.3), the 0.95 bar and calibration itself.
 - The trial is unchanged: regression suite, tuning, validation, then a person keeps or rejects.
+- **Status (2026-10-30): built.**
+  - **Miner patterns:** `model_supported_but_failed` and `model_refuted_but_passed` (a T2 or T3 model's last verdict on a required claim, read as supported at 0.6 or more and refuted at 0.4 or less, against the hidden tests), `model_abstained`, and `critic_objection_upheld` (keyed by the claim the objection targeted). `coverage_miss` came with R3.
+  - **Into the policy (v9):** `decomposer.guidance` and a `critic` section (`guidance`, `max_objections`), appended to those models' instructions. The proposer's instructions name what it may tune: check questions and evidence, `do` text, both guidance fields.
+  - **Guard:** a candidate may not lower or remove a router threshold.
+  - **Left in code:** the fixed framing of ADR's feedback ("Claim: … Gap: … Do: …"); the part that varies, each claim's `do` text, was already policy.
 
 ### R7. First-run setup in the plugin
 - When a project has no ADR config, the session-start message asks the user to run `/adr:setup`, so they pick their models before the first task rather than running with every model role off.

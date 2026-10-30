@@ -82,6 +82,17 @@ class DecomposerPolicy(_Model):
     allow_required: bool = True
     max_tokens: int = 4000
     timeout_s: float = 8.0
+    # Extra rules appended to the decomposer's instructions. Policy, not code, so the
+    # learning loop can tune how claims are found (revision R6).
+    guidance: str = ""
+
+
+class CriticPolicy(_Model):
+    """How the critic (adr/critic/) reviews and challenges the claims."""
+
+    max_objections: int = Field(default=3, ge=0, le=3)  # per supported claim, one round
+    # Extra rules appended to the critic's instructions, tunable like the decomposer's.
+    guidance: str = ""
 
 
 def _compiles(patterns: list[str]) -> list[str]:
@@ -175,6 +186,7 @@ class Policy(_Model):
     guardrails: Guardrails = Field(default_factory=Guardrails)
     reconcile: Reconcile = Field(default_factory=Reconcile)
     decomposer: DecomposerPolicy = Field(default_factory=DecomposerPolicy)
+    critic: CriticPolicy = Field(default_factory=CriticPolicy)
     gate: GatePolicy = Field(default_factory=GatePolicy)
     router: RouterPolicy = Field(default_factory=RouterPolicy)
 

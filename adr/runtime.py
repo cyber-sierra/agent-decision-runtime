@@ -208,7 +208,11 @@ class Runtime:
             if decomposer_model is not None and limits.enabled
             else None
         )
-        self.critic = Critic(critic_model, limits) if critic_model is not None else None
+        self.critic = (
+            Critic(critic_model, limits, self.policy.policy.critic)
+            if critic_model is not None
+            else None
+        )
 
     def _run_level(self, harness: str) -> Capability:
         """The user's level, capped by the strongest level the harness supports

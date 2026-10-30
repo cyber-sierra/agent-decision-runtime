@@ -208,3 +208,36 @@ def test_a_failing_critic_never_stops_the_run(runtime: Runtime, tmp_path: Path) 
     assert len(critic.calls) == 2  # the review, and the one challenge
     assert [c["result"] for c in _checks(s.rt, "critic")] == ["error: down", "error: down"]
     assert s.rt.store.objections_for_run("s") == []
+
+
+def test_policy_guidance_and_limits_reach_the_models(runtime: Runtime, tmp_path: Path) -> None:
+    from adr.claims.decomposer import Decomposer
+    from adr.critic.critic import Critic
+    from adr.policy.schema import CriticPolicy, DecomposerPolicy
+
+    decomposer_model = FakeModel({"claims": []})
+    limits = DecomposerPolicy(guidance="Always name the test that proves the fix.")
+    Decomposer(decomposer_model, limits).decompose("r", "Fix it.", "bugfix", [], None)
+    assert "Always name the test that proves the fix." in decomposer_model.calls[0]["system"]
+
+    from adr.core.claims import Claim
+
+    three = [_objection("s/d/status", f"doubt {i}", *STATUS) for i in range(3)]
+    critic_model = FakeModel({"objections": three})
+    policy = CriticPolicy(max_objections=2, guidance="Be brief.")
+    critic = Critic(critic_model, DecomposerPolicy(), policy)
+    target = Claim(
+        id="s/d/status",
+        run_id="s",
+        text="Status is set.",
+        kind="state",
+        source="request",
+        required=True,
+        risk="high",
+        status="supported",
+        template_key="bugfix/state/decomposed:file_contains",
+    )
+    result = critic.challenge("Fix it.", [target])
+    assert len(result.objections) == 2 and "over 2 objections" in result.dropped[0]
+    assert "Be brief." in critic_model.calls[0]["system"]
+    assert "At most 2 objections per claim." in critic_model.calls[0]["prompt"]

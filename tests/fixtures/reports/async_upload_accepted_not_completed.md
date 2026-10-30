@@ -4,7 +4,7 @@
 |---|---|
 | Harness | replay (adapter 0.0.1) |
 | Effective capability | observe |
-| Policy version | `8@<hash>` |
+| Policy version | `9@<hash>` |
 | Started | <time> |
 | Outcome | stopped (allow; would have been block) |
 | Cost | $0.0000 (no cap) |
