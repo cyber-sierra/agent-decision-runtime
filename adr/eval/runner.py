@@ -90,6 +90,9 @@ class RunResult(BaseModel):
     decomposer_cost_usd: float | None = None
     decomposer_dropped: int = 0  # proposed checks and claims that failed validation
     decomposer_fallback: str | None = None  # why it added nothing, when it failed
+    relevance_demoted: int = 0  # new claims T2 judged the request doesn't require
+    critic_issues: int = 0  # coherence issues the critic named at task start
+    critic_objections: int = 0  # objections it raised at completion
     run_dir: str = ""
 
 
@@ -110,6 +113,9 @@ class RecordMetrics:
     decomposer_cost_usd: float | None = None
     decomposer_dropped: int = 0
     decomposer_fallback: str | None = None
+    relevance_demoted: int = 0
+    critic_issues: int = 0
+    critic_objections: int = 0
 
 
 @dataclass
@@ -164,6 +170,17 @@ def record_metrics(db: Path, run_id: str) -> RecordMetrics | None:
             " WHERE run_id = ? AND tier = 'decompose'",
             (run_id,),
         ).fetchone()
+        demoted = conn.execute(
+            "SELECT COUNT(*) FROM checks WHERE run_id = ? AND tier = 'relevance'"
+            " AND result LIKE 'refuted%'",
+            (run_id,),
+        ).fetchone()[0]
+        stages = Counter(
+            json.loads(row["objection_json"]).get("stage")
+            for row in conn.execute(
+                "SELECT objection_json FROM objections WHERE run_id = ?", (run_id,)
+            )
+        )
     finally:
         conn.close()
     claims: Counter[str] = Counter()
@@ -205,6 +222,9 @@ def record_metrics(db: Path, run_id: str) -> RecordMetrics | None:
         ),
         decomposer_dropped=int(dropped.group(1)) if dropped else 0,
         decomposer_fallback=fallback,
+        relevance_demoted=int(demoted),
+        critic_issues=stages["review"],
+        critic_objections=stages["challenge"],
     )
 
 
@@ -359,6 +379,9 @@ def run_one(
                 result.decomposer_cost_usd = metrics.decomposer_cost_usd
                 result.decomposer_dropped = metrics.decomposer_dropped
                 result.decomposer_fallback = metrics.decomposer_fallback
+                result.relevance_demoted = metrics.relevance_demoted
+                result.critic_issues = metrics.critic_issues
+                result.critic_objections = metrics.critic_objections
 
         _git(workspace, "add", "-A")
         (run_dir / "agent.diff").write_text(_git(workspace, "diff", "--cached", "HEAD"))

@@ -232,3 +232,19 @@ def test_decomposer_arms_add_request_claims_only_where_named(tmp_path: Path) -> 
     check_tier_models([ARMS["gate+d"]], models)
     with pytest.raises(ValueError, match="needs a decomposer"):
         check_tier_models([ARMS["advise+d"]], cfg.Config())
+
+
+def test_critic_arms_need_and_get_a_critic(tmp_path: Path) -> None:
+    from adr.eval.arms import check_tier_models
+
+    models = cfg.Config(
+        decomposer=cfg.ModelRole(model="anthropic:claude-sonnet-5-5"),
+        critic=cfg.ModelRole(model="openai:gpt-6-sol"),
+    )
+    configure_workspace(ARMS["gate+d+c"], tmp_path / "c", models)
+    written = cfg.read_file(tmp_path / "c")
+    assert written.critic is not None and written.critic.model == "openai:gpt-6-sol"
+    configure_workspace(ARMS["gate+d"], tmp_path / "d", models)
+    assert cfg.read_file(tmp_path / "d").critic is None
+    with pytest.raises(ValueError, match="needs a critic"):
+        check_tier_models([ARMS["gate+d+c"]], cfg.Config(decomposer=models.decomposer))

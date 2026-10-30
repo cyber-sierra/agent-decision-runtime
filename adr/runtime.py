@@ -29,7 +29,9 @@ from adr.core.capability import downgrade, effective_level
 from adr.core.claims import Claim, VerifierInfo
 from adr.core.events import Capability, DecisionEvent, new_id
 from adr.core.session import RunState
-from adr.core.verdict import Verdict
+from adr.core.verdict import CheckSpec, Verdict
+from adr.critic.critic import PROMPT_VERSION as CRITIC_PROMPT_VERSION
+from adr.critic.critic import Critic
 from adr.gate import risk
 from adr.gate.rules import Classification, classify
 from adr.intervene import guardrails
@@ -42,7 +44,8 @@ from adr.verify import router
 from adr.verify.catalog import CheckContext
 from adr.verify.decision_models import DecisionModel
 from adr.verify.deterministic.ledger import Ledger
-from adr.verify.gateway import StructuredModel
+from adr.verify.evidence import Packet, evidence_item
+from adr.verify.gateway import ModelError, StructuredModel
 from adr.verify.judge import Judge
 
 # The shipped default (design: advise everywhere; gate and ask-human are opt-in).
@@ -105,6 +108,7 @@ class _RunContext:
     checked: dict[str, str] = field(default_factory=dict)
     last_user_status: str | None = None
     request: str | None = None  # the task request, for model tiers' evidence packets
+    challenged: bool = False  # the critic challenges a run's conclusions once
 
 
 class Runtime:
@@ -120,6 +124,7 @@ class Runtime:
         decision_model: DecisionModel | None = None,
         judge: Judge | None = None,
         calibrate: router.Calibrate | None = None,
+        critic_model: StructuredModel | None = None,
     ) -> None:
         self.store = store
         self.artifacts = artifacts
@@ -132,6 +137,7 @@ class Runtime:
             decision_model,
             judge,
             calibrate,
+            critic_model=critic_model,
         )
         self._runs: dict[str, RunState] = {}
         self._contexts: dict[str, _RunContext] = {}
@@ -151,6 +157,7 @@ class Runtime:
         judge: Judge | None = None,
         calibrate: router.Calibrate | None = None,
         calibration_id: str | None = None,
+        critic_model: StructuredModel | None = None,
     ) -> None:
         """Apply the user's config. Called again when it changes: a higher level
         applies to running runs from their next event; a lower level, the
@@ -171,6 +178,7 @@ class Runtime:
             if decomposer_model is not None and limits.enabled
             else None
         )
+        self.critic = Critic(critic_model, limits) if critic_model is not None else None
 
     def _run_level(self, harness: str) -> Capability:
         """The user's level, capped by the strongest level the harness supports
@@ -254,8 +262,16 @@ class Runtime:
             ctx.templates[claim.id] = templates[claim.id.rsplit("/", 1)[1]]
             self.store.record_claim(claim)
         ctx.request = task.request if task is not None else None
-        if self.decomposer is not None and task is not None and run.paid_calls_allowed:
-            self._decompose(event, run, ctx, task.request, [t.text for t in templates.values()])
+        if task is None:
+            return
+        added: list[Claim] = []
+        if self.decomposer is not None and run.paid_calls_allowed:
+            added = self._decompose(
+                event, run, ctx, task.request, [t.text for t in templates.values()]
+            )
+        if self.critic is not None and run.paid_calls_allowed:
+            added += self._critic_review(event, run, ctx, task.request)
+        self._vet_relevance(event, run, ctx, added)
 
     def _decompose(
         self,
@@ -264,17 +280,14 @@ class Runtime:
         ctx: _RunContext,
         request: str,
         template_texts: list[str],
-    ) -> None:
-        """Add the decomposer's request-specific claims. Any failure leaves the run
-        with its template claims, and the record says why."""
+    ) -> list[Claim]:
+        """Add the decomposer's request-specific claims, and return them. Any failure
+        leaves the run with its template claims, and the record says why."""
         assert self.decomposer is not None and ctx.task_type is not None
         result = self.decomposer.decompose(
             event.run_id, request, ctx.task_type, template_texts, ctx.workdir
         )
-        for claim in result.claims:
-            ctx.graph.add(claim)
-            ctx.templates[claim.id] = result.templates[claim.id]
-            self.store.record_claim(claim)
+        self._add_claims(ctx, result.claims, result.templates)
         # A call that failed reports no cost; only a priced-out success is "unknown".
         run.spend(result.cost_usd if result.fallback_reason is None else result.cost_usd or 0.0)
         outcome = (
@@ -295,6 +308,173 @@ class Runtime:
             cost_usd=result.cost_usd if result.fallback_reason is None else result.cost_usd or 0.0,
             result=outcome,
         )
+        return result.claims
+
+    def _add_claims(
+        self, ctx: _RunContext, claims: list[Claim], templates: dict[str, ClaimTemplate]
+    ) -> None:
+        for claim in claims:
+            ctx.graph.add(claim)
+            ctx.templates[claim.id] = templates[claim.id]
+            self.store.record_claim(claim)
+
+    def _critic_review(
+        self, event: DecisionEvent, run: RunState, ctx: _RunContext, request: str
+    ) -> list[Claim]:
+        """The critic's pass over the claim set: claims for requirements nothing
+        covers, and coherence issues, recorded as objections on the set."""
+        assert self.critic is not None and ctx.task_type is not None
+        review = self.critic.review(
+            event.run_id, request, ctx.task_type, list(ctx.graph), ctx.workdir
+        )
+        self._add_claims(ctx, review.claims, review.templates)
+        for claim_id, problem in review.issues:
+            self.store.record_objection(
+                event.run_id, claim_id, {"stage": "review", "problem": problem}, "noted"
+            )
+        run.spend(review.cost_usd if review.error is None else review.cost_usd or 0.0)
+        outcome = (
+            f"error: {review.error}"
+            if review.error
+            else f"added {len(review.claims)} claims; {len(review.issues)} issues"
+        )
+        if review.dropped:
+            outcome += f"; dropped {len(review.dropped)}: " + "; ".join(review.dropped)
+        self.store.record_check(
+            run_id=event.run_id,
+            claim_id="*",
+            tier="critic",
+            method="critic_review",
+            model=review.model,
+            model_version=CRITIC_PROMPT_VERSION,
+            latency_ms=review.latency_ms,
+            cost_usd=review.cost_usd if review.error is None else review.cost_usd or 0.0,
+            result=outcome,
+        )
+        return review.claims
+
+    def _vet_relevance(
+        self, event: DecisionEvent, run: RunState, ctx: _RunContext, claims: list[Claim]
+    ) -> None:
+        """Ask the T2 decision model, per new top-level required claim, whether the
+        request requires it. A "no" makes the claim and its sub-claims advisory, so
+        an invented requirement can't block. Without a T2 model claims go unvetted."""
+        if self.decision_model is None or not ctx.request:
+            return
+        request_item = evidence_item("request", "request", ctx.request, 8000)
+        for claim in claims:
+            if claim.parents or not claim.required or not run.paid_calls_allowed:
+                continue
+            packet = Packet(
+                claim.text,
+                "relevance",
+                "Does the user's request, given as evidence, require this to be true for"
+                " the task to be done? Yes only if the request asks for it or clearly"
+                " implies it.",
+                [request_item],
+            )
+            try:
+                d = self.decision_model.decide(packet, self.decision_timeout_s)
+            except ModelError as exc:
+                self.store.record_check(
+                    run_id=event.run_id,
+                    claim_id=claim.id,
+                    tier="relevance",
+                    method="decision_model",
+                    model=self.decision_model.name,
+                    result=f"error: {_clip(str(exc), 300)}",
+                )
+                continue
+            run.spend(d.cost_usd)
+            self.store.record_check(
+                run_id=event.run_id,
+                claim_id=claim.id,
+                tier="relevance",
+                method="decision_model",
+                model=d.model,
+                latency_ms=d.latency_ms,
+                cost_usd=d.cost_usd or 0.0,
+                result=f"{d.choice}: p={d.score:.2f}",
+                score=d.score,
+            )
+            if d.choice == "refuted":
+                for changed in ctx.graph.demote(claim.id):
+                    self.store.record_claim(changed)
+
+    def _critic_challenge(self, event: DecisionEvent, run: RunState, ctx: _RunContext) -> bool:
+        """The critic's one challenge, when ADR would let the agent stop: each
+        objection to a supported high-risk claim becomes a claim beside it, checked
+        by the objection's check, so the next settlement decides it. Returns
+        whether any objection was added."""
+        assert self.critic is not None
+        targets = [
+            c
+            for c in ctx.graph.leaves()
+            if c.status == "supported" and c.risk == "high" and c.id in ctx.templates
+        ]
+        if not targets:
+            return False
+        result = self.critic.challenge(ctx.request or "", targets)
+        run.spend(result.cost_usd if result.error is None else result.cost_usd or 0.0)
+        by_id = {c.id: c for c in targets}
+        for n, objection in enumerate(result.objections):
+            target = by_id[objection.claim_id]
+            do = f"The critic objected: {objection.problem} Run or show the check that settles it."
+            template = ClaimTemplate(
+                template=f"o/{n}",
+                kind=target.kind,
+                text=f'Objection to "{_clip(target.text, 80)}": {objection.problem}',
+                required=target.required,
+                risk=target.risk,
+                checks=[objection.check],
+                do=do,
+            )
+            claim = Claim(
+                id=f"{event.run_id}/o/{n}",
+                run_id=event.run_id,
+                parents=target.parents,
+                text=template.text,
+                kind=target.kind,
+                source="critic",
+                required=target.required,
+                risk=target.risk,
+                check_plan=[
+                    CheckSpec(
+                        kind=objection.check.kind, params=objection.check.params, description=do
+                    )
+                ],
+                template_key=f"{ctx.task_type}/{target.kind}/objection:{objection.check.kind}",
+            )
+            self._add_claims(ctx, [claim], {claim.id: template})
+            self.store.record_objection(
+                event.run_id,
+                target.id,
+                {
+                    "stage": "challenge",
+                    "problem": objection.problem,
+                    "check": objection.check.model_dump(),
+                    "objection_claim": claim.id,
+                },
+            )
+        outcome = (
+            f"error: {result.error}"
+            if result.error
+            else f"{len(result.objections)} objections to {len(targets)} claims"
+        )
+        if result.dropped:
+            outcome += f"; dropped {len(result.dropped)}: " + "; ".join(result.dropped)
+        self.store.record_check(
+            run_id=event.run_id,
+            claim_id="*",
+            tier="critic",
+            method="critic_challenge",
+            model=result.model,
+            model_version=CRITIC_PROMPT_VERSION,
+            latency_ms=result.latency_ms,
+            cost_usd=result.cost_usd if result.error is None else result.cost_usd or 0.0,
+            result=outcome,
+        )
+        return bool(result.objections)
 
     def _settle_all(
         self, event: DecisionEvent, ctx: _RunContext, ledger_only: bool = False
@@ -555,6 +735,10 @@ class Runtime:
         supported = len(required) - len(unsatisfied)
 
         if not gaps:
+            if self.critic is not None and not ctx.challenged and run.paid_calls_allowed:
+                ctx.challenged = True  # one round: objections are never challenged again
+                if self._critic_challenge(event, run, ctx):
+                    return self._completion_check(event, run, ctx, level)
             if acknowledged:
                 note = summarize(supported, len(required), acknowledged)
                 return Verdict(

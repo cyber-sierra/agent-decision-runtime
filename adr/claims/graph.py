@@ -75,6 +75,19 @@ class ClaimGraph:
     def required(self) -> list[Claim]:
         return [c for c in self._claims.values() if c.required]
 
+    def demote(self, claim_id: str) -> list[Claim]:
+        """Make a claim and everything under it advisory (not required). Returns the
+        claims that changed, for the record."""
+        changed = []
+        todo = [claim_id]
+        while todo:
+            claim = self._claims[todo.pop()]
+            todo += [c.id for c in self.children(claim.id)]
+            if claim.required:
+                self._claims[claim.id] = claim.model_copy(update={"required": False})
+                changed.append(self._claims[claim.id])
+        return changed
+
     def roots(self) -> list[Claim]:
         return [c for c in self._claims.values() if not c.parents]
 

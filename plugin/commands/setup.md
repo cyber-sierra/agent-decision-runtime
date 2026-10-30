@@ -14,7 +14,7 @@ Set up ADR by asking the user these questions in one AskUserQuestion call (show 
 3. System 2, the T3 judge: a stronger model such as `anthropic:claude-opus-5-5` or `openai:<model>`, or `off`. Say that a judge from the agent's own model family (Claude, for Claude Code) may share its blind spots, so a model from another family is better.
 4. Intervention level: `advise` (default: notes only), `gate` (refuses a stop or risky action while a required claim is unsupported), `ask_human` (gate, and sends irreversible actions to the user), or `observe` (records only).
 
-The critic stays off until M4. If the user gives a per-run cost cap in USD, include it. For a model behind another OpenAI-compatible API, add `--<role>-base-url <https URL>` and `--<role>-key-env <VAR>` (the variable must start with ADR_ or end in API_KEY). Re-running setup keeps a role's base URL and key variable unless new ones are given.
+The critic, which reviews the claims and challenges supported ones, is optional: add `--critic-model <model>` (a different family from the agent is better) only if the user asks for it. If the user gives a per-run cost cap in USD, include it. For a model behind another OpenAI-compatible API, add `--<role>-base-url <https URL>` and `--<role>-key-env <VAR>` (the variable must start with ADR_ or end in API_KEY). Re-running setup keeps a role's base URL and key variable unless new ones are given.
 
 Then run exactly one command with their answers. `--test` makes one call per model and shows its latency before saving; nothing is saved if a call fails:
 

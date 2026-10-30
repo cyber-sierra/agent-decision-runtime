@@ -1132,7 +1132,7 @@ def build_parser() -> argparse.ArgumentParser:
     for role, what in (
         ("decomposer", "turns each request into claims"),
         ("judge", "the T3 judge"),
-        ("critic", "the critic (M4; configured only)"),
+        ("critic", "the critic, which challenges the claims"),
     ):
         p.add_argument(f"--{role}-model", help=f"{what}: anthropic:<id> or openai:<id>, or off")
     for role in ("decomposer", "judge", "critic"):

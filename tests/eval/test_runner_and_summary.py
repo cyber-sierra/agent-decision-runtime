@@ -415,5 +415,25 @@ def test_the_summary_shows_claims_per_arm() -> None:
         ),
     ]
     text = render_markdown(with_claims)
-    assert "| gate | 1 | 2.0 | 0.0 | 0.0 | – | – | 0 | 0 |" in text
-    assert "| gate+d | 1 | 2.0 | 4.0 | 0.0 | 1200.0 | 0.01 | 1 | 0 |" in text
+    assert "| gate | 1 | 2.0 | 0.0 | 0.0 | 0.0 | – | – | 0 | 0 | 0 | 0 | 0 |" in text
+    assert "| gate+d | 1 | 2.0 | 4.0 | 0.0 | 0.0 | 1200.0 | 0.01 | 1 | 0 | 0 | 0 | 0 |" in text
+
+
+def test_relevance_and_critic_counts_come_from_the_record(tmp_path: Path) -> None:
+    write_record(tmp_path, "run1", "gate", [])
+    store = RecordStore(tmp_path / ".adr" / "record.sqlite")
+    for result in ("refuted: p=0.05", "supported: p=0.95", "refuted: p=0.10"):
+        store.record_check(
+            run_id="run1", claim_id="c", tier="relevance", method="decision_model", result=result
+        )
+    store.record_objection("run1", "*", {"stage": "review", "problem": "vague"}, "noted")
+    store.record_objection("run1", "c", {"stage": "challenge", "problem": "p"})
+    store.record_objection("run1", "c", {"stage": "challenge", "problem": "q"})
+    store.close()
+    metrics = record_metrics(tmp_path / ".adr" / "record.sqlite", "run1")
+    assert metrics is not None
+    assert (metrics.relevance_demoted, metrics.critic_issues, metrics.critic_objections) == (
+        2,
+        1,
+        2,
+    )

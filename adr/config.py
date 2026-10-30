@@ -117,7 +117,7 @@ class Config(BaseModel):
     intervention: dict[str, Capability] = Field(default_factory=dict)
     decomposer: ModelRole | None = None
     judge: ModelRole | None = None  # T3
-    critic: ModelRole | None = None  # M4; configured only, not run yet
+    critic: ModelRole | None = None  # adversarial review of the claims (adr/critic/)
     decision: DecisionRole | None = None  # T2
     cost_cap_usd: float | None = Field(default=None, ge=0)
 

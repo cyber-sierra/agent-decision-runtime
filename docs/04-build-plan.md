@@ -40,6 +40,12 @@
 - **At completion,** it challenges high-risk claims the router marked supported, as designed: at most three objections per claim, each with a check or an evidence pointer, settled by running the check, one round, no debate.
 - Its objections are settled by checks, so it needs no calibration to be useful. Valid objections feed the miner and the regression suite (as in the design doc). Measure: objection precision (share whose check refuted the claim), claims added per run, and paired outcomes with the critic on and off.
 - It is a separate model role in `/adr:setup`, ideally from a different family than the agent.
+- **Status (2026-10-30): built.**
+  - **Relevance check:** with a T2 model configured, each new top-level required claim (the decomposer's or the critic's) gets one T2 question against the request alone; a "no" demotes it and its sub-claims to advisory. Recorded as a `relevance` check. Without T2, new claims go unvetted.
+  - **Critic review** (`adr/critic/`, prompt `critic-1`) at task start: missing claims validated exactly like the decomposer's (catalog checks only, source `critic`), and coherence issues recorded as objections on a claim or on the set.
+  - **Critic challenge,** once per run, when ADR would let the agent stop: up to three objections per supported high-risk leaf claim, each with one catalog check. Each objection becomes a claim beside its target (same parent, required-ness and risk, source `critic`), so it is settled at every later stop like any other claim and blocks if its check refutes it. Objection precision comes from those claims' final statuses.
+  - **Eval:** `+c` arms (`gate+d+c`, `gate+d+c+t2`, and so on); results count relevance demotions, critic issues and objections; the claims table shows them per arm.
+  - Not yet run live. A failing critic call never stops a run; the record says why.
 
 ### R3. Coverage and coherence as metrics
 - **Model-judged, per run:** the claim set's coverage of the request (the requirements left uncovered) and its coherence (contradictions, orphan claims, missing parent links). The critic produces this at task start (R2); a decision model can answer "is this requirement covered?" per requirement once they are listed.

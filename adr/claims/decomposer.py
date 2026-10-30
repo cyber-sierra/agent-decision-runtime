@@ -13,7 +13,7 @@ import json
 import os
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, get_args
+from typing import Any, Literal, get_args
 
 from adr.core.claims import Claim, ClaimKind
 from adr.core.verdict import CheckSpec
@@ -150,7 +150,7 @@ class Decomposition:
     fallback_reason: str | None = None  # set when the run uses templates only
 
 
-def _parse_checks(raw: list[dict[str, Any]], label: str, dropped: list[str]) -> list[CheckRef]:
+def parse_checks(raw: list[dict[str, Any]], label: str, dropped: list[str]) -> list[CheckRef]:
     checks = []
     for i, c in enumerate(raw):
         try:
@@ -202,10 +202,16 @@ def _field_problem(raw: Any) -> str | None:
 
 
 def validate(
-    data: dict[str, Any], run_id: str, task_type: str, limits: DecomposerPolicy
+    data: dict[str, Any],
+    run_id: str,
+    task_type: str,
+    limits: DecomposerPolicy,
+    source: Literal["request", "critic"] = "request",
 ) -> Decomposition:
     """Turn the model's output into claims, dropping anything that breaks the
-    schema, the catalog or the bounds."""
+    schema, the catalog or the bounds. ``source`` is who proposed them: the
+    decomposer, or the critic's missing claims (adr/critic/)."""
+    prefix = "d" if source == "request" else "c"
     out = Decomposition()
     kept: dict[str, dict[str, Any]] = {}  # model id -> {"depth", "children", "checks", "raw"}
     order: list[str] = []
@@ -238,7 +244,7 @@ def validate(
             if kept[parent]["children"] >= limits.max_children:
                 out.dropped.append(f"{label}: parent already has {limits.max_children} children")
                 continue
-        checks = _parse_checks(raw.get("checks") or [], label, out.dropped)
+        checks = parse_checks(raw.get("checks") or [], label, out.dropped)
         kept[cid] = {"depth": depth, "children": 0, "checks": checks, "raw": raw, "parent": parent}
         if parent is not None:
             kept[parent]["children"] += 1
@@ -260,7 +266,7 @@ def validate(
                 changed = True
 
     def full_id(model_id: str) -> str:
-        return f"{run_id}/d/{model_id}"
+        return f"{run_id}/{prefix}/{model_id}"
 
     for cid in order:
         raw, checks = kept[cid]["raw"], kept[cid]["checks"]
@@ -270,7 +276,7 @@ def validate(
             # needs a check for validation, but it never runs.
             checks = [CheckRef(kind="test_passes_after_change")]
         template = ClaimTemplate(
-            template=f"d/{cid}",
+            template=f"{prefix}/{cid}",
             kind=raw["kind"],
             text=raw["text"],
             required=bool(raw["required"]) and limits.allow_required,
@@ -285,7 +291,7 @@ def validate(
             parents=[full_id(kept[cid]["parent"])] if kept[cid]["parent"] else [],
             text=template.text,
             kind=template.kind,
-            source="request",
+            source=source,
             required=template.required,
             risk=template.risk,
             combine=raw["combine"],
@@ -295,7 +301,9 @@ def validate(
                 CheckSpec(kind=c.kind, params=c.params, description=template.do)
                 for c in template.checks
             ],
-            template_key=f"{task_type}/{template.kind}/decomposed:{template.checks[0].kind}",
+            template_key=f"{task_type}/{template.kind}/"
+            + ("decomposed" if source == "request" else "critic")
+            + f":{template.checks[0].kind}",
         )
         out.claims.append(claim)
         out.templates[claim.id] = template
