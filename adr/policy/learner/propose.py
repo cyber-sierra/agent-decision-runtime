@@ -65,6 +65,9 @@ _GOALS = {
     "it settle: a check that fits how agents actually show this, or clearer instructions.",
     "guardrail_hit": "A guardrail had to override ADR's decision. Fix the cause upstream so "
     "the guardrail isn't needed.",
+    "coverage_miss": "Every required claim was supported, yet the hidden tests failed: a "
+    "requirement of this task type had no claim, or a claim was satisfied too easily. Add or "
+    "tighten a required claim template for this task type so the gap is checked.",
 }
 
 SCHEMA = {

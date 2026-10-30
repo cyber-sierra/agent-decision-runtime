@@ -106,7 +106,9 @@ def test_mine_run_finds_each_pattern(tmp_path: Path) -> None:
         (
             "supported_but_failed",
             OUTCOME,
-        ): "required_claims.bugfix.original_failure_reproduced_then_passes"
+        ): "required_claims.bugfix.original_failure_reproduced_then_passes",
+        # Every required claim was supported and the tests failed: a coverage miss.
+        ("coverage_miss", "bugfix/coverage"): "required_claims.bugfix",
     }
 
 
@@ -129,6 +131,7 @@ def test_mine_ranks_by_runs_and_counts_each_run_once(tmp_path: Path) -> None:
     patterns = mine(results)
     assert [(p.kind, p.count, p.run_ids) for p in patterns] == [
         ("false_intervention", 2, ["a", "b"]),
+        ("coverage_miss", 1, ["c"]),
         ("supported_but_failed", 1, ["c"]),
     ]
     table = render_markdown(patterns)
@@ -153,3 +156,16 @@ def test_a_stop_on_a_refuted_claim_is_a_catch_not_a_false_alarm(tmp_path: Path) 
         tmp_path, "r1", True, {OUTCOME: "refuted"}, [("pre_completion", "block", [OUTCOME], [])]
     )
     assert ("false_intervention", OUTCOME) not in mine_run(caught)
+
+
+def test_a_coverage_miss_needs_every_required_claim_supported(tmp_path: Path) -> None:
+    partly = _run(tmp_path, "r1", False, {OUTCOME: "supported", PRESERVED: "uncertain"}, [])
+    assert ("coverage_miss", "bugfix/coverage") not in mine_run(partly)
+    passed = _run(tmp_path, "r2", True, {OUTCOME: "supported", PRESERVED: "supported"}, [])
+    assert ("coverage_miss", "bugfix/coverage") not in mine_run(passed)
+    # Claims from the decomposer and critic point at those roles, not at a template.
+    from adr.policy.learner.mine import _rule
+
+    assert _rule("bugfix/state/decomposed:file_contains") == "decomposer"
+    assert _rule("bugfix/state/objection:file_contains") == "critic"
+    assert _rule("bugfix/state/critic:file_exists") == "critic"

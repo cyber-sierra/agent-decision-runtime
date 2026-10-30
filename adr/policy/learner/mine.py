@@ -11,6 +11,9 @@ four patterns, once per run each:
   false alarm, even when the run went on to pass).
 - ``guardrail_hit``: a guardrail overrode the proposed decision.
 - ``unchecked_claim``: a required claim was still open or uncertain at the end.
+- ``coverage_miss``: every required claim ended supported, but the hidden tests
+  failed: some requirement had no claim, or a claim was wrongly supported. Keyed
+  by task type, since no single claim is to blame.
 
 Runs with a harness error are skipped (they were never scored), and so are runs
 without ADR. Patterns are ranked by how many runs show them.
@@ -29,7 +32,11 @@ from adr.eval.runner import RunResult
 from adr.record.store import RecordStore
 
 PatternKind = Literal[
-    "supported_but_failed", "false_intervention", "guardrail_hit", "unchecked_claim"
+    "supported_but_failed",
+    "false_intervention",
+    "guardrail_hit",
+    "unchecked_claim",
+    "coverage_miss",
 ]
 EXAMPLES = 5
 
@@ -54,7 +61,14 @@ def _rule(key: str) -> str:
     """``bugfix/outcome/original_failure`` -> ``required_claims.bugfix.original_failure``."""
     parts = key.split("/")
     if len(parts) == 3:
+        # The decomposer's and critic's claims come from models, not policy templates.
+        if parts[2].startswith("decomposed:"):
+            return "decomposer"
+        if parts[2].startswith(("critic:", "objection:")):
+            return "critic"
         return f"required_claims.{parts[0]}.{parts[2]}"
+    if key.endswith("/coverage"):
+        return f"required_claims.{parts[0]}"
     if key.endswith("/risk_gate"):
         return "gate.risk"
     return "-" if key.endswith("/uncited") else "guardrails"
@@ -77,6 +91,10 @@ def mine_run(result: RunResult) -> dict[tuple[PatternKind, str], str]:
     def add(kind: PatternKind, key: str) -> None:
         found[(kind, key)] = _rule(key)
 
+    required = [c for c in claims if c["required"]]
+    supported = all(c["status"] in ("supported", "waived") for c in required)
+    if required and supported and not result.oracle_passed:
+        add("coverage_miss", f"{required[0]['template_key'].split('/')[0]}/coverage")
     for claim in claims:
         if not claim["required"]:
             continue

@@ -437,3 +437,53 @@ def test_relevance_and_critic_counts_come_from_the_record(tmp_path: Path) -> Non
         1,
         2,
     )
+
+
+def test_all_required_supported_reads_each_claims_latest_row(tmp_path: Path) -> None:
+    from adr.core.claims import Claim
+
+    def claim(cid: str, required: bool = True) -> Claim:
+        return Claim(
+            id=cid,
+            run_id="run1",
+            text="t",
+            kind="outcome",
+            source="policy",
+            required=required,
+            risk="low",
+            template_key="bugfix/outcome/x",
+        )
+
+    write_record(tmp_path, "run1", "gate", [])
+    store = RecordStore(tmp_path / ".adr" / "record.sqlite")
+    store.record_claim(claim("a"))
+    store.record_claim(claim("a").model_copy(update={"status": "supported"}))
+    store.record_claim(claim("b"))  # open, then demoted: no longer required
+    store.record_claim(claim("b", required=False))
+    store.close()
+    db = tmp_path / ".adr" / "record.sqlite"
+    metrics = record_metrics(db, "run1")
+    assert metrics is not None and metrics.all_required_supported is True
+
+    store = RecordStore(db)
+    store.record_claim(claim("c"))  # a required claim still open
+    store.close()
+    metrics = record_metrics(db, "run1")
+    assert metrics is not None and metrics.all_required_supported is False
+    write_record(tmp_path, "run2", "gate", [])
+    empty = record_metrics(db, "run2")
+    assert empty is not None and empty.all_required_supported is None
+
+
+def test_the_summary_shows_coverage_per_arm() -> None:
+    assert "## Coverage" not in render_markdown(SYNTHETIC)
+    runs = [
+        _result("a", 1, "gate", True, all_required_supported=True, claims={"policy/outcome": 2}),
+        _result("b", 1, "gate", False, all_required_supported=True, claims={"policy/outcome": 2}),
+        _result("c", 1, "gate", False, all_required_supported=False, claims={"policy/outcome": 2}),
+        _result("a", 1, "gate+d+c", False, all_required_supported=True, critic_issues=1),
+        _result("b", 1, "gate+d+c", False, all_required_supported=True),
+    ]
+    text = render_markdown(runs)
+    assert "| gate | 3 | 2 | 1 | 50% | 0 |" in text  # one of two "done" runs failed
+    assert "| gate+d+c | 2 | 2 | 2 | 0% | 1 |" in text  # the critic flagged one miss

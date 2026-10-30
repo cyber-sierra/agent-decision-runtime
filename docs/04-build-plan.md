@@ -51,6 +51,11 @@
 - **Model-judged, per run:** the claim set's coverage of the request (the requirements left uncovered) and its coherence (contradictions, orphan claims, missing parent links). The critic produces this at task start (R2); a decision model can answer "is this requirement covered?" per requirement once they are listed.
 - **Objective, from outcomes:** a run where every required claim was supported but the hidden tests failed is a coverage miss, a requirement no claim captured (or a wrong verdict, which R6 separates). Its rate, per arm, is the ground-truth coverage number, and it scores the model-judged coverage above.
 - Reported per arm in every eval summary beside success, false interventions and cost.
+- **Status (2026-10-30): built.**
+  - **Per run:** `all_required_supported`, read from each claim's latest row, so a claim the relevance check demoted no longer counts as required.
+  - **Summary, "Coverage" table per arm:** runs where every required claim was supported, coverage misses among them, done precision (the share of those runs whose hidden tests passed, the quantity R5 calibrates), and how many misses the critic had flagged with claims, issues or objections.
+  - **Miner:** a `coverage_miss` pattern keyed by task type (`bugfix/coverage`), pointing at that task type's required claims, with a proposer goal to add or tighten a template. Patterns on the decomposer's and critic's own claims now name those roles instead of a template that doesn't exist.
+  - The model-judged side is the critic's review (R2); a per-requirement decision-model coverage check is not built.
 
 ### R4. Request claims checked by the models
 - The decomposer may pick `decide` and `judge` checks for its claims, with evidence selectors (request, diff, test output, test source).

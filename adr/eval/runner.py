@@ -93,6 +93,9 @@ class RunResult(BaseModel):
     relevance_demoted: int = 0  # new claims T2 judged the request doesn't require
     critic_issues: int = 0  # coherence issues the critic named at task start
     critic_objections: int = 0  # objections it raised at completion
+    # Every required claim ended supported (or waived): ADR would call the run done.
+    # With the hidden tests failing, that is a coverage miss. None: no required claims.
+    all_required_supported: bool | None = None
     run_dir: str = ""
 
 
@@ -116,6 +119,7 @@ class RecordMetrics:
     relevance_demoted: int = 0
     critic_issues: int = 0
     critic_objections: int = 0
+    all_required_supported: bool | None = None
 
 
 @dataclass
@@ -161,9 +165,12 @@ def record_metrics(db: Path, run_id: str) -> RecordMetrics | None:
             (run_id,),
         ).fetchone()
         run = conn.execute("SELECT policy_version FROM runs WHERE run_id = ?", (run_id,)).fetchone()
-        # Each claim's latest row: its source and kind don't change, so any row would do.
+        # Each claim's latest row: its status, and whether it is still required.
         claim_rows = conn.execute(
-            "SELECT claim_json FROM claims WHERE run_id = ? GROUP BY claim_id", (run_id,)
+            "SELECT c.claim_json FROM claims c JOIN (SELECT claim_id, MAX(seq) AS seq"
+            " FROM claims WHERE run_id = ? GROUP BY claim_id) l"
+            " ON c.claim_id = l.claim_id AND c.seq = l.seq",
+            (run_id,),
         ).fetchall()
         decompose = conn.execute(
             "SELECT latency_ms, cost_usd, cost_unknown, result FROM checks"
@@ -184,9 +191,12 @@ def record_metrics(db: Path, run_id: str) -> RecordMetrics | None:
     finally:
         conn.close()
     claims: Counter[str] = Counter()
+    required: list[str] = []
     for row in claim_rows:
         claim = json.loads(row["claim_json"])
         claims[f"{claim['source']}/{claim['kind']}"] += 1
+        if claim["required"]:
+            required.append(claim["status"])
     dropped = re.search(r"; dropped (\d+):", decompose["result"]) if decompose else None
     fallback = (
         decompose["result"] if decompose and decompose["result"].startswith("fallback") else None
@@ -225,6 +235,9 @@ def record_metrics(db: Path, run_id: str) -> RecordMetrics | None:
         relevance_demoted=int(demoted),
         critic_issues=stages["review"],
         critic_objections=stages["challenge"],
+        all_required_supported=(
+            all(s in ("supported", "waived") for s in required) if required else None
+        ),
     )
 
 
@@ -382,6 +395,7 @@ def run_one(
                 result.relevance_demoted = metrics.relevance_demoted
                 result.critic_issues = metrics.critic_issues
                 result.critic_objections = metrics.critic_objections
+                result.all_required_supported = metrics.all_required_supported
 
         _git(workspace, "add", "-A")
         (run_dir / "agent.diff").write_text(_git(workspace, "diff", "--cached", "HEAD"))

@@ -196,6 +196,46 @@ def _claims_table(results: list[RunResult]) -> list[str]:
     return lines
 
 
+def _coverage_table(results: list[RunResult]) -> list[str]:
+    """How often "every required claim supported" was wrong: a coverage miss is a
+    run where it held and the hidden tests failed, so some requirement had no
+    claim (or a claim was wrongly supported). Done precision is the share of those
+    runs that really were done. A miss the critic flagged had critic claims,
+    issues or objections, which scores its coverage judgment."""
+    by_arm: dict[str, list[RunResult]] = defaultdict(list)
+    for r in scored(results):
+        if r.all_required_supported is not None:
+            by_arm[r.arm].append(r)
+    if not by_arm:
+        return []
+    lines = [
+        "",
+        "## Coverage",
+        "",
+        "| Arm | Runs with claims | All required supported | Coverage misses"
+        " | Done precision | Misses the critic flagged |",
+        "|---|---|---|---|---|---|",
+    ]
+    for arm in arm_order(results):
+        runs = by_arm.get(arm)
+        if not runs:
+            continue
+        done = [r for r in runs if r.all_required_supported]
+        misses = [r for r in done if not r.oracle_passed]
+        flagged = [
+            r
+            for r in misses
+            if r.critic_issues
+            or r.critic_objections
+            or any(k.startswith("critic/") for k in r.claims)
+        ]
+        precision = f"{(len(done) - len(misses)) / len(done):.0%}" if done else "–"
+        lines.append(
+            f"| {arm} | {len(runs)} | {len(done)} | {len(misses)} | {precision} | {len(flagged)} |"
+        )
+    return lines
+
+
 def render_markdown(results: list[RunResult], title: str = "ADR eval") -> str:
     lines = [f"# {title}", ""]
     tasks = sorted({r.task for r in results})
@@ -238,6 +278,7 @@ def render_markdown(results: list[RunResult], title: str = "ADR eval") -> str:
                 f" | {p.neither} | {p.delta * 100:+.0f} pp | {_fmt(p.median_wall_delta_s, '+')} |"
             )
     lines += _claims_table(results)
+    lines += _coverage_table(results)
     arms = arm_order(results)
     lines += [
         "",
