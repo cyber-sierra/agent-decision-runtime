@@ -41,7 +41,7 @@ from adr.policy.store import LoadedPolicy, load_policy
 from adr.record.artifacts import ArtifactStore
 from adr.record.store import RecordStore
 from adr.verify import router
-from adr.verify.catalog import CATALOG, CheckContext
+from adr.verify.catalog import CheckContext, model_only
 from adr.verify.decision_models import DecisionModel
 from adr.verify.deterministic.ledger import Ledger
 from adr.verify.evidence import Packet, evidence_item
@@ -67,10 +67,19 @@ def _gap_order(claim: Claim) -> tuple[int, int]:
     return (_STATUS_ORDER.get(claim.status, 3), _RISK_ORDER[claim.risk])
 
 
+# Asked of each new claim against the request alone. Live, "does the request require
+# this?" read too literally: "Fix it." states no tests, so a claim that a test
+# reproduces the failure was judged not required. "No" is for invented requirements.
+RELEVANCE_QUESTION = (
+    "Does this claim belong to the task in the user's request, given as evidence? Yes if"
+    " the request asks for it; if a correct solution to what the request describes must"
+    " keep it true; or if it shows the work was done, such as a test proving the fix. No"
+    " only if it adds a requirement the request neither states nor implies."
+)
+
+
 def _model_only(claim: Claim) -> bool:
-    return bool(claim.check_plan) and all(
-        s.kind in CATALOG and CATALOG[s.kind].runs == "model" for s in claim.check_plan
-    )
+    return model_only(s.kind for s in claim.check_plan)
 
 
 def _advisory_only(
@@ -402,9 +411,7 @@ class Runtime:
             packet = Packet(
                 claim.text,
                 "relevance",
-                "Does the user's request, given as evidence, require this to be true for"
-                " the task to be done? Yes only if the request asks for it or clearly"
-                " implies it.",
+                RELEVANCE_QUESTION,
                 [request_item],
             )
             try:
@@ -426,6 +433,7 @@ class Runtime:
                 tier="relevance",
                 method="decision_model",
                 model=d.model,
+                model_version=getattr(self.decision_model, "prompt_version", None),
                 latency_ms=d.latency_ms,
                 cost_usd=d.cost_usd or 0.0,
                 result=f"{d.choice}: p={d.score:.2f}",

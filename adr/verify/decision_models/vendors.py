@@ -55,6 +55,7 @@ class JevDecisions:
             abstain,
         )
         self.name = f"jev:{model}"
+        self.prompt_version = "t2-jev-1"
         self.cache_id = f"{self.name}|{self.endpoint}|abstain={abstain}"
 
     def decide(self, packet: Packet, timeout_s: float) -> Decision:
@@ -111,6 +112,7 @@ class OpenAIDecisions:
             abstain,
         )
         self.name = f"openai_decisions:{model}"
+        self.prompt_version = "t2-openai-decisions-1"
         self.cache_id = f"{self.name}|{self.endpoint}|abstain={abstain}"
 
     def decide(self, packet: Packet, timeout_s: float) -> Decision:

@@ -43,6 +43,7 @@ from adr.eval.arms import Arm, agent_env, configure_workspace, real_adr_bin, wri
 from adr.eval.oracle import OracleResult, run_oracle
 from adr.eval.tasks import Task
 from adr.record.store import RecordStore
+from adr.verify.catalog import unsettled_model_only
 from adr.verify.labelling import label_outcomes_from_oracle
 
 
@@ -95,6 +96,7 @@ class RunResult(BaseModel):
     critic_objections: int = 0  # objections it raised at completion
     # Every required claim ended supported (or waived): ADR would call the run done.
     # With the hidden tests failing, that is a coverage miss. None: no required claims.
+    # Claims only an uncalibrated model can settle don't count: they only advise.
     all_required_supported: bool | None = None
     run_dir: str = ""
 
@@ -195,7 +197,7 @@ def record_metrics(db: Path, run_id: str) -> RecordMetrics | None:
     for row in claim_rows:
         claim = json.loads(row["claim_json"])
         claims[f"{claim['source']}/{claim['kind']}"] += 1
-        if claim["required"]:
+        if claim["required"] and not unsettled_model_only(claim):
             required.append(claim["status"])
     dropped = re.search(r"; dropped (\d+):", decompose["result"]) if decompose else None
     fallback = (

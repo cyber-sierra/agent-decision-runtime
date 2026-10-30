@@ -241,3 +241,41 @@ def test_policy_guidance_and_limits_reach_the_models(runtime: Runtime, tmp_path:
     assert len(result.objections) == 2 and "over 2 objections" in result.dropped[0]
     assert "Be brief." in critic_model.calls[0]["system"]
     assert "At most 2 objections per claim." in critic_model.calls[0]["prompt"]
+
+
+def test_the_critic_may_name_claims_by_text_or_bracketed_id() -> None:
+    from adr.core.claims import Claim
+    from adr.critic.critic import Critic
+    from adr.policy.schema import DecomposerPolicy
+
+    target = Claim(
+        id="s/d/status",
+        run_id="s",
+        text="Completed uploads are marked completed.",
+        kind="state",
+        source="request",
+        required=True,
+        risk="high",
+        status="supported",
+        template_key="bugfix/state/decomposed:file_contains",
+    )
+    by_text = _objection(f"  {target.text.upper()} ", "doubt", *STATUS)  # case and spaces aside
+    by_bracket = _objection("[s/d/status]", "doubt", *STATUS)
+    critic = Critic(FakeModel({"objections": [by_text, by_bracket]}), DecomposerPolicy())
+    result = critic.challenge("Fix it.", [target])
+    assert [o.claim_id for o in result.objections] == ["s/d/status", "s/d/status"]
+    assert result.dropped == []
+
+
+def test_the_relevance_question_keeps_proof_and_preservation_claims(
+    runtime: Runtime, tmp_path: Path
+) -> None:
+    from adr.runtime import RELEVANCE_QUESTION
+
+    t2 = FakeDecisions()
+    s = CriticSession(runtime, tmp_path, decomposer=_decomposed(_claim("status", [STATUS])), t2=t2)
+    s.start()
+    assert t2.packets[0].question == RELEVANCE_QUESTION
+    assert (
+        "a test proving the fix" in RELEVANCE_QUESTION and "must keep it true" in RELEVANCE_QUESTION
+    )

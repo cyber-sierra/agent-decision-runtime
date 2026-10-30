@@ -33,6 +33,8 @@ class Decision:
 
 class DecisionModel(Protocol):
     name: str  # backend:model, for the record
+    # How it asks: calibration is keyed by it, so each backend has its own.
+    prompt_version: str
 
     def decide(self, packet: Packet, timeout_s: float) -> Decision: ...
 
@@ -59,6 +61,7 @@ class CachedDecisions:
     def __init__(self, inner: DecisionModel, cache_dir: Path) -> None:
         self.inner = inner
         self.name = inner.name
+        self.prompt_version = inner.prompt_version
         self.cache_dir = cache_dir
 
     def decide(self, packet: Packet, timeout_s: float) -> Decision:

@@ -487,3 +487,35 @@ def test_the_summary_shows_coverage_per_arm() -> None:
     text = render_markdown(runs)
     assert "| gate | 3 | 2 | 1 | 50% | 0 |" in text  # one of two "done" runs failed
     assert "| gate+d+c | 2 | 2 | 2 | 0% | 1 |" in text  # the critic flagged one miss
+
+
+def test_unsettled_model_only_claims_dont_stop_a_run_counting_as_done(tmp_path: Path) -> None:
+    from adr.core.claims import Claim
+    from adr.core.verdict import CheckSpec
+
+    write_record(tmp_path, "run1", "gate", [])
+    store = RecordStore(tmp_path / ".adr" / "record.sqlite")
+    decide = CheckSpec(
+        kind="decide", params={"question": "q", "evidence": ["diff"]}, description="d"
+    )
+    for cid, status, plan in (
+        ("t", "supported", []),
+        ("m", "uncertain", [decide]),  # only an uncalibrated model can settle it: advice
+    ):
+        store.record_claim(
+            Claim(
+                id=cid,
+                run_id="run1",
+                text=cid,
+                kind="outcome",
+                source="request",
+                required=True,
+                risk="high",
+                status=status,  # type: ignore[arg-type]
+                check_plan=plan,
+                template_key="bugfix/outcome/x",
+            )
+        )
+    store.close()
+    metrics = record_metrics(tmp_path / ".adr" / "record.sqlite", "run1")
+    assert metrics is not None and metrics.all_required_supported is True

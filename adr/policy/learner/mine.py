@@ -36,6 +36,7 @@ from adr.core import paths
 from adr.eval.regression import interventions
 from adr.eval.runner import RunResult
 from adr.record.store import RecordStore
+from adr.verify.catalog import unsettled_model_only
 from adr.verify.labelling import last_verdicts
 
 PatternKind = Literal[
@@ -108,7 +109,9 @@ def mine_run(result: RunResult) -> dict[tuple[PatternKind, str], str]:
         found[(kind, key)] = _rule(key)
 
     required = [c for c in claims if c["required"]]
-    supported = all(c["status"] in ("supported", "waived") for c in required)
+    supported = all(
+        c["status"] in ("supported", "waived") for c in required if not unsettled_model_only(c)
+    )
     if required and supported and not result.oracle_passed:
         add("coverage_miss", f"{required[0]['template_key'].split('/')[0]}/coverage")
     for claim in claims:
