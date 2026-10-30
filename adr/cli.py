@@ -830,6 +830,8 @@ def cmd_learn(args: argparse.Namespace) -> int:
             return 2
     if args.action == "propose":
         return _learn_propose(args, results)
+    if args.action == "run":
+        return _learn_run(args, results)
     if args.action == "cases":
         if not args.into:
             print("adr learn cases: --into DIR is required", file=sys.stderr)
@@ -877,24 +879,24 @@ def _learn_decide(args: argparse.Namespace) -> int:
     return 0
 
 
-def _learn_try(args: argparse.Namespace) -> int:
+def _trial_setup(args: argparse.Namespace, project: Path, learn_dir: Path) -> Any:
+    """(TrialSetup, tuning tasks, validation tasks) for try and run, or an exit code."""
     from pydantic import ValidationError
 
     from adr import config as cfg
-    from adr.eval import regression
-    from adr.eval.agent import AgentAuthError, AgentLimitError, ClaudeCodeAgent
+    from adr.eval.agent import ClaudeCodeAgent
     from adr.eval.arms import check_tier_models, default_plugin_dir, parse_arms
     from adr.eval.runner import EvalSettings
     from adr.eval.tasks import discover
     from adr.policy.learner import trial
-    from adr.policy.store import DEFAULT_POLICY_PATH, load_policy
 
-    project = _project_from(args.project, {}).resolve()
-    candidate = Path(args.paths[0]).resolve()
-    parent = Path(args.parent).resolve() if args.parent else DEFAULT_POLICY_PATH
+    if not args.cases:
+        print(
+            f"adr learn {args.action}: --cases DIR is required (it may be empty)", file=sys.stderr
+        )
+        return 2
     tier_models = cfg.load(project)
     try:
-        load_policy(candidate), load_policy(parent)
         [arm] = parse_arms(args.arm)
         if not arm.uses_adr:
             raise ValueError(f"arm {arm.name} doesn't run ADR")
@@ -903,10 +905,6 @@ def _learn_try(args: argparse.Namespace) -> int:
     except (OSError, ValueError, ValidationError) as exc:
         print(f"adr learn: {exc}", file=sys.stderr)
         return 2
-    if not args.cases:
-        print("adr learn try: --cases DIR is required (it may be empty)", file=sys.stderr)
-        return 2
-    learn_dir = Path(args.into) if args.into else paths.adr_dir(project) / "learn"
     setup = trial.TrialSetup(
         agent=ClaudeCodeAgent(
             claude_bin=args.claude_bin, model=args.agent_model, max_budget_usd=args.max_budget_usd
@@ -924,6 +922,36 @@ def _learn_try(args: argparse.Namespace) -> int:
             file=sys.stderr,
         ),
     )
+    return setup, tuning, validation
+
+
+def _bounds(args: argparse.Namespace) -> Any:
+    from adr.policy.learner import trial
+
+    return trial.Bounds(args.max_false_rise, args.max_cost_ratio, args.max_success_loss)
+
+
+def _learn_try(args: argparse.Namespace) -> int:
+    from pydantic import ValidationError
+
+    from adr.eval import regression
+    from adr.eval.agent import AgentAuthError, AgentLimitError
+    from adr.policy.learner import trial
+    from adr.policy.store import DEFAULT_POLICY_PATH, load_policy
+
+    project = _project_from(args.project, {}).resolve()
+    candidate = Path(args.paths[0]).resolve()
+    parent = Path(args.parent).resolve() if args.parent else DEFAULT_POLICY_PATH
+    try:
+        load_policy(candidate), load_policy(parent)
+    except (OSError, ValueError, ValidationError) as exc:
+        print(f"adr learn: {exc}", file=sys.stderr)
+        return 2
+    learn_dir = Path(args.into) if args.into else paths.adr_dir(project) / "learn"
+    built = _trial_setup(args, project, learn_dir)
+    if isinstance(built, int):
+        return built
+    setup, tuning, validation = built
     try:
         report = trial.try_candidate(
             candidate,
@@ -932,7 +960,7 @@ def _learn_try(args: argparse.Namespace) -> int:
             tuning,
             validation,
             setup,
-            trial.Bounds(args.max_false_rise, args.max_cost_ratio, args.max_success_loss),
+            _bounds(args),
         )
     except (AgentAuthError, AgentLimitError) as exc:
         print(f"adr learn: Claude Code stopped: {exc}. Rerun; cached parent runs are kept.")
@@ -942,12 +970,34 @@ def _learn_try(args: argparse.Namespace) -> int:
     return 0 if report.decision == "adopt" else 1
 
 
-def _learn_propose(args: argparse.Namespace, results: list[Any]) -> int:
+def _proposer_model(args: argparse.Namespace, project: Path) -> Any:
+    """The model that drafts candidates (--model, else the decomposer's), or an exit code."""
     from adr import config as cfg
+    from adr.verify.gateway import model_from_spec
+
+    role = cfg.load(project).decomposer
+    spec = args.model or (role.model if role else None)
+    if spec is None:
+        print("adr learn: no model: pass --model or set a decomposer", file=sys.stderr)
+        return 2
+    # --model is a plain provider:model; otherwise the decomposer's gateway and key.
+    gateway = role if role is not None and not args.model else None
+    try:
+        return model_from_spec(
+            spec,
+            args.effort or (role.effort if role else "low"),
+            gateway.base_url if gateway else None,
+            gateway.api_key_env if gateway else None,
+        )
+    except ValueError as exc:
+        print(f"adr learn: {exc}", file=sys.stderr)
+        return 2
+
+
+def _learn_propose(args: argparse.Namespace, results: list[Any]) -> int:
     from adr.policy.learner import propose as proposer
     from adr.policy.learner.mine import mine
     from adr.policy.store import DEFAULT_POLICY_PATH
-    from adr.verify.gateway import model_from_spec
 
     project = _project_from(args.project, {}).resolve()
     patterns = mine(results)
@@ -958,23 +1008,9 @@ def _learn_propose(args: argparse.Namespace, results: list[Any]) -> int:
         print(f"adr learn: --pattern must be 1 to {len(patterns)}", file=sys.stderr)
         return 2
     pattern = patterns[args.pattern - 1]
-    role = cfg.load(project).decomposer
-    spec = args.model or (role.model if role else None)
-    if spec is None:
-        print("adr learn: no model: pass --model or set a decomposer", file=sys.stderr)
-        return 2
-    # --model is a plain provider:model; otherwise the decomposer's gateway and key.
-    gateway = role if role is not None and not args.model else None
-    try:
-        model = model_from_spec(
-            spec,
-            args.effort or (role.effort if role else "low"),
-            gateway.base_url if gateway else None,
-            gateway.api_key_env if gateway else None,
-        )
-    except ValueError as exc:
-        print(f"adr learn: {exc}", file=sys.stderr)
-        return 2
+    model = _proposer_model(args, project)
+    if isinstance(model, int):
+        return model
     learn_dir = Path(args.into) if args.into else paths.adr_dir(project) / "learn"
     parent_path = Path(args.policy) if args.policy else DEFAULT_POLICY_PATH
     try:
@@ -989,6 +1025,51 @@ def _learn_propose(args: argparse.Namespace, results: list[Any]) -> int:
     print(f"Rationale: {proposal.rationale}")
     print(proposal.diff)
     print(f"wrote {path} (fingerprint {proposal.fingerprint[:16]})")
+    return 0
+
+
+def _learn_run(args: argparse.Namespace, results: list[Any]) -> int:
+    from pydantic import ValidationError
+
+    from adr.eval.agent import AgentAuthError, AgentLimitError
+    from adr.policy.learner import cycle
+    from adr.policy.store import DEFAULT_POLICY_PATH, load_policy
+
+    if args.max_spend_usd is None or args.max_spend_usd <= 0:
+        print("adr learn run: --max-spend-usd is required and must be above 0", file=sys.stderr)
+        return 2
+    project = _project_from(args.project, {}).resolve()
+    parent = Path(args.parent).resolve() if args.parent else DEFAULT_POLICY_PATH
+    try:
+        load_policy(parent)
+    except (OSError, ValueError, ValidationError) as exc:
+        print(f"adr learn: {exc}", file=sys.stderr)
+        return 2
+    learn_dir = Path(args.into) if args.into else paths.adr_dir(project) / "learn"
+    built = _trial_setup(args, project, learn_dir)
+    if isinstance(built, int):
+        return built
+    model = _proposer_model(args, project)
+    if isinstance(model, int):
+        return model
+    setup, tuning, validation = built
+    try:
+        report = cycle.run_cycle(
+            results,
+            Path(args.cases),
+            parent,
+            model,
+            setup,
+            tuning,
+            validation,
+            args.max_spend_usd,
+            args.candidates,
+            _bounds(args),
+        )
+    except (AgentAuthError, AgentLimitError) as exc:
+        print(f"adr learn: Claude Code stopped: {exc}. Rerun; cached parent runs are kept.")
+        return 3
+    print(cycle.render(report))
     return 0
 
 
@@ -1126,28 +1207,31 @@ def build_parser() -> argparse.ArgumentParser:
 
     p = sub.add_parser("learn", help="the learning loop: mine failures, keep regression cases")
     p.add_argument(
-        "action", choices=["mine", "cases", "regress", "propose", "try", "keep", "reject", "status"]
+        "action",
+        choices=["mine", "cases", "regress", "propose", "try", "run", "keep", "reject", "status"],
     )
     p.add_argument(
         "paths",
         nargs="*",
-        help="mine, cases, propose: adr eval results (JSONL); regress: the cases dir;"
+        help="mine, cases, propose, run: adr eval results (JSONL); regress: the cases dir;"
         " try, keep, reject: the candidate policy file",
     )
     p.add_argument("--to", help="keep, status: the policy file to replace (default: the packaged)")
     p.add_argument("--reason", help="reject: why, for the log")
     p.add_argument("--force", action="store_true", help="keep without an adopting trial")
+    p.add_argument("--max-spend-usd", type=float, help="run: the cycle's spend cap (required)")
+    p.add_argument("--candidates", type=int, default=5, help="run: patterns to propose for")
     p.add_argument(
         "--into", help="cases: the regression cases dir; propose, try, keep, reject: the learn dir"
     )
     p.add_argument("--policy", help="regress: the candidate; propose: the parent policy file")
     p.add_argument("--pattern", type=int, default=1, help="propose: which mined pattern (1 = top)")
-    p.add_argument("--model", help="propose: provider:model (default: the decomposer's)")
+    p.add_argument("--model", help="propose, run: provider:model (default: the decomposer's)")
     p.add_argument("--effort", help="propose: the model's effort")
     p.add_argument(
-        "--parent", help="regress, try: the policy it replaces (default: the packaged one)"
+        "--parent", help="regress, try, run: the policy it replaces (default: the packaged one)"
     )
-    p.add_argument("--cases", help="try: the regression cases dir")
+    p.add_argument("--cases", help="try, run: the regression cases dir")
     p.add_argument("--arm", default="gate", help="try: the eval arm both policies run in")
     p.add_argument("--tuning", default="swebench-pro:tuning", help="try: the tuning suite")
     p.add_argument(

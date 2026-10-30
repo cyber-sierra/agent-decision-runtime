@@ -211,6 +211,12 @@ M5 has two parts, and both come before M2: 5a (5.0–5.5) is the loop, and 5b (5
 - One command runs mine → propose → try → gate as a full cycle, with a spend cap per cycle. Each cycle writes a report to the record.
 - Adoption is never automatic: a winning candidate opens a policy diff for human review. Rollback means pinning the parent version.
 
+**5.7 status (2026-10-30).** Built: `adr learn run RESULTS... --cases DIR --max-spend-usd X [--candidates 5] [--model ...]`, with the same trial options as `try`.
+- **One cycle:** the results become regression cases (new ones join the suite); the top `--candidates` patterns each get one proposal, and a pattern without a usable proposal is skipped; each candidate is tried against the parent in turn.
+- **Spend cap (required):** every proposal's model cost and every eval run's agent and ADR cost count, and a run whose cost is unknown counts as zero. The cap is checked after each run, so a cycle stops at most one run past it; the rest of the cycle is marked "stopped at cap", and cached parent runs are kept for next time.
+- **Report:** `.adr/learn/cycles/<time>.json`, and a table with each pattern's outcome. Candidates that cleared every bar are listed with their `adr learn keep` command; the cycle never keeps one itself.
+- Tested with a scripted agent and model only.
+
 ### 5.8 Learned-policy arm and results
 - `adr eval` gains a "learned policy" arm (runs pinned to the adopted version) beside the hand-written one.
 - **M5 results memo** (`docs/07-m5-results.md`): what was mined, proposed, adopted and rejected, plus the paired deltas on validation. It ends with the M2 scope decision, made against the learned policy:
