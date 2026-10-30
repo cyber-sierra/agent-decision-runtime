@@ -96,6 +96,7 @@ Model verdicts can block only once calibrated, so outcome-labelled runs are the 
 ### R7. First-run setup in the plugin
 - When a project has no ADR config, the session-start message asks the user to run `/adr:setup`, so they pick their models before the first task rather than running with every model role off.
 - `/adr:setup` adds the critic as a role, and stops saying it stays off until M4.
+- **Status (2026-10-30): built.** With no `.adr/adr.yaml`, the session-start message says ADR is running deterministic checks only and asks the user to run `/adr:setup` to choose the decomposer, critic, decision model and judge; once a config exists the plain message returns. `/adr:setup` asks its four questions in one call (the tool's limit) and the critic in a second, suggesting the judge's model, and passes `--critic-model`. Its closing note now points at `adr calibrate --runs`.
 
 ### R8. Per-turn records (later)
 - Each Claude Code hook payload names the session's transcript. Reading the assistant's turns from it at each hook would record what the agent said at every step, so its claims ("this fixes X") are reconciled as they're made, not only at the stop. Lower priority than R1–R7.
