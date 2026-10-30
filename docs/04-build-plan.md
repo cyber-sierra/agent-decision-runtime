@@ -64,6 +64,10 @@
   - For gate users, decomposer claims block once that measured false-block rate is inside the trial's false-intervention bound; until then they advise. The shipped default level is `advise`, so this only affects users who opted into `gate`.
 - Separately, a model's verdict that a claim *holds* still only advises until that model is calibrated (R5). A required claim whose remaining checks are all uncalibrated model checks is not a gap: it advises and never blocks.
 - The router's thresholds grow from `evidence_validity` to every kind: `outcome`, `preserved_behavior`, `state`, `scope`, `assumption`.
+- **Status (2026-10-30): built.**
+  - **Decomposer and critic review** may pick `decide` and `judge`, with evidence selectors listed in their prompt; the prompt says to use them only where no deterministic check can settle the claim. The critic's objections stay deterministic only: they are settled by facts.
+  - **Completion:** a required claim whose unsatisfied leaves are all model-only checks with no calibrated verdict (or no model configured) is advisory: the stop gets advice naming it, never a block. A calibrated verdict settles it like any other claim; a deterministic check still open keeps it a gap.
+  - **Policy v8** (parent 7) lists thresholds for every claim kind at the M2 bar (0.95 supported, 0.80 refuted). They take effect only with a calibration.
 
 ### R5. Calibration on run outcomes (the main line)
 Model verdicts can block only once calibrated, so outcome-labelled runs are the bottleneck. Sources, cheapest first:

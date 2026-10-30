@@ -28,9 +28,14 @@ def compose(
     return f"Claim: {claim.text}\nGap: {gap}{said}\nDo: {template.do}"
 
 
-def summarize(supported: int, total: int, uncertain: list[Claim]) -> str:
+def summarize(
+    supported: int, total: int, uncertain: list[Claim], model_only: list[Claim] | None = None
+) -> str:
     """The one-line status for the user, e.g. "ADR: 2 of 2 required claims supported"."""
     line = f"ADR: {supported} of {total} required claims supported"
     if uncertain:
         line += "; left unverified by the agent: " + "; ".join(c.text for c in uncertain)
+    if model_only:
+        line += "; not settled, and only uncalibrated model checks can settle them (advice): "
+        line += "; ".join(c.text for c in model_only)
     return line

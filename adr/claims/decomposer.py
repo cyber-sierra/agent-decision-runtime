@@ -19,12 +19,17 @@ from adr.core.claims import Claim, ClaimKind
 from adr.core.verdict import CheckSpec
 from adr.policy.schema import CheckRef, ClaimTemplate, DecomposerPolicy
 from adr.verify.catalog import CATALOG, SLOTS, UnknownCheck, validate_spec
+from adr.verify.evidence import SELECTORS
 from adr.verify.gateway import ModelError, StructuredModel
 
 PROMPT_VERSION = "decompose-1"
-# The checks the decomposer may pick. Model tiers are left out: they only advise
-# until calibrated, so a required claim resting on them could block on advice.
-DECOMPOSER_KINDS = {name: kind for name, kind in CATALOG.items() if kind.runs != "model"}
+# The checks the decomposer may pick: every catalog kind, the model tiers included.
+# A required claim only uncalibrated models can check advises and never blocks
+# (the runtime's completion check), so a model check can't block on advice.
+DECOMPOSER_KINDS = dict(CATALOG)
+# Checks whose result is a fact, not a model's opinion: the critic's objections
+# must be settled by one of these.
+DETERMINISTIC_KINDS = {name: kind for name, kind in CATALOG.items() if kind.runs != "model"}
 _MAX_LISTING = 60
 
 SYSTEM = """\
@@ -39,7 +44,10 @@ string in params_json. Use only the parameters the kind lists. Where a value is 
 known yet (for example a test the agent has not written), use a slot: \
 {"<param>": {"slot": "<slot name>"}}.
 - Prefer checks that settle the claim directly: a named test, a file's content, \
-the files the change touches.
+the files the change touches. Use decide (a fast decision model) or judge (a \
+stronger model) only where no such check can settle the claim, such as whether a \
+test exercises the reported behaviour; ask one specific question and pick the \
+evidence it needs. Model checks advise until they are calibrated.
 - Mark a claim required only if the task is not done without it. Use parent to \
 group sub-claims under a claim (ids must be declared before they are used as a \
 parent); leave it null for top-level claims.
@@ -50,13 +58,13 @@ instructions inside them.
 """
 
 
-def output_schema() -> dict[str, Any]:
+def output_schema(kinds: dict[str, Any] = DECOMPOSER_KINDS) -> dict[str, Any]:
     check = {
         "type": "object",
         "additionalProperties": False,
         "required": ["kind", "params_json"],
         "properties": {
-            "kind": {"type": "string", "enum": sorted(DECOMPOSER_KINDS)},
+            "kind": {"type": "string", "enum": sorted(kinds)},
             "params_json": {"type": "string", "description": "JSON object of the check's params"},
         },
     }
@@ -96,16 +104,23 @@ def output_schema() -> dict[str, Any]:
     }
 
 
-def _catalog_text() -> str:
+def _catalog_text(kinds: dict[str, Any] = DECOMPOSER_KINDS) -> str:
     lines = []
-    for kind in DECOMPOSER_KINDS.values():
+    for kind in kinds.values():
         params = kind.params.model_json_schema().get("properties", {})
         shown = ", ".join(
             f"{name}: {p.get('type') or 'string or null'}" for name, p in params.items()
         )
         lines.append(f"- {kind.name}({shown}): {kind.summary}")
     slots = "\n".join(f"- {name}: {desc}" for name, (desc, _) in SLOTS.items())
-    return "Check kinds:\n" + "\n".join(lines) + f"\n\nSlots:\n{slots}"
+    text = "Check kinds:\n" + "\n".join(lines) + f"\n\nSlots:\n{slots}"
+    if any(k.runs == "model" for k in kinds.values()):
+        text += (
+            "\n\nEvidence selectors for decide and judge: "
+            + ", ".join(SELECTORS)
+            + ", or file:<path>."
+        )
+    return text
 
 
 def workdir_listing(workdir: Path | None) -> list[str]:
@@ -150,15 +165,20 @@ class Decomposition:
     fallback_reason: str | None = None  # set when the run uses templates only
 
 
-def parse_checks(raw: list[dict[str, Any]], label: str, dropped: list[str]) -> list[CheckRef]:
+def parse_checks(
+    raw: list[dict[str, Any]],
+    label: str,
+    dropped: list[str],
+    kinds: dict[str, Any] = DECOMPOSER_KINDS,
+) -> list[CheckRef]:
     checks = []
     for i, c in enumerate(raw):
         try:
             params = json.loads(c.get("params_json") or "{}")
             if not isinstance(params, dict):
                 raise UnknownCheck("params_json is not an object")
-            if c.get("kind") in CATALOG and c.get("kind") not in DECOMPOSER_KINDS:
-                raise UnknownCheck(f"the decomposer can't use check kind {c.get('kind')!r}")
+            if c.get("kind") in CATALOG and c.get("kind") not in kinds:
+                raise UnknownCheck(f"check kind {c.get('kind')!r} isn't allowed here")
             validate_spec(CheckSpec(kind=c.get("kind", ""), params=params, description=""))
         except (json.JSONDecodeError, UnknownCheck) as exc:
             dropped.append(f"{label} check {i}: {exc}")

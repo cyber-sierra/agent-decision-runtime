@@ -41,7 +41,7 @@ from adr.policy.store import LoadedPolicy, load_policy
 from adr.record.artifacts import ArtifactStore
 from adr.record.store import RecordStore
 from adr.verify import router
-from adr.verify.catalog import CheckContext
+from adr.verify.catalog import CATALOG, CheckContext
 from adr.verify.decision_models import DecisionModel
 from adr.verify.deterministic.ledger import Ledger
 from adr.verify.evidence import Packet, evidence_item
@@ -65,6 +65,36 @@ def _harness_max(harness: str) -> Capability:
 
 def _gap_order(claim: Claim) -> tuple[int, int]:
     return (_STATUS_ORDER.get(claim.status, 3), _RISK_ORDER[claim.risk])
+
+
+def _model_only(claim: Claim) -> bool:
+    return bool(claim.check_plan) and all(
+        s.kind in CATALOG and CATALOG[s.kind].runs == "model" for s in claim.check_plan
+    )
+
+
+def _advisory_only(
+    graph: ClaimGraph, claim: Claim, settlements: dict[str, router.Settlement]
+) -> bool:
+    """Whether every unsatisfied leaf under a required claim can only be checked by
+    models whose verdicts aren't calibrated. Such a claim advises and never blocks:
+    an uncalibrated model is advice, and the agent can't act on a check it can't
+    run. A calibrated verdict, or any deterministic check still open, blocks."""
+    leaves: list[Claim] = []
+    todo = [claim]
+    while todo:
+        c = todo.pop()
+        kids = graph.deciding_children(c.id)
+        if kids:
+            todo += [k for k in kids if k.status not in ("supported", "waived")]
+        else:
+            leaves.append(c)
+
+    def calibrated(leaf: Claim) -> bool:
+        s = settlements.get(leaf.id)
+        return s is not None and any(call.calibrated is not None for call in s.model_calls)
+
+    return bool(leaves) and all(_model_only(leaf) and not calibrated(leaf) for leaf in leaves)
 
 
 def _leaf_gap(graph: ClaimGraph, claim: Claim) -> Claim:
@@ -732,6 +762,8 @@ class Runtime:
             if c.status != "refuted" and rec.matches[c.id].acknowledged_uncertain
         ]
         gaps = [c for c in unsatisfied if c not in acknowledged]
+        model_only = [c for c in gaps if _advisory_only(ctx.graph, c, settlements)]
+        gaps = [c for c in gaps if c not in model_only]
         supported = len(required) - len(unsatisfied)
 
         if not gaps:
@@ -739,13 +771,13 @@ class Runtime:
                 ctx.challenged = True  # one round: objections are never challenged again
                 if self._critic_challenge(event, run, ctx):
                     return self._completion_check(event, run, ctx, level)
-            if acknowledged:
-                note = summarize(supported, len(required), acknowledged)
+            if acknowledged or model_only:
+                note = summarize(supported, len(required), acknowledged, model_only)
                 return Verdict(
                     decision="advise",
                     feedback=note,
                     record_id=new_id(),
-                    claim_ids=[c.id for c in acknowledged],
+                    claim_ids=[c.id for c in acknowledged + model_only],
                 ), []
             return Verdict(decision="allow", record_id=new_id()), []
 

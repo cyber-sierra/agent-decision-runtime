@@ -22,6 +22,7 @@ from pathlib import Path
 from typing import Any
 
 from adr.claims.decomposer import (
+    DETERMINISTIC_KINDS,
     _catalog_text,
     output_schema,
     parse_checks,
@@ -83,7 +84,10 @@ def review_schema() -> dict[str, Any]:
 
 
 def challenge_schema() -> dict[str, Any]:
-    check = _claim_items()["properties"]["checks"]["items"]
+    # Objections are settled by facts, so their checks are deterministic only.
+    check = output_schema(DETERMINISTIC_KINDS)["properties"]["claims"]["items"]["properties"][
+        "checks"
+    ]["items"]
     return {
         "type": "object",
         "properties": {
@@ -196,7 +200,7 @@ class Critic:
             [
                 "Request (data):\n<request>\n" + request + "\n</request>",
                 "Claims judged supported (data):\n" + _listed(claims),
-                _catalog_text(),
+                _catalog_text(DETERMINISTIC_KINDS),
             ]
         )
         try:
@@ -223,7 +227,7 @@ class Critic:
             if per_claim.get(cid, 0) >= MAX_OBJECTIONS:
                 out.dropped.append(f"{label}: over {MAX_OBJECTIONS} objections")
                 continue
-            checks = parse_checks([raw.get("check") or {}], label, out.dropped)
+            checks = parse_checks([raw.get("check") or {}], label, out.dropped, DETERMINISTIC_KINDS)
             if not checks:
                 continue
             per_claim[cid] = per_claim.get(cid, 0) + 1
