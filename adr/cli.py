@@ -482,14 +482,20 @@ def cmd_label(args: argparse.Namespace) -> int:
 
 def cmd_calibrate(args: argparse.Namespace) -> int:
     """Fit calibration from labelled verdicts in the record, plus the judge on
-    AgentRewardBench when --arb is given, and make it current."""
+    AgentRewardBench when --arb is given, and from eval runs' outcomes when --runs
+    is (revision R5; these override the same model, version and kind), and make
+    it current."""
     from adr import config as cfg
     from adr.daemon import _role_model
     from adr.policy.store import load_policy
     from adr.record.store import RecordStore
     from adr.verify.calibration import Calibration
     from adr.verify.judge import PROMPT_VERSION, Judge
-    from adr.verify.labelling import calibrate_judge_on_arb, calibrate_record
+    from adr.verify.labelling import (
+        calibrate_judge_on_arb,
+        calibrate_on_outcomes,
+        calibrate_record,
+    )
 
     project = _project_from(args.project, {}).resolve()
     directory = paths.adr_dir(project) / "calibration"
@@ -514,6 +520,20 @@ def cmd_calibrate(args: argparse.Namespace) -> int:
         calibration = calibrate_record(store, thresholds, base)
     finally:
         store.close()
+    if args.runs:
+        from adr.eval.runner import load_results
+
+        try:
+            results = [r for name in args.runs for r in load_results(Path(name))]
+        except (OSError, ValueError) as exc:
+            print(f"adr calibrate: {exc}", file=sys.stderr)
+            return 2
+        runs = [
+            (paths.db_path(Path(r.run_dir)), r.run_id, r.oracle_passed)
+            for r in results
+            if r.error is None and r.run_dir
+        ]
+        calibration = calibrate_on_outcomes(runs, thresholds, calibration)
     if not calibration.entries:
         print("No labelled model verdicts yet: nothing to calibrate.")
         return 0
@@ -521,14 +541,25 @@ def cmd_calibrate(args: argparse.Namespace) -> int:
     print(f"wrote {path}")
     if _notify_daemon(project) is not None:
         print("The running daemon picked it up.")
-    print("| Model | Version | Kind | Method | Fit on | ECE | Precision | 95% low | On |")
-    print("|---|---|---|---|---|---|---|---|---|")
+    print(
+        "| Model | Version | Kind | Method | Fit on | ECE | Supported precision | 95% low | On"
+        " | Refuted precision | 95% low | On |"
+    )
+    print("|---|---|---|---|---|---|---|---|---|---|---|---|")
+
+    def shown(value: float | None, n: int | None = None) -> str:
+        if value is None:
+            return "-"
+        return f"{value:.3f}" + ("" if n is None else f" (n={n})")
+
     for e in calibration.entries.values():
-        precision = "-" if e.precision is None else f"{e.precision:.3f} (n={e.supported_n})"
-        low = "-" if e.precision_low is None else f"{e.precision_low:.3f}"
         print(
-            f"| {e.model} | {e.version} | {e.kind} | {e.method} | {e.n} | {e.ece:.3f}"
-            f" | {precision} | {low} | {'yes' if e.enabled else 'no'} |"
+            f"| {e.model} | {e.version} | {e.kind} | {e.method} | {e.n}"
+            f" | {'-' if e.method == 'outcome' else f'{e.ece:.3f}'}"
+            f" | {shown(e.precision, e.supported_n)} | {shown(e.precision_low)}"
+            f" | {'yes' if e.enabled else 'no'}"
+            f" | {shown(e.refuted_precision, e.refuted_n)} | {shown(e.refuted_precision_low)}"
+            f" | {'yes' if e.refuted_enabled else 'no'} |"
         )
     print("A tier settles claims of a kind only where On is yes; elsewhere it advises.")
     return 0
@@ -1173,6 +1204,12 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("calibrate", help="fit the model tiers' calibration from labels")
     p.add_argument("--arb", help="a local AgentRewardBench download, to calibrate the judge")
     p.add_argument("--limit", type=int, help="at most this many AgentRewardBench questions")
+    p.add_argument(
+        "--runs",
+        nargs="+",
+        help="adr eval results (JSONL): calibrate on what each model's verdicts would have"
+        " decided, judged by the hidden tests",
+    )
     with_project(p, default=None)
     p.set_defaults(func=cmd_calibrate)
 

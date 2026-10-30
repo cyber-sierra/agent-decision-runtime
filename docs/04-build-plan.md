@@ -75,6 +75,12 @@ Model verdicts can block only once calibrated, so outcome-labelled runs are the 
 2. **Published SWE-bench Pro trajectories, dev repos only** (new): a converter from SWE-Agent trajectories to ADR events, so published runs of five models replay through ADR with the decomposer, the critic and the T2 backends, labelled by their published result. Thousands of judged, labelled runs without agent runs, and how often ADR would have flagged each model's failures and passes. Source: `tarsur385/swebench-pro-top5-trajectories` (about 840 MB); Scale's repo has per-task runs for other models. Held-out repos are never replayed.
 - Each backend a user can pick needs its own calibration; replaying these runs through a new backend costs cents. Jev's data terms must allow sending packets before Jev is calibrated on them.
 - Exit: per (model, version), the "done" decision clears the bar above, or that model stays advise-only.
+- **Status (2026-10-30): built for our own runs.** `adr calibrate --runs RESULTS...` (in `adr/verify/labelling.py`, `calibrate_on_outcomes`), per (model, prompt version), at each claim's last verdict:
+  - **Done:** runs where every required claim counts as supported, the model's claims only if its score clears the kind's supported threshold; the share whose hidden tests passed must clear 0.95 at its Wilson lower bound to let it settle "supported".
+  - **Refuted:** runs where it scored a required claim at or below one minus the refuted threshold; the share whose hidden tests failed must clear the same bar to let it settle "refuted".
+  - Entries use method `outcome`: the score as is, so the router applies exactly the rule the bar was measured with. One entry per claim kind the model checked, sharing the run-level numbers. They override label-based entries for the same model, version and kind.
+  - **What the bar costs:** about 73 right decisions in a row to enable a direction; one wrong one among 81 keeps it off, and it takes about 120 right ones to absorb it.
+  - **Not built:** the SWE-Agent trajectory converter (source 2), and the fail-to-pass / pass-to-pass split, which needs the grader's per-test output.
 
 ### R6. Learning from judges, critic and coverage, in Harness²'s fuller scope
 - New miner patterns: every claim supported but the hidden tests failed (a coverage miss or a wrong verdict, split by whether the critic or a later check found the gap); a model said refuted and the run passed anyway; valid critic objections; kinds the models mostly abstain on.

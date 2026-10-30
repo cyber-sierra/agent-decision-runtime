@@ -18,7 +18,7 @@ from pathlib import Path
 from typing import Any
 
 from adr.record.store import RecordStore
-from adr.verify.calibration import Calibration, Entry, fit, split
+from adr.verify.calibration import PRECISION_BAR, Calibration, Entry, fit, split, wilson_low
 from adr.verify.evidence import EvidenceItem, Packet, evidence_item
 from adr.verify.gateway import ModelError
 from adr.verify.judge import Judge
@@ -138,6 +138,99 @@ def calibrate_record(
             model, version, kind, *split(items), threshold=supported, refuted_threshold=refuted
         )
         entries[f"{model}|{version}|{kind}"] = entry
+    return Calibration(entries)
+
+
+# --- run outcomes (build plan revision R5) -----------------------------------
+
+
+def calibrate_on_outcomes(
+    runs: list[tuple[Path, str, bool]],
+    thresholds: dict[str, tuple[float, float]],
+    base: Calibration | None = None,
+    bar: float = PRECISION_BAR,
+) -> Calibration:
+    """Enable model tiers from what their verdicts would have decided, judged by
+    the hidden tests, instead of from labelled claims.
+
+    ``runs`` are (record path, run id, hidden tests passed). Per (model, prompt
+    version), over the runs it checked claims in, at each claim's last verdict:
+
+    - **Done:** every required claim counts as supported, with the claims this
+      model checked counting only if its score clears the kind's supported
+      threshold. The share of those runs whose hidden tests passed must clear
+      ``bar`` at its Wilson lower bound for the model to settle "supported".
+    - **Refuted:** the model scored a required claim at or below one minus the
+      kind's refuted threshold. The share of those runs whose hidden tests failed
+      must clear the bar for it to settle "refuted".
+
+    The score is used as is (method "outcome"), so the router applies exactly
+    the threshold rule the bar was measured with. One entry is written per claim
+    kind the model checked, all sharing the run-level numbers: a model good on
+    one kind and poor on another is averaged here, which the learning loop's
+    per-kind patterns are meant to expose."""
+    done: dict[tuple[str, str], list[bool]] = defaultdict(list)
+    refuted: dict[tuple[str, str], list[bool]] = defaultdict(list)
+    kinds: dict[tuple[str, str], set[str]] = defaultdict(set)
+    for db, run_id, passed in runs:
+        if not db.exists():
+            continue
+        store = RecordStore(db)
+        try:
+            claims = [json.loads(r["claim_json"]) for r in store.latest_claims(run_id)]
+            verdicts = [v for v in last_verdicts(store) if v["run_id"] == run_id]
+        finally:
+            store.close()
+        required = [c for c in claims if c["required"]]
+        scores: dict[tuple[str, str], dict[str, float]] = defaultdict(dict)
+        for v in verdicts:
+            scores[(v["model"], v["model_version"])][v["claim_id"]] = float(v["score"])
+        for key, by_claim in scores.items():
+            kinds[key] |= {c["kind"] for c in claims if c["id"] in by_claim}
+
+            def holds(c: dict[str, Any], by_claim: dict[str, float] = by_claim) -> bool:
+                if c["id"] in by_claim:
+                    return by_claim[c["id"]] >= thresholds.get(c["kind"], (0.95, 0.8))[0]
+                return bool(c["status"] in ("supported", "waived"))
+
+            if required and all(holds(c) for c in required):
+                done[key].append(passed)
+            if any(
+                c["id"] in by_claim
+                and by_claim[c["id"]] <= 1 - thresholds.get(c["kind"], (0.95, 0.8))[1]
+                for c in required
+            ):
+                refuted[key].append(not passed)
+    entries = dict(base.entries) if base else {}
+    for (model, version), claim_kinds in kinds.items():
+        right_done, right_refuted = done[(model, version)], refuted[(model, version)]
+        for kind in sorted(claim_kinds):
+            supported_t, refuted_t = thresholds.get(kind, (0.95, 0.8))
+            entry = Entry(
+                model,
+                version,
+                kind,
+                "outcome",
+                {},
+                len(right_done) + len(right_refuted),
+                0.0,  # no probabilities are fitted, so there is no calibration error
+                supported_t,
+                None,
+                None,
+                len(right_done),
+                False,
+                refuted_threshold=refuted_t,
+                refuted_n=len(right_refuted),
+            )
+            if right_done:
+                entry.precision = sum(right_done) / len(right_done)
+                entry.precision_low = wilson_low(sum(right_done), len(right_done))
+                entry.enabled = entry.precision_low >= bar
+            if right_refuted:
+                entry.refuted_precision = sum(right_refuted) / len(right_refuted)
+                entry.refuted_precision_low = wilson_low(sum(right_refuted), len(right_refuted))
+                entry.refuted_enabled = entry.refuted_precision_low >= bar
+            entries[f"{model}|{version}|{kind}"] = entry
     return Calibration(entries)
 
 
