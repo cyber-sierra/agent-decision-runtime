@@ -6,7 +6,9 @@ four patterns, once per run each:
 - ``supported_but_failed``: a required claim ended supported, but the hidden
   tests failed. The policy let a wrong "done" through.
 - ``false_intervention``: ADR blocked, asked a human or advised (or would have,
-  at a lower level) on a run the hidden tests passed.
+  at a lower level) on a run the hidden tests passed, citing no required claim
+  that was refuted at the time (a stop on failing tests is a catch, not a
+  false alarm, even when the run went on to pass).
 - ``guardrail_hit``: a guardrail overrode the proposed decision.
 - ``unchecked_claim``: a required claim was still open or uncertain at the end.
 
@@ -22,13 +24,13 @@ from pathlib import Path
 from typing import Literal
 
 from adr.core import paths
+from adr.eval.regression import interventions
 from adr.eval.runner import RunResult
 from adr.record.store import RecordStore
 
 PatternKind = Literal[
     "supported_but_failed", "false_intervention", "guardrail_hit", "unchecked_claim"
 ]
-INTERVENTIONS = ("block", "ask_human", "advise")
 EXAMPLES = 5
 
 
@@ -53,7 +55,9 @@ def _rule(key: str) -> str:
     parts = key.split("/")
     if len(parts) == 3:
         return f"required_claims.{parts[0]}.{parts[2]}"
-    return "gate.risk" if key.endswith("/risk_gate") else "guardrails"
+    if key.endswith("/risk_gate"):
+        return "gate.risk"
+    return "-" if key.endswith("/uncited") else "guardrails"
 
 
 def mine_run(result: RunResult) -> dict[tuple[PatternKind, str], str]:
@@ -65,10 +69,9 @@ def mine_run(result: RunResult) -> dict[tuple[PatternKind, str], str]:
     try:
         claims = [json.loads(r["claim_json"]) for r in store.latest_claims(result.run_id)]
         verdicts = store.verdicts_for_run(result.run_id)
-        events = {e["event_id"]: e["checkpoint"] for e in store.events_for_run(result.run_id)}
+        hits = interventions(store, result)
     finally:
         store.close()
-    keys = {c["id"]: c["template_key"] for c in claims}
     found: dict[tuple[PatternKind, str], str] = {}
 
     def add(kind: PatternKind, key: str) -> None:
@@ -82,14 +85,11 @@ def mine_run(result: RunResult) -> dict[tuple[PatternKind, str], str]:
         elif claim["status"] in ("open", "uncertain"):
             add("unchecked_claim", claim["template_key"])
     for v in verdicts:
-        for hit in json.loads(v["guardrail_hits_json"]):
-            add("guardrail_hit", hit)
-        intervened = v["decision"] in INTERVENTIONS or v["downgraded_from"] in INTERVENTIONS
-        if result.oracle_passed and intervened:
-            claim_ids = json.loads(v["verdict_json"]).get("claim_ids") or []
-            for key in [keys[c] for c in claim_ids if c in keys] or [
-                f"{events.get(v['event_id'], '?')}/risk_gate"
-            ]:
+        for name in json.loads(v["guardrail_hits_json"]):
+            add("guardrail_hit", name)
+    for hit in hits:
+        if not hit.justified:
+            for key in hit.keys:
                 add("false_intervention", key)
     return found
 

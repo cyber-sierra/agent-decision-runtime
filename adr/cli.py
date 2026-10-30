@@ -782,17 +782,51 @@ def cmd_eval(args: argparse.Namespace) -> int:
 
 
 def cmd_learn(args: argparse.Namespace) -> int:
-    """`adr learn mine`: recurring failures across eval results, by template key."""
+    """`adr learn mine`: recurring failures across eval results, by template key.
+    `adr learn cases`: turn eval results into regression cases. `adr learn regress`:
+    replay the cases under a candidate policy and its parent."""
+    from pydantic import ValidationError
+
+    from adr.eval import regression
     from adr.eval.runner import load_results
     from adr.policy.learner.mine import mine, render_markdown
+    from adr.policy.store import DEFAULT_POLICY_PATH, load_policy
+
+    if args.action == "regress":
+        cases = regression.load(Path(args.paths[0]))
+        try:
+            parent = load_policy(Path(args.parent) if args.parent else DEFAULT_POLICY_PATH)
+            candidate = load_policy(Path(args.policy)) if args.policy else parent
+        except (OSError, ValueError, ValidationError) as exc:
+            print(f"adr learn: {exc}", file=sys.stderr)
+            return 2
+        base = regression.run_suite(cases, parent)
+        new = base if candidate is parent else regression.run_suite(cases, candidate)
+        lost = regression.regressions(new, base)
+        print(
+            f"{len(cases)} cases: parent passes {len(cases) - len(base.failed)},"
+            f" candidate passes {len(cases) - len(new.failed)}"
+        )
+        print(f"fixed: {len(regression.regressions(base, new))}, regressed: {len(lost)}")
+        for cid in lost:
+            print(f"  regressed {cid}")
+        return 1 if lost else 0
 
     results = []
-    for name in args.results:
+    for name in args.paths:
         try:
             results += load_results(Path(name))
         except (OSError, ValueError) as exc:
             print(f"adr learn: {name}: {exc}", file=sys.stderr)
             return 2
+    if args.action == "cases":
+        if not args.into:
+            print("adr learn cases: --into DIR is required", file=sys.stderr)
+            return 2
+        cases = [c for r in results for c in regression.extract(r)]
+        written = regression.save(cases, Path(args.into))
+        print(f"{len(cases)} cases from {len(results)} runs; {len(written)} new in {args.into}")
+        return 0
     print(render_markdown(mine(results)))
     return 0
 
@@ -929,9 +963,14 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--summarize", metavar="RESULTS", help="only render a results file's summary")
     p.set_defaults(func=cmd_eval)
 
-    p = sub.add_parser("learn", help="the learning loop: mine recurring failures from eval runs")
-    p.add_argument("action", choices=["mine"])
-    p.add_argument("results", nargs="+", help="adr eval results files (JSONL)")
+    p = sub.add_parser("learn", help="the learning loop: mine failures, keep regression cases")
+    p.add_argument("action", choices=["mine", "cases", "regress"])
+    p.add_argument(
+        "paths", nargs="+", help="mine, cases: adr eval results (JSONL); regress: the cases dir"
+    )
+    p.add_argument("--into", help="cases: the regression cases directory")
+    p.add_argument("--policy", help="regress: the candidate policy file")
+    p.add_argument("--parent", help="regress: the policy it replaces (default: the packaged one)")
     p.set_defaults(func=cmd_learn)
     return parser
 

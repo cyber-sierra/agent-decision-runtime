@@ -159,6 +159,8 @@ M5 has two parts, and both come before M2: 5a (5.0–5.5) is the loop, and 5b (5
 - Groups records by `template_key` across runs and finds recurring failures: a required claim settled supported while the oracle failed, a block or advice on a run the oracle passed (false interventions), repeated guardrail hits, and claims that stayed unchecked.
 - Output: patterns ranked by count, each with example run IDs and the policy rules involved.
 
+**5.2 status (2026-10-30).** Built: `adr learn mine RESULTS...`. Each pattern counts once per run. A stop on a required claim that was refuted at the time is a catch, not a false intervention, even when the run went on to pass. `ADR_POLICY` (environment only, so the agent can't swap it) and `adr eval --policy FILE` pin a candidate policy, and each result records the `version@hash` that ran. Not yet run on real eval records.
+
 ### 5.3 Proposer (`adr/policy/learner/propose.py`)
 - A gateway model (the decomposer's provider; no new one is needed) drafts a policy diff aimed at one pattern. The diff must validate against `adr/policy/schema.py` and touch only the policy file.
 - The prompt version is pinned in the record. Rejected diffs are fingerprinted and not proposed again.
@@ -176,6 +178,11 @@ M5 has two parts, and both come before M2: 5a (5.0–5.5) is the loop, and 5b (5
 ### 5.6 Regression suite (`adr/eval/regression/`, replay adapter)
 - Every refuted required claim and every false intervention becomes a content-addressed case: a recorded trajectory plus the expected verdict.
 - The replay adapter runs the suite against each candidate policy with no live agent runs, so it is cheap enough to run on every candidate and in CI.
+
+**5.6 status (2026-10-30).** Built in `adr/eval/regression.py`: `adr learn cases RESULTS... --into DIR` and `adr learn regress DIR --policy FILE [--parent FILE]`.
+- **Cases:** the run's events up to one verdict, tool output put back from the artifact store, named by sha256. "Intervene" for a stop on a refuted required claim or on a failed run (one per claim per run); "allow" for a passed run's first unjustified intervention.
+- **The gate is relative:** a candidate fails on any case its parent passes. "Allow" cases start out failing under the current policy; they are what candidates try to fix.
+- **Limits:** replay runs the deterministic tiers only, with no workspace, so a check that reads the repository settles differently than it did live; both policies replay under the same conditions. Cases live wherever `--into` puts them; where the shared suite is kept (repo or cache) is still to decide, since SWE-bench cases carry tool output.
 
 ### 5.7 Repeatable cycles (`adr learn run`)
 - One command runs mine → propose → try → gate as a full cycle, with a spend cap per cycle. Each cycle writes a report to the record.

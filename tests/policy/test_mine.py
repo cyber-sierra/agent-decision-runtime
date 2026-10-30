@@ -145,3 +145,11 @@ def test_adr_learn_mine(tmp_path: Path, capsys) -> None:  # type: ignore[no-unty
     assert main(["learn", "mine", str(results)]) == 0
     assert "false_intervention" in capsys.readouterr().out
     assert main(["learn", "mine", str(tmp_path / "missing.jsonl")]) == 2
+
+
+def test_a_stop_on_a_refuted_claim_is_a_catch_not_a_false_alarm(tmp_path: Path) -> None:
+    # Tests were failing when ADR blocked; the agent fixed them and the run passed.
+    caught = _run(
+        tmp_path, "r1", True, {OUTCOME: "refuted"}, [("pre_completion", "block", [OUTCOME], [])]
+    )
+    assert ("false_intervention", OUTCOME) not in mine_run(caught)

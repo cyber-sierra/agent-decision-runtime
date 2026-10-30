@@ -407,6 +407,10 @@ class RecordStore:
             (run_id,),
         )
 
+    def claim_history(self, run_id: str) -> list[dict[str, Any]]:
+        """Every row of every claim in the run: each status it passed through."""
+        return self._all("SELECT * FROM claims WHERE run_id = ? ORDER BY seq, rowid", (run_id,))
+
     def add_label(
         self,
         claim_id: str,
