@@ -55,8 +55,10 @@ class JevDecisions:
             abstain,
         )
         self.name = f"jev:{model}"
-        self.prompt_version = "t2-jev-1"
-        self.cache_id = f"{self.name}|{self.endpoint}|abstain={abstain}"
+        # v2: the criteria answer the packet's question; v1 hard-coded "the claim holds",
+        # which contradicted any other question, such as the relevance check's.
+        self.prompt_version = "t2-jev-2"
+        self.cache_id = f"{self.name}|{self.endpoint}|abstain={abstain}|{self.prompt_version}"
 
     def decide(self, packet: Packet, timeout_s: float) -> Decision:
         body = {
@@ -66,9 +68,12 @@ class JevDecisions:
                 QUESTION: {
                     "type": "noul",
                     "instructions": instructions(packet),
+                    # Relative to the question, which the instructions carry: for a
+                    # claim check "yes" means the claim holds; for the relevance
+                    # check, that the claim belongs to the task.
                     "criteria": {
-                        "true": "The evidence shows the claim holds.",
-                        "false": "The evidence shows it does not hold, or does not show it holds.",
+                        "true": "The evidence shows the answer to the question is yes.",
+                        "false": "The evidence shows the answer is no, or doesn't show it is yes.",
                     },
                 }
             },
@@ -113,7 +118,7 @@ class OpenAIDecisions:
         )
         self.name = f"openai_decisions:{model}"
         self.prompt_version = "t2-openai-decisions-1"
-        self.cache_id = f"{self.name}|{self.endpoint}|abstain={abstain}"
+        self.cache_id = f"{self.name}|{self.endpoint}|abstain={abstain}|{self.prompt_version}"
 
     def decide(self, packet: Packet, timeout_s: float) -> Decision:
         body = {
