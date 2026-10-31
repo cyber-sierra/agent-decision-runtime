@@ -21,6 +21,17 @@ four patterns, once per run each:
 - ``critic_objection_upheld``: the critic's objection to a claim was confirmed by
   its check. Keyed by the claim it targeted: that claim's checks missed it.
 
+Failure-mode claims (revision R9) key as ``<task type>/<kind>/mode:<label>``, so
+every pattern above already counts per failure mode. Three more are about modes:
+
+- ``mode_caught``: a claim of that mode was refuted during the run, and the run
+  passed: a real problem caught and fixed. Evidence to keep the mode.
+- ``mode_absent_in_miss``: a coverage miss in which a policy category had no claim.
+  A correlation, not attribution: matching the failed hidden test to a mode is not
+  built, so it counts which modes keep being absent when runs fail.
+- ``mode_emerging``: a label the decomposer or critic used that the policy doesn't
+  list. One that recurs is a candidate for the list.
+
 Runs with a harness error are skipped (they were never scored), and so are runs
 without ADR. Patterns are ranked by how many runs show them.
 """
@@ -28,6 +39,7 @@ without ADR. Patterns are ranked by how many runs show them.
 from __future__ import annotations
 
 import json
+from collections.abc import Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Literal
@@ -35,6 +47,7 @@ from typing import Literal
 from adr.core import paths
 from adr.eval.regression import interventions
 from adr.eval.runner import RunResult
+from adr.policy.store import load_policy
 from adr.record.store import RecordStore
 from adr.verify.catalog import unsettled_model_only
 from adr.verify.labelling import last_verdicts
@@ -49,6 +62,9 @@ PatternKind = Literal[
     "model_refuted_but_passed",
     "model_abstained",
     "critic_objection_upheld",
+    "mode_caught",
+    "mode_absent_in_miss",
+    "mode_emerging",
 ]
 # A model's own reading of its score, the T2 default: within 0.1 of 0.5 abstains.
 SAID_SUPPORTED, SAID_REFUTED = 0.6, 0.4
@@ -76,11 +92,15 @@ def _rule(key: str) -> str:
     parts = key.split("/")
     if len(parts) == 3:
         # The decomposer's and critic's claims come from models, not policy templates.
+        if parts[2].startswith("mode:"):
+            return "decomposer.failure_modes"
         if parts[2].startswith("decomposed:"):
             return "decomposer"
         if parts[2].startswith(("critic:", "objection:")):
             return "critic"
         return f"required_claims.{parts[0]}.{parts[2]}"
+    if key.startswith("mode:"):
+        return "decomposer.failure_modes"
     if key.endswith("/coverage"):
         return f"required_claims.{parts[0]}"
     if key.endswith("/risk_gate"):
@@ -88,8 +108,12 @@ def _rule(key: str) -> str:
     return "-" if key.endswith("/uncited") else "guardrails"
 
 
-def mine_run(result: RunResult) -> dict[tuple[PatternKind, str], str]:
-    """The patterns one run shows, as {(kind, key): rule}. Empty without a record."""
+def mine_run(
+    result: RunResult, categories: Iterable[str] = ()
+) -> dict[tuple[PatternKind, str], str]:
+    """The patterns one run shows, as {(kind, key): rule}. Empty without a record.
+    ``categories`` are the policy's failure-mode labels."""
+    categories = set(categories)
     db = paths.db_path(Path(result.run_dir))
     if result.error is not None or not db.exists():
         return {}
@@ -100,6 +124,7 @@ def mine_run(result: RunResult) -> dict[tuple[PatternKind, str], str]:
         hits = interventions(store, result)
         model = [v for v in last_verdicts(store) if v["run_id"] == result.run_id]
         objections = store.objections_for_run(result.run_id)
+        history = store.claim_history(result.run_id)
     finally:
         store.close()
     by_id = {c["id"]: c for c in claims}
@@ -112,8 +137,19 @@ def mine_run(result: RunResult) -> dict[tuple[PatternKind, str], str]:
     supported = all(
         c["status"] in ("supported", "waived") for c in required if not unsettled_model_only(c)
     )
+    task_type = (required or claims or [{"template_key": "?"}])[0]["template_key"].split("/")[0]
+    covered = {c["failure_mode"] for c in claims if c.get("failure_mode")}
     if required and supported and not result.oracle_passed:
-        add("coverage_miss", f"{required[0]['template_key'].split('/')[0]}/coverage")
+        add("coverage_miss", f"{task_type}/coverage")
+        for label in sorted(categories - covered):
+            add("mode_absent_in_miss", f"mode:{label}")
+    for label in sorted(covered - categories):
+        add("mode_emerging", f"mode:{label}")
+    if result.oracle_passed:
+        refuted = {h["claim_id"] for h in history if h["status"] == "refuted"}
+        for c in claims:
+            if c.get("failure_mode") and c["id"] in refuted:
+                add("mode_caught", f"mode:{c['failure_mode']}")
     for claim in claims:
         if not claim["required"]:
             continue
@@ -147,11 +183,15 @@ def mine_run(result: RunResult) -> dict[tuple[PatternKind, str], str]:
     return found
 
 
-def mine(results: list[RunResult]) -> list[Pattern]:
-    """Patterns across runs, most runs first."""
+def mine(results: list[RunResult], categories: Iterable[str] | None = None) -> list[Pattern]:
+    """Patterns across runs, most runs first. ``categories`` default to the packaged
+    policy's failure modes."""
+    if categories is None:
+        categories = load_policy().policy.decomposer.failure_modes
+    categories = list(categories)
     patterns: dict[tuple[PatternKind, str], Pattern] = {}
     for result in results:
-        for (kind, key), rule in mine_run(result).items():
+        for (kind, key), rule in mine_run(result, categories).items():
             pattern = patterns.setdefault((kind, key), Pattern(kind, key, rule))
             pattern.run_ids.append(result.run_id)
     return sorted(patterns.values(), key=lambda p: (-p.count, p.kind, p.key))

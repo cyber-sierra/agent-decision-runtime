@@ -83,6 +83,15 @@ _GOALS = {
     "critic_objection_upheld": "The critic's objection to this claim was confirmed by a check: "
     "the claim's own checks missed it. Add or tighten a check on the claim so the policy "
     "catches this without the critic.",
+    "mode_caught": "Claims of this failure mode caught real problems that the agent then fixed. "
+    "Make the mode more reliably covered: sharpen its description in "
+    "decomposer.failure_modes, or add guidance on when to use it.",
+    "mode_absent_in_miss": "Runs failed their hidden tests while no claim covered this failure "
+    "mode. Make the decomposer consider it: sharpen its description in "
+    "decomposer.failure_modes or add guidance on which tasks need it.",
+    "mode_emerging": "The decomposer or critic keeps proposing this failure-mode label, which "
+    "the policy doesn't list. If it is a real, recurring way tasks go wrong, add it to "
+    "decomposer.failure_modes with a one-line description.",
 }
 
 SCHEMA = {
