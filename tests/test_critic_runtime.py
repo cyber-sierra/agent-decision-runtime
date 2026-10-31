@@ -49,6 +49,7 @@ class CriticSession(Session):
             decomposer_model=decomposer,
             decision_model=t2,
             critic_model=critic,
+            claims_in_background=False,
         )
         self.workdir = tmp_path
 

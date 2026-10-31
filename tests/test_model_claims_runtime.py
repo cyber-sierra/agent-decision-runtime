@@ -50,6 +50,7 @@ class ModelSession(Session):
             decision_model=t2,
             # A calibration that passes the model's score through, allowed both ways.
             calibrate=(lambda model, version, kind, p: (p, True, True)) if calibrated else None,
+            claims_in_background=False,
         )
         self.workdir = tmp_path
 

@@ -81,7 +81,7 @@ class DecomposerPolicy(_Model):
     # False: decomposer claims are advisory and never block completion.
     allow_required: bool = True
     max_tokens: int = 4000
-    timeout_s: float = 8.0
+    timeout_s: float = 30.0  # one call per task, prepared off the agent's path
     # Extra rules appended to the decomposer's instructions. Policy, not code, so the
     # learning loop can tune how claims are found (revision R6).
     guidance: str = ""

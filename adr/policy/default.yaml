@@ -128,7 +128,7 @@ decomposer:
   max_children: 8
   allow_required: true
   max_tokens: 4000
-  timeout_s: 8.0
+  timeout_s: 30.0  # one call per task, off the agent's path; output grows with failure modes
   # Extra rules for the decomposer, appended to its instructions. Empty: none yet;
   # the learning loop may propose some.
   guidance: ""

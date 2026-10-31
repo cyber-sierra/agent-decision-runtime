@@ -46,7 +46,11 @@ def _claim(
 class Session:
     def __init__(self, runtime: Runtime, model: FakeModel, workdir: Path) -> None:
         self.rt = Runtime(
-            runtime.store, runtime.artifacts, {"claude_code": "gate"}, decomposer_model=model
+            runtime.store,
+            runtime.artifacts,
+            {"claude_code": "gate"},
+            decomposer_model=model,
+            claims_in_background=False,  # these tests read the claims right after task start
         )
         self.workdir = workdir
 
