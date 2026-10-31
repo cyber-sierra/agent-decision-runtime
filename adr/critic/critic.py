@@ -180,7 +180,13 @@ class Critic:
         self.policy = policy or CriticPolicy()
 
     def review(
-        self, run_id: str, request: str, task_type: str, claims: list[Claim], workdir: Path | None
+        self,
+        run_id: str,
+        request: str,
+        task_type: str,
+        claims: list[Claim],
+        workdir: Path | None,
+        turn: int = 0,
     ) -> Review:
         listing = workdir_listing(workdir)
         prompt = "\n\n".join(
@@ -212,6 +218,7 @@ class Critic:
                 task_type,
                 self.limits,
                 source="critic",
+                turn=turn,
             )
         except Exception as exc:  # noqa: BLE001 - malformed output must never brick the run
             out.error = f"invalid output: {exc}"

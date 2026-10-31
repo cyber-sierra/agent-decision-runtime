@@ -256,11 +256,13 @@ def validate(
     task_type: str,
     limits: DecomposerPolicy,
     source: Literal["request", "critic"] = "request",
+    turn: int = 0,
 ) -> Decomposition:
     """Turn the model's output into claims, dropping anything that breaks the
     schema, the catalog or the bounds. ``source`` is who proposed them: the
-    decomposer, or the critic's missing claims (adr/critic/)."""
-    prefix = "d" if source == "request" else "c"
+    decomposer, or the critic's missing claims (adr/critic/). ``turn`` counts the
+    run's earlier requests, so a follow-up's ids (``d2/...``) can't collide."""
+    prefix = ("d" if source == "request" else "c") + (str(turn + 1) if turn else "")
     out = Decomposition()
     kept: dict[str, dict[str, Any]] = {}  # model id -> {"depth", "children", "checks", "raw"}
     order: list[str] = []
@@ -379,6 +381,7 @@ class Decomposer:
         task_type: str,
         template_claims: list[str],
         workdir: Path | None,
+        turn: int = 0,
     ) -> Decomposition:
         prompt = build_prompt(
             request, task_type, template_claims, workdir_listing(workdir), self.limits
@@ -394,7 +397,7 @@ class Decomposer:
         except ModelError as exc:
             return Decomposition(model=self.model.name, fallback_reason=str(exc))
         try:
-            out = validate(result.data, run_id, task_type, self.limits)
+            out = validate(result.data, run_id, task_type, self.limits, turn=turn)
         except Exception as exc:  # noqa: BLE001 - malformed output must never brick the run
             return Decomposition(model=result.model, fallback_reason=f"invalid output: {exc}")
         out.model, out.latency_ms, out.cost_usd = result.model, result.latency_ms, result.cost_usd

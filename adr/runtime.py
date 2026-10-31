@@ -79,6 +79,23 @@ RELEVANCE_QUESTION = (
     " only if it adds a requirement the request neither states nor implies."
 )
 
+# Asked of an earlier request's open claims when the user sends a follow-up.
+STILL_WANTED_QUESTION = (
+    "The user's requests in this session are given as evidence, oldest first. Does the"
+    " user still want this claim to hold? Yes unless a later request withdraws,"
+    " reverses or replaces what the claim asks for."
+)
+
+
+def _conversation(requests: list[str]) -> str:
+    """A run's requests as one text, for the models and checks that read it."""
+    if len(requests) == 1:
+        return requests[0]
+    return "\n\n".join(
+        f"Request {n} of {len(requests)}" + (" (latest)" if n == len(requests) else "") + f":\n{r}"
+        for n, r in enumerate(requests, 1)
+    )
+
 
 def _model_only(claim: Claim) -> bool:
     return model_only(s.kind for s in claim.check_plan)
@@ -153,6 +170,8 @@ class _Prepared:
     decomposition: Decomposition | None
     review: Review | None
     relevance: list[tuple[Claim, Decision | ModelError]]
+    # On a follow-up: whether the user still wants each earlier open claim.
+    still_wanted: list[tuple[Claim, Decision | ModelError]] = field(default_factory=list)
 
 
 # How long a stop waits for claims still being prepared. The stop's own hook allows
@@ -173,11 +192,12 @@ class _RunContext:
     # that finds nothing new adds no row.
     checked: dict[str, str] = field(default_factory=dict)
     last_user_status: str | None = None
-    request: str | None = None  # the task request, for model tiers' evidence packets
-    challenged: bool = False  # the critic challenges a run's conclusions once
-    # The decomposer, critic review and relevance check, running off the agent's path
-    # since task start; applied at the first event after they finish.
-    pending: concurrent.futures.Future[_Prepared] | None = None
+    requests: list[str] = field(default_factory=list)  # the user's, in order
+    request: str | None = None  # the requests as one text, for model tiers' evidence packets
+    challenged: bool = False  # the critic challenges a request's conclusions once
+    # The decomposer, critic review and relevance check per request, running off the
+    # agent's path; applied in order at the first event after each finishes.
+    pending: list[concurrent.futures.Future[_Prepared]] = field(default_factory=list)
 
 
 class Runtime:
@@ -322,39 +342,58 @@ class Runtime:
     # --- claims ---------------------------------------------------------
 
     def _ensure_claims(self, event: DecisionEvent, ctx: _RunContext) -> None:
-        """Create the run's required claims, once. A run first seen mid-way (the
+        """Create the run's required claims, once, and the claims for each request
+        the user sends, the first and every follow-up. A run first seen mid-way (the
         daemon started late) gets the policy's default task type."""
         task = event.task
         if task is not None and task.workdir and ctx.workdir is None:
             ctx.workdir = Path(task.workdir)
-        if ctx.task_type is not None:
+        if ctx.task_type is None:
+            if task is not None and task.task_type in self.policy.policy.required_claims:
+                ctx.task_type = task.task_type
+            elif task is not None:
+                ctx.task_type = self.policy.classify(task.request)
+            else:
+                ctx.task_type = self.policy.policy.task_types.default
+            templates = {t.template: t for t in self.policy.policy.required_claims[ctx.task_type]}
+            for claim in required_claims(self.policy, ctx.task_type, event.run_id):
+                ctx.graph.add(claim)
+                ctx.templates[claim.id] = templates[claim.id.rsplit("/", 1)[1]]
+                self.store.record_claim(claim)
+        # The same prompt again (a retry) asks for nothing new.
+        if task is None or (ctx.requests and ctx.requests[-1] == task.request):
             return
+        turn = len(ctx.requests)
+        ctx.requests.append(task.request)
+        ctx.request = _conversation(ctx.requests)
+        ctx.challenged = False  # a follow-up's work gets its own challenge
         run = self._runs[event.run_id]
-        if task is not None and task.task_type in self.policy.policy.required_claims:
-            ctx.task_type = task.task_type
-        elif task is not None:
-            ctx.task_type = self.policy.classify(task.request)
-        else:
-            ctx.task_type = self.policy.policy.task_types.default
-        templates = {t.template: t for t in self.policy.policy.required_claims[ctx.task_type]}
-        for claim in required_claims(self.policy, ctx.task_type, event.run_id):
-            ctx.graph.add(claim)
-            ctx.templates[claim.id] = templates[claim.id.rsplit("/", 1)[1]]
-            self.store.record_claim(claim)
-        ctx.request = task.request if task is not None else None
-        if task is None or not (self.decomposer or self.critic) or not run.paid_calls_allowed:
+        if not (self.decomposer or self.critic) or not run.paid_calls_allowed:
             return
+        # Earlier requests' claims stay. The models are told they exist, so they add
+        # only what the follow-up asks, and T2 asks whether open ones are still wanted.
+        recheck = [
+            c
+            for c in ctx.graph
+            if turn
+            and c.source in ("request", "critic")
+            and c.required
+            and not c.parents
+            and c.status not in ("supported", "waived")
+        ]
         job = functools.partial(
             self._prepare_claims,
             event.run_id,
-            task.request,
+            ctx.request,
             ctx.task_type,
             list(ctx.graph),
-            [t.text for t in templates.values()],
+            [c.text for c in ctx.graph if c.source == "policy" or turn],
             ctx.workdir,
+            turn,
+            recheck,
         )
         if self.claims_in_background:
-            ctx.pending = self._claim_workers.submit(job)
+            ctx.pending.append(self._claim_workers.submit(job))
         else:
             self._apply_prepared(run, ctx, job())
 
@@ -364,63 +403,67 @@ class Runtime:
         request: str,
         task_type: str,
         existing: list[Claim],
-        template_texts: list[str],
+        covered: list[str],
         workdir: Path | None,
+        turn: int = 0,
+        recheck: list[Claim] | None = None,
     ) -> _Prepared:
-        """The model calls behind a run's request claims: the decomposer, the
-        critic's review, then the relevance check on what they added. Writes
-        nothing, so it can run off the agent's path, without the run's lock; the
-        cost cap was checked when it started, and its spend is counted on apply."""
+        """The model calls behind a request's claims: the decomposer, the critic's
+        review, then the relevance check on what they added and, on a follow-up,
+        whether earlier open claims are still wanted. Writes nothing, so it can run
+        off the agent's path, without the run's lock; the cost cap was checked when
+        it started, and its spend is counted on apply."""
         decomposition = (
-            self.decomposer.decompose(run_id, request, task_type, template_texts, workdir)
+            self.decomposer.decompose(run_id, request, task_type, covered, workdir, turn)
             if self.decomposer is not None
             else None
         )
         added = list(decomposition.claims) if decomposition else []
         review = (
-            self.critic.review(run_id, request, task_type, existing + added, workdir)
+            self.critic.review(run_id, request, task_type, existing + added, workdir, turn)
             if self.critic is not None
             else None
         )
         added += review.claims if review else []
-        relevance: list[tuple[Claim, Decision | ModelError]] = []
+        prepared = _Prepared(decomposition, review, [])
         if self.decision_model is not None:
             request_item = evidence_item("request", "request", request, 8000)
-            for claim in added:
-                if claim.parents or not claim.required:
-                    continue
-                packet = Packet(claim.text, "relevance", RELEVANCE_QUESTION, [request_item])
+            asks = [(c, RELEVANCE_QUESTION, prepared.relevance) for c in added]
+            asks = [a for a in asks if not a[0].parents and a[0].required]
+            asks += [(c, STILL_WANTED_QUESTION, prepared.still_wanted) for c in recheck or []]
+            for claim, question, answers in asks:
+                packet = Packet(claim.text, "relevance", question, [request_item])
                 try:
-                    relevance.append(
+                    answers.append(
                         (claim, self.decision_model.decide(packet, self.decision_timeout_s))
                     )
                 except ModelError as exc:
-                    relevance.append((claim, exc))
-        return _Prepared(decomposition, review, relevance)
+                    answers.append((claim, exc))
+        return prepared
 
     def _apply_pending(self, run: RunState, ctx: _RunContext, wait_s: float = 0.0) -> None:
-        """Apply the run's prepared claims once they're ready, under the run's lock.
-        A stop waits up to ``wait_s`` for them; if they still aren't ready the stop
-        is judged without them, and they apply at the next event."""
-        future = ctx.pending
-        if future is None or (not future.done() and wait_s <= 0):
-            return
-        try:
-            prepared = future.result(timeout=wait_s or None)
-        except concurrent.futures.TimeoutError:
-            return
-        except Exception as exc:  # noqa: BLE001 - a failed preparation must not take the run down
-            ctx.pending = None
-            self.store.record_check(
-                run_id=run.run_id,
-                claim_id="*",
-                tier="decompose",
-                method="decomposer",
-                result=f"fallback: preparing claims failed: {_clip(str(exc), 300)}",
-            )
-            return
-        ctx.pending = None
-        self._apply_prepared(run, ctx, prepared)
+        """Apply the run's prepared claims once they're ready, in request order, under
+        the run's lock. A stop waits up to ``wait_s`` in all for them; what still
+        isn't ready then is judged without, and applies at the next event."""
+        deadline = time.monotonic() + wait_s
+        while ctx.pending:
+            future = ctx.pending[0]
+            try:
+                prepared = future.result(timeout=max(0.0, deadline - time.monotonic()))
+            except concurrent.futures.TimeoutError:
+                return
+            except Exception as exc:  # noqa: BLE001 - a failed preparation must not take the run down
+                ctx.pending.pop(0)
+                self.store.record_check(
+                    run_id=run.run_id,
+                    claim_id="*",
+                    tier="decompose",
+                    method="decomposer",
+                    result=f"fallback: preparing claims failed: {_clip(str(exc), 300)}",
+                )
+                continue
+            ctx.pending.pop(0)
+            self._apply_prepared(run, ctx, prepared)
 
     def _apply_prepared(self, run: RunState, ctx: _RunContext, prepared: _Prepared) -> None:
         if prepared.decomposition is not None:
@@ -429,6 +472,8 @@ class Runtime:
             self._record_review(run, ctx, prepared.review)
         for claim, answer in prepared.relevance:
             self._record_relevance(run, ctx, claim, answer)
+        for claim, answer in prepared.still_wanted:
+            self._record_relevance(run, ctx, claim, answer, tier="still_wanted")
 
     def _record_decomposition(self, run: RunState, ctx: _RunContext, result: Decomposition) -> None:
         """Add the decomposer's request-specific claims. A failure leaves the run with
@@ -492,17 +537,23 @@ class Runtime:
         )
 
     def _record_relevance(
-        self, run: RunState, ctx: _RunContext, claim: Claim, answer: Decision | ModelError
+        self,
+        run: RunState,
+        ctx: _RunContext,
+        claim: Claim,
+        answer: Decision | ModelError,
+        tier: str = "relevance",
     ) -> None:
-        """T2's answer to "does this claim belong to the task?" for one new claim. A
-        "no" makes the claim and its sub-claims advisory, so an invented requirement
-        can't block. Without a T2 model claims go unvetted."""
+        """T2's answer to "does this claim belong to the task?" for one new claim, or
+        to "is it still wanted?" for an earlier one after a follow-up. A "no" makes
+        the claim and its sub-claims advisory, so an invented or withdrawn
+        requirement can't block. Without a T2 model claims go unvetted."""
         assert self.decision_model is not None
         if isinstance(answer, ModelError):
             self.store.record_check(
                 run_id=run.run_id,
                 claim_id=claim.id,
-                tier="relevance",
+                tier=tier,
                 method="decision_model",
                 model=self.decision_model.name,
                 result=f"error: {_clip(str(answer), 300)}",
@@ -512,7 +563,7 @@ class Runtime:
         self.store.record_check(
             run_id=run.run_id,
             claim_id=claim.id,
-            tier="relevance",
+            tier=tier,
             method="decision_model",
             model=answer.model,
             model_version=getattr(self.decision_model, "prompt_version", None),
@@ -541,7 +592,9 @@ class Runtime:
         result = self.critic.challenge(ctx.request or "", targets)
         run.spend(result.cost_usd if result.error is None else result.cost_usd or 0.0)
         by_id = {c.id: c for c in targets}
-        for n, objection in enumerate(result.objections):
+        # Numbered after earlier requests' objections, so ids stay unique.
+        first = sum(c.id.startswith(f"{event.run_id}/o/") for c in ctx.graph)
+        for n, objection in enumerate(result.objections, first):
             target = by_id[objection.claim_id]
             do = f"The critic objected: {objection.problem} Run or show the check that settles it."
             template = ClaimTemplate(

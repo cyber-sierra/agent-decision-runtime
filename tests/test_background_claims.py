@@ -57,7 +57,7 @@ def test_task_start_doesnt_wait_and_claims_join_at_the_next_event(
     assert time.monotonic() - started < 2  # the decomposer is still waiting
     assert _request_claims(s.rt) == []
     gate.release.set()
-    s.rt._contexts["s"].pending.result(5)  # type: ignore[union-attr]
+    s.rt._contexts["s"].pending[0].result(5)
     s.bash("ls", "app", 0)  # any event applies them
     assert _request_claims(s.rt) == ["s/d/status"]
 
@@ -85,7 +85,7 @@ def test_a_stop_that_cant_wait_goes_ahead_and_the_claims_apply_later(
     assert s.stop().decision == "allow"  # judged on the templates alone
     assert _request_claims(s.rt) == []
     gate.release.set()
-    s.rt._contexts["s"].pending.result(5)  # type: ignore[union-attr]
+    s.rt._contexts["s"].pending[0].result(5)
     s.bash("ls", "app", 0)
     assert _request_claims(s.rt) == ["s/d/status"]
 
