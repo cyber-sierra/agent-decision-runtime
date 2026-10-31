@@ -17,6 +17,14 @@ class HookOutput:
     exit_code: int = 0
 
 
+@dataclass(frozen=True)
+class Turn:
+    """One message the agent wrote, read from the harness's transcript."""
+
+    message_id: str
+    text: str
+
+
 class HarnessAdapter(Protocol):
     name: str
     version: str
@@ -32,4 +40,9 @@ class HarnessAdapter(Protocol):
 
     def allow(self, checkpoint: Checkpoint) -> HookOutput:
         """The response that lets the agent carry on untouched. Used to fail open."""
+        ...
+
+    def turns(self, transcript_path: str, offset: int) -> tuple[list[Turn], int]:
+        """The agent's messages written to the transcript since ``offset``, and the
+        offset to read from next time. Harnesses without a transcript return none."""
         ...

@@ -252,6 +252,9 @@ class _RunContext:
     # The decomposer, critic review and relevance check per request, running off the
     # agent's path; applied in order at the first event after each finishes.
     pending: list[concurrent.futures.Future[_Prepared]] = field(default_factory=list)
+    # R8: how far the harness's transcript has been read, and turns recorded so far.
+    transcript_offset: int = 0
+    turns: int = 0
 
 
 class Runtime:
@@ -1051,6 +1054,36 @@ class Runtime:
         )
         return verdict, outcome.hits
 
+    def _record_turns(self, event: DecisionEvent, ctx: _RunContext) -> None:
+        """R8: record what the agent said since the last hook, read from the harness's
+        transcript, with the required claims each message asserts and their status
+        at that moment. A claim asserted while unproven shows up when it's made, not
+        only at the stop. Recorded only: a turn never changes a claim's status."""
+        if not event.transcript_path:
+            return
+        try:
+            adapter = get_adapter(event.harness)
+        except ValueError:
+            return
+        turns, ctx.transcript_offset = adapter.turns(event.transcript_path, ctx.transcript_offset)
+        required = [(c, ctx.templates[c.id]) for c in ctx.graph.required() if c.id in ctx.templates]
+        phrases = self.policy.policy.reconcile.uncertainty_phrases
+        for turn in turns:
+            ctx.turns += 1
+            matches = reconcile(turn.text, required, phrases).matches
+            asserted = [
+                {
+                    "claim": claim_id,
+                    "status": ctx.graph.get(claim_id).status,
+                    "hedged": not m.asserted_in,
+                }
+                for claim_id, m in matches.items()
+                if m.asserted_in or m.acknowledged_uncertain_in
+            ]
+            self.store.record_turn(
+                event.run_id, event.event_id, ctx.turns, turn.message_id, turn.text, asserted
+            )
+
     def _record_agent_claims(
         self, event: DecisionEvent, ctx: _RunContext, matches: dict[str, Any]
     ) -> None:
@@ -1104,6 +1137,7 @@ class Runtime:
             self._contexts[run.run_id],
             PREPARE_WAIT_S if event.checkpoint == "pre_completion" else 0.0,
         )
+        self._record_turns(event, self._contexts[run.run_id])
         # The user may have raised the level since the last event (`adr level`). A
         # lower level waits for the next run: the agent can write the config too.
         level_now = self._run_level(run.harness)

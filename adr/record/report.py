@@ -156,6 +156,27 @@ def render_report(store: RecordStore, run_id: str) -> str:
     else:
         out += ["None."]
 
+    # R8: what the agent said between hooks. Shown only when the harness gave a
+    # transcript; the claims a turn asserted carry their status at that moment.
+    turns = store.turns_for_run(run_id)
+    if turns:
+        early = [
+            (t, a)
+            for t in turns
+            for a in json.loads(t["asserted_json"])
+            if not a["hedged"] and a["status"] not in ("supported", "waived")
+        ]
+        out += ["", f"## Turns ({len(turns)})", ""]
+        out += [f"Claims asserted before they were shown: {len(early)}.", ""]
+        if early:
+            out += _table(
+                ["Turn", "Agent said", "About", "Status then"],
+                [
+                    [str(t["seq"]), _cell(t["text"]), _cell(text_of.get(a["claim"])), a["status"]]
+                    for t, a in early
+                ],
+            )
+
     out += ["", f"## Evidence ({len(evidence)})", ""]
     out += (
         _table(

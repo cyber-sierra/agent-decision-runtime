@@ -98,8 +98,9 @@ Model verdicts can block only once calibrated, so outcome-labelled runs are the 
 - `/adr:setup` adds the critic as a role, and stops saying it stays off until M4.
 - **Status (2026-10-30): built.** With no `.adr/adr.yaml`, the session-start message says ADR is running deterministic checks only and asks the user to run `/adr:setup` to choose the decomposer, critic, decision model and judge; once a config exists the plain message returns. `/adr:setup` asks its four questions in one call (the tool's limit) and the critic in a second, suggesting the judge's model, and passes `--critic-model`. Its closing note now points at `adr calibrate --runs`.
 
-### R8. Per-turn records (later)
+### R8. Per-turn records (built 2026-11-01)
 - Each Claude Code hook payload names the session's transcript. Reading the assistant's turns from it at each hook would record what the agent said at every step, so its claims ("this fixes X") are reconciled as they're made, not only at the stop. Lower priority than R1–R7.
+- *Status:* at every hook the daemon reads the transcript's new complete lines (`ClaudeCodeAdapter.turns`), records each assistant message as a turn (`turns` table, redacted), and matches it against the required claims; each turn keeps the claims it asserted and their status at that moment. `adr report` lists claims asserted before they were shown. Turns are recorded only: they never change a claim's status or block. Not yet used by the miner.
 
 ### R9. Guiding the agent to success: failure modes and diagnosis (proposed 2026-10-31)
 **Why.** ADR should do more than catch a premature "done". It breaks the task into claims, including the ways this task can go wrong; the critic catches what the claims missed; the decision models judge each claim; when one isn't met, the agent hears what must change; and a failure that recurs across runs changes the policy (Harness²). R1–R7 built most of that chain. Three links are thin or missing: claims come from what the request asks, not from how the task can fail; feedback says that a claim isn't shown but never why; and the miner can't see a failure recur across tasks once claims are task-specific.

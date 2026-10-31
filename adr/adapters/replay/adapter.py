@@ -10,7 +10,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from adr.core.adapter import HookOutput
+from adr.core.adapter import HookOutput, Turn
 from adr.core.events import (
     CHECKPOINTS,
     DEFAULT_DEADLINE_MS,
@@ -44,6 +44,9 @@ class ReplayAdapter:
 
     def render(self, verdict: Verdict, event: DecisionEvent) -> HookOutput:
         return HookOutput()
+
+    def turns(self, transcript_path: str, offset: int) -> tuple[list[Turn], int]:
+        return [], offset  # a replay carries the agent's messages in its events
 
     def allow(self, checkpoint: Checkpoint) -> HookOutput:
         return HookOutput()
