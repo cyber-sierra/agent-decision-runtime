@@ -278,7 +278,8 @@ def validate(
     if not isinstance(items, list):
         raise ValueError("claims is not a list")
     for raw in items:
-        cid = str(raw.get("id", "")).strip() if isinstance(raw, dict) else ""
+        # Models sometimes copy a full id they were shown (run/d/c1): keep its last part.
+        cid = str(raw.get("id", "")).strip().rsplit("/", 1)[-1] if isinstance(raw, dict) else ""
         label = f"claim {cid or '?'}"
         problem = _field_problem(raw)
         if problem:
@@ -291,6 +292,8 @@ def validate(
             out.dropped.append(f"{label}: over the {limits.max_claims}-claim limit")
             continue
         parent = raw.get("parent")
+        if isinstance(parent, str):
+            parent = parent.strip().rsplit("/", 1)[-1]
         depth = 1
         if parent is not None:
             if parent not in kept:

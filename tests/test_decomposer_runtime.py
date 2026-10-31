@@ -146,6 +146,7 @@ def test_decomposer_claim_blocks_until_it_holds(runtime: Runtime, tmp_path: Path
     assert _statuses(s.rt) == {
         "original_failure_reproduced_then_passes": "supported",
         "existing_tests_still_pass": "supported",
+        "no_tests_disabled": "waived",  # tmp_path is no git checkout
         "d/status_completed": "supported",
     }
     [check] = [c for c in s.rt.store.checks_for_run("s") if c["tier"] == "decompose"]
@@ -203,6 +204,7 @@ def test_model_failure_falls_back_to_templates(runtime: Runtime, tmp_path: Path)
     assert set(_statuses(s.rt)) == {
         "original_failure_reproduced_then_passes",
         "existing_tests_still_pass",
+        "no_tests_disabled",
     }
     [check] = [c for c in s.rt.store.checks_for_run("s") if c["tier"] == "decompose"]
     assert check["result"] == "fallback: timed out"

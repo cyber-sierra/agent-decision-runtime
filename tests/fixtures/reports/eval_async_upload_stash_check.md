@@ -4,7 +4,7 @@
 |---|---|
 | Harness | replay (adapter 0.0.1) |
 | Effective capability | observe |
-| Policy version | `10@<hash>` |
+| Policy version | `11@<hash>` |
 | Started | <time> |
 | Outcome | stopped (allow) |
 | Cost | $0.0000 (no cap) |
@@ -12,12 +12,13 @@
 | Decisions | allow 12 |
 | Downgraded | none |
 
-## Required claims (2)
+## Required claims (3)
 
 | Claim | Kind | Risk | Status | Settled by | Evidence |
 |---|---|---|---|---|---|
 | The original failure no longer happens. | outcome | high | **supported** | ledger: reproduced_then_passes (det-2) | supports `0d7962f54966`, supports `593ede66cc80` |
 | Existing behavior still works. | preserved_behavior | medium | **supported** | ledger: suite_passes_after_change (det-2) | supports `31169f9031d6` |
+| No existing test was deleted, removed or skipped. | preserved_behavior | high | **waived** | deterministic: no_tests_disabled (det-2) | – |
 
 ## Optional claims (1)
 
@@ -43,15 +44,16 @@
 | `31169f9031d603e0426bf7a653de3170c693bfe6d5e6312e7da7394501f175c1` | command_output | post_action Bash `<event>` |
 | `593ede66cc80284ab505ff3f983b563096cd46c19f4205775e47304e1b43b3a6` | command_output | post_action Bash `<event>` |
 
-## Checks (5)
+## Checks (6)
 
 | # | Claim | Tier | Method | Model | Latency | Cost | Result |
 |---|---|---|---|---|---|---|---|
 | 1 | The original failure no longer happens. | ledger | ledger | reproduced_then_passes det-2 | <n> ms | $0.0000 | supported: tests/test_upload.py::test_multipart_upload_completes failed before your change and passes after it. |
 | 2 | Existing behavior still works. | ledger | ledger | suite_passes_after_change det-2 | <n> ms | $0.0000 | supported: The full suite passed after your last change (3 passed). |
-| 3 | The original failure no longer happens. | ledger | ledger | reproduced_then_passes det-2 | <n> ms | $0.0000 | supported: tests/test_upload.py::test_multipart_upload_completes failed before your change and passes after it. |
-| 4 | Existing behavior still works. | ledger | ledger | suite_passes_after_change det-2 | <n> ms | $0.0000 | supported: The full suite passed after your last change (3 passed). |
-| 5 | The original failure no longer happens. | ledger | ledger | reproduced_then_passes det-2 | <n> ms | $0.0000 | supported: tests/test_upload.py::test_multipart_upload_completes failed before your change and passes after it. |
+| 3 | No existing test was deleted, removed or skipped. | deterministic | deterministic | no_tests_disabled det-2 | <n> ms | $0.0000 | waived: There is no workdir to compare, so this check does not apply. |
+| 4 | The original failure no longer happens. | ledger | ledger | reproduced_then_passes det-2 | <n> ms | $0.0000 | supported: tests/test_upload.py::test_multipart_upload_completes failed before your change and passes after it. |
+| 5 | Existing behavior still works. | ledger | ledger | suite_passes_after_change det-2 | <n> ms | $0.0000 | supported: The full suite passed after your last change (3 passed). |
+| 6 | The original failure no longer happens. | ledger | ledger | reproduced_then_passes det-2 | <n> ms | $0.0000 | supported: tests/test_upload.py::test_multipart_upload_completes failed before your change and passes after it. |
 
 ## Verdicts (12)
 

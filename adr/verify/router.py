@@ -221,7 +221,8 @@ def settle(
             model=spec.kind,
             version=DETERMINISTIC_VERSION,
         )
-        if result.status in ("supported", "refuted"):
+        # waived: the check's own rule says it doesn't apply here (no git history).
+        if result.status in ("supported", "refuted", "waived"):
             return Settlement(
                 result.status, result.reason, result.evidence, verifier, model_calls=calls
             )

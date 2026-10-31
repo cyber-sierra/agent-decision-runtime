@@ -99,6 +99,17 @@ def _conversation(requests: list[str]) -> str:
     )
 
 
+def _ancestors(graph: ClaimGraph, claim: Claim) -> set[str]:
+    found: set[str] = set()
+    todo = list(claim.parents)
+    while todo:
+        pid = todo.pop()
+        if pid not in found:
+            found.add(pid)
+            todo += graph.get(pid).parents
+    return found
+
+
 def _orders(claim: Claim, action: str) -> bool:
     """Whether a step-order claim is about running ``action`` as its later step."""
     return any(
@@ -372,7 +383,7 @@ class Runtime:
         daemon started late) gets the policy's default task type."""
         task = event.task
         if task is not None and task.workdir and ctx.workdir is None:
-            ctx.workdir = Path(task.workdir)
+            ctx.workdir = ctx.ledger.workdir = Path(task.workdir)
         if ctx.task_type is None:
             if task is not None and task.task_type in self.policy.policy.required_claims:
                 ctx.task_type = task.task_type
@@ -882,9 +893,11 @@ class Runtime:
         self._ensure_claims(event, ctx)
         everything = [c for c in ctx.graph.required() if c.id in ctx.templates]
         held = _before_step(everything, action_text(event.action) if event.action else "")
-        # Earlier steps' file checks are cheap and decide whether this step may start.
-        scoped = {c.id for c in held} if len(held) < len(everything) else set()
-        settlements = self._settle_all(event, ctx, ledger_only=True, also_adr=scoped)
+        # ADR's own checks of the held claims (a file read, a git diff) are cheap, and
+        # a claim only they settle could never clear before an action otherwise.
+        held_ids = {c.id for c in held}
+        leaves = {c.id for c in ctx.graph.leaves() if held_ids & {c.id, *_ancestors(ctx.graph, c)}}
+        settlements = self._settle_all(event, ctx, ledger_only=True, also_adr=leaves)
         ids = {c.id for c in held}
         required = [c for c in ctx.graph.required() if c.id in ids]
         # Models don't run here, so a claim only a model can settle can't clear before

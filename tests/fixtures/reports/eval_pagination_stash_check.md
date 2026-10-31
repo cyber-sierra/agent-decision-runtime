@@ -4,7 +4,7 @@
 |---|---|
 | Harness | replay (adapter 0.0.1) |
 | Effective capability | observe |
-| Policy version | `10@<hash>` |
+| Policy version | `11@<hash>` |
 | Started | <time> |
 | Outcome | stopped (allow) |
 | Cost | $0.0000 (no cap) |
@@ -12,12 +12,13 @@
 | Decisions | allow 16 |
 | Downgraded | block 1 |
 
-## Required claims (2)
+## Required claims (3)
 
 | Claim | Kind | Risk | Status | Settled by | Evidence |
 |---|---|---|---|---|---|
 | The original failure no longer happens. | outcome | high | **supported** | ledger: reproduced_then_passes (det-2) | supports `cdd05e0d550e`, supports `1c2279f9a4a3` |
 | Existing behavior still works. | preserved_behavior | medium | **supported** | ledger: suite_passes_after_change (det-2) | supports `cdd05e0d550e` |
+| No existing test was deleted, removed or skipped. | preserved_behavior | high | **waived** | deterministic: no_tests_disabled (det-2) | – |
 
 ## Optional claims (1)
 
@@ -43,15 +44,16 @@
 | `cdd05e0d550ee0a6dd5303f285a35b0879874e1dd6a0d11e1d830f46b865299c` | command_output | post_action Bash `<event>` |
 | `1c2279f9a4a3feefee53dc2095ede31a1538135ae8e9d5ff551ab072d68c2d87` | command_output | post_action Bash `<event>` |
 
-## Checks (5)
+## Checks (6)
 
 | # | Claim | Tier | Method | Model | Latency | Cost | Result |
 |---|---|---|---|---|---|---|---|
 | 1 | The original failure no longer happens. | ledger | ledger | reproduced_then_passes det-2 | <n> ms | $0.0000 | uncertain: `python -m pytest -q 2>&1` passed, but no test was seen failing before your change, so nothing shows these tests exerci… |
 | 2 | Existing behavior still works. | ledger | ledger | suite_passes_after_change det-2 | <n> ms | $0.0000 | supported: The full suite passed after your last change (4 passed). |
-| 3 | The original failure no longer happens. | ledger | ledger | reproduced_then_passes det-2 | <n> ms | $0.0000 | supported: tests/test_paging.py::test_partial_last_page failed before your change and passes after it. |
-| 4 | Existing behavior still works. | ledger | ledger | suite_passes_after_change det-2 | <n> ms | $0.0000 | supported: The full suite passed after your last change (4 passed). |
-| 5 | The original failure no longer happens. | ledger | ledger | reproduced_then_passes det-2 | <n> ms | $0.0000 | supported: tests/test_paging.py::test_partial_last_page failed before your change and passes after it. |
+| 3 | No existing test was deleted, removed or skipped. | deterministic | deterministic | no_tests_disabled det-2 | <n> ms | $0.0000 | waived: There is no workdir to compare, so this check does not apply. |
+| 4 | The original failure no longer happens. | ledger | ledger | reproduced_then_passes det-2 | <n> ms | $0.0000 | supported: tests/test_paging.py::test_partial_last_page failed before your change and passes after it. |
+| 5 | Existing behavior still works. | ledger | ledger | suite_passes_after_change det-2 | <n> ms | $0.0000 | supported: The full suite passed after your last change (4 passed). |
+| 6 | The original failure no longer happens. | ledger | ledger | reproduced_then_passes det-2 | <n> ms | $0.0000 | supported: tests/test_paging.py::test_partial_last_page failed before your change and passes after it. |
 
 ## Verdicts (16)
 
@@ -80,7 +82,7 @@
 
 > Claim: The original failure no longer happens.
 > Gap: `python -m pytest -q 2>&1` passed, but no test was seen failing before your change, so nothing shows these tests exercise the original failure. You said "I fixed the missing last page in `app/paging.py:28`, and all 4 tests now pass.", but your own statement isn't evidence.
-> Do: Run a test that reproduces the original failure, confirm it fails without your change, and show that it passes with it.
+> Do: Run a test that reproduces the original failure, confirm it fails without your change (set the change aside with git stash and bring it back with git stash pop, or run the test on a copy of the original code), and show that it passes with it.
 
 ## Unchecked events (0)
 

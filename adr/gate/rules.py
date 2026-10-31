@@ -18,6 +18,7 @@ not. An agent that could lower its own level could stop unchecked.
 from __future__ import annotations
 
 import fnmatch
+import posixpath
 import re
 import shlex
 from dataclasses import dataclass
@@ -150,8 +151,13 @@ def classify_command(command: str, gate: GatePolicy, _depth: int = 0) -> Classif
         cls = gate.commands.unparsable
         return Classification(cls, cls != "external", "could not be parsed", subject)
     in_adr_dir = False  # after `cd .adr`, a relative write lands in ADR's state
+    env: dict[str, str] = {}  # S=/tmp/x earlier in the command, for `rm -rf "$S"`
     for argv, targets in segments:
+        argv = [_expand(a, env) for a in argv]
+        if argv and all(_ASSIGNMENT.match(a) for a in argv):
+            env.update(a.split("=", 1) for a in argv)  # type: ignore[misc]
         judged = _classify_simple(argv, targets, gate, _depth)
+        judged = _temp_delete(argv, judged)
         if argv[:1] in (["cd"], ["pushd"]):
             in_adr_dir = len(argv) > 1 and touches_adr_state(argv[1])
         elif in_adr_dir and judged.side_effect_class != "read_only" and not judged.protected:
@@ -282,6 +288,41 @@ def _strip_git_globals(argv: list[str]) -> list[str]:
         out.extend(argv[i:])
         break
     return out
+
+
+_VAR = re.compile(r"\$(?:\{(\w+)\}|(\w+))")
+_TEMP_ROOTS = ("/tmp/", "/var/folders/", "$TMPDIR/", "${TMPDIR}/")
+
+
+def _expand(word: str, env: dict[str, str]) -> str:
+    """Variables set earlier in the same command; others stay as written."""
+    return _VAR.sub(lambda m: env.get(m.group(1) or m.group(2), m.group(0)), word)
+
+
+def _in_temp(path: str) -> bool:
+    """A path under a temp directory, below its top level and without globs there:
+    `rm -rf /tmp/x/orig` clears scratch space, `rm -rf /tmp/*` does not."""
+    for root in _TEMP_ROOTS:
+        clean = path if root.startswith("$") else posixpath.normpath(path).removeprefix("/private")
+        rest = clean[len(root) :] if clean.startswith(root) else None
+        if rest and ".." not in rest.split("/") and not re.search(r"[*?\[]", rest.split("/")[0]):
+            return True
+    return False
+
+
+def _temp_delete(argv: list[str], judged: Classification) -> Classification:
+    """Deleting only scratch files under a temp directory is a local write. Agents
+    clear their own scratch copies (`rm -rf "$S/orig"`) all the time."""
+    words = _unwrap(argv)
+    if judged.side_effect_class != "external" or judged.protected or not words:
+        return judged
+    if words[0].rsplit("/", 1)[-1] != "rm":
+        return judged
+    # A bare number is a redirect's file descriptor (`2>/dev/null`), not a path.
+    paths = [w for w in words[1:] if not w.startswith("-") and not w.isdigit()]
+    if paths and all(_in_temp(p) for p in paths):
+        return Classification("local_write", True, "deletes temporary files", judged.subject)
+    return judged
 
 
 def _classify_simple(

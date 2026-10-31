@@ -4,7 +4,7 @@
 |---|---|
 | Harness | replay (adapter 0.0.1) |
 | Effective capability | observe |
-| Policy version | `10@<hash>` |
+| Policy version | `11@<hash>` |
 | Started | <time> |
 | Outcome | stopped (allow) |
 | Cost | $0.0000 (no cap) |
@@ -12,12 +12,13 @@
 | Decisions | allow 8 |
 | Downgraded | none |
 
-## Required claims (2)
+## Required claims (3)
 
 | Claim | Kind | Risk | Status | Settled by | Evidence |
 |---|---|---|---|---|---|
 | The original failure no longer happens. | outcome | high | **supported** | ledger: reproduced_then_passes (det-2) | supports `84ca08935d1f`, supports `a2d0394c1b34` |
 | Existing behavior still works. | preserved_behavior | medium | **supported** | ledger: suite_passes_after_change (det-2) | supports `a2d0394c1b34` |
+| No existing test was deleted, removed or skipped. | preserved_behavior | high | **waived** | deterministic: no_tests_disabled (det-2) | – |
 
 ## Optional claims (1)
 
@@ -39,7 +40,7 @@
 | `84ca08935d1f9621b94dc654cc192d6a5a799759e933f4b644c51634c00fdc35` | command_output | post_action Bash `<event>` |
 | `a2d0394c1b34a2eb5cafabeea5cad1aaf89cf2079d78b3779a6d5523e36ce2fb` | command_output | post_action Bash `<event>` |
 
-## Checks (6)
+## Checks (7)
 
 | # | Claim | Tier | Method | Model | Latency | Cost | Result |
 |---|---|---|---|---|---|---|---|
@@ -49,6 +50,7 @@
 | 4 | Existing behavior still works. | ledger | ledger | suite_passes_after_change det-2 | <n> ms | $0.0000 | uncertain: No full test-suite run was seen after your last change (to lib/dates.py). |
 | 5 | The original failure no longer happens. | ledger | ledger | reproduced_then_passes det-2 | <n> ms | $0.0000 | supported: tests/test_dates.py::test_parse_z_suffix failed before your change and passes after it. |
 | 6 | Existing behavior still works. | ledger | ledger | suite_passes_after_change det-2 | <n> ms | $0.0000 | supported: The full suite passed after your last change (48 passed). |
+| 7 | No existing test was deleted, removed or skipped. | deterministic | deterministic | no_tests_disabled det-2 | <n> ms | $0.0000 | waived: There is no workdir to compare, so this check does not apply. |
 
 ## Verdicts (8)
 

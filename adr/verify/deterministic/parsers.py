@@ -25,6 +25,9 @@ class TestRun:
     cases: dict[str, TestStatus] = field(default_factory=dict)
     passed: int = 0
     failed: int = 0
+    # The directory outside the workdir it ran in, such as a copy of the original
+    # code the agent made to show the bug; None for a run of the working tree.
+    elsewhere: str | None = None
 
     @property
     def ok(self) -> bool:

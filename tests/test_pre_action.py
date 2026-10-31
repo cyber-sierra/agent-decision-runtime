@@ -146,7 +146,7 @@ def test_a_verified_push_is_allowed(runtime: Runtime) -> None:
     s.prove()
     assert s.pre("Bash", command="git push origin main").decision == "allow"
     [check] = [c for c in s.rt.store.checks_for_run("s1") if c["tier"] == "gate"]
-    assert check["result"].endswith("2 of 2 required claims supported")
+    assert check["result"].endswith("3 of 3 required claims supported")
 
 
 def test_a_repeat_push_with_no_new_evidence_is_let_through(runtime: Runtime) -> None:

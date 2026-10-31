@@ -115,7 +115,8 @@ def test_without_t2_new_claims_are_unvetted_and_block(runtime: Runtime, tmp_path
 def test_the_critic_review_adds_missing_claims_and_notes_issues(
     runtime: Runtime, tmp_path: Path
 ) -> None:
-    missing = _claim("marks", [STATUS], text="Completed uploads get a status.")
+    marked = ("file_contains", {"path": "app/upload.py", "pattern": "status"})
+    missing = _claim("marks", [marked], text="Completed uploads get a status.")
     critic = FakeModel(
         _review(
             [missing, {"id": "bad"}],
@@ -284,7 +285,11 @@ def test_the_relevance_question_keeps_proof_and_preservation_claims(
 
 def test_the_critic_sees_and_adds_failure_modes(runtime: Runtime, tmp_path: Path) -> None:
     edge = {
-        **_claim("edge", [STATUS], text="An empty upload still finishes."),
+        **_claim(
+            "edge",
+            [("file_exists", {"path": "app/upload.py"})],
+            text="An empty upload still finishes.",
+        ),
         "failure_mode": "boundary",
     }
     critic = FakeModel(_review([edge]))

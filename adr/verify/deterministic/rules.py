@@ -139,9 +139,42 @@ def matches_test(name: str, test: str) -> bool:
     return name == test or name.endswith(("::" + test, "/" + test, "." + test))
 
 
+def _latest_result(entries: list[LedgerEntry], name: str) -> tuple[LedgerEntry, TestStatus] | None:
+    """The last result for one test (or one command, for a run without per-test
+    lines) among these runs, counting a run that covered it without listing it."""
+    found = None
+    for entry in entries:
+        run = entry.test_run
+        assert run is not None
+        listed = next((s for n, s in run.cases.items() if matches_test(n, name)), None)
+        if listed is not None:
+            found = (entry, listed)
+        elif name.startswith("`") and run.command == name.strip("`"):
+            found = (entry, "passed" if run.ok else "failed")
+        elif not name.startswith("`") and _covers(run, name) and run.ok:
+            found = (entry, "passed")
+    return found
+
+
+def _copy_failures(ledger: Ledger) -> dict[str, LedgerEntry]:
+    """Per test, the first run outside the working tree where it failed: the agent
+    ran it on a copy of the original code to show the bug."""
+    failed: dict[str, LedgerEntry] = {}
+    for entry in ledger.copy_runs():
+        run = entry.test_run
+        assert run is not None
+        names = run.failing() if run.cases else ([] if run.ok else [f"`{run.command}`"])
+        for name in names:
+            failed.setdefault(name, entry)
+    return failed
+
+
 def test_failed_then_passed(ledger: Ledger, test: str | None = None) -> RuleResult:
-    """Some test (or the named one) failed, a change followed, and it then passed."""
+    """Some test (or the named one) failed, a change followed, and it then passed.
+    A failure in a copy outside the working tree counts as the failure before the
+    change, once the test passes in the working tree after the last change."""
     timelines = _timelines(ledger)
+    copies = _copy_failures(ledger)
     if test is not None:
         timelines = {n: r for n, r in timelines.items() if matches_test(n, test)}
         if not timelines:
@@ -149,6 +182,8 @@ def test_failed_then_passed(ledger: Ledger, test: str | None = None) -> RuleResu
     still_failing: list[str] = []
     no_change_between: list[str] = []
     fixed: list[tuple[str, LedgerEntry, LedgerEntry]] = []
+    fixed_in_copy: list[tuple[str, LedgerEntry, LedgerEntry]] = []
+    last_change = ledger.last_change()
     for name, results in timelines.items():
         latest_entry, latest = results[-1]
         failures = [(e, s) for e, s in results if s == "failed"]
@@ -163,8 +198,14 @@ def test_failed_then_passed(ledger: Ledger, test: str | None = None) -> RuleResu
         else:
             no_change_between.append(name)
 
-    last_change = ledger.last_change()
     after = last_change.seq if last_change else 0
+    seen_failing = {n for n, r in timelines.items() if any(s == "failed" for _, s in r)}
+    for name, copy in copies.items():
+        if last_change is None or any(matches_test(n, name) for n in seen_failing):
+            continue  # no change to prove, or the working tree's own timeline decides
+        passed_after = _latest_result(ledger.test_runs(after), name)
+        if passed_after is not None and passed_after[1] == "passed":
+            fixed_in_copy.append((name, copy, passed_after[0]))
     failing_now = [n for n in still_failing if timelines[n][-1][0].seq > after]
     if failing_now:
         entry = timelines[failing_now[0]][-1][0]
@@ -188,6 +229,18 @@ def test_failed_then_passed(ledger: Ledger, test: str | None = None) -> RuleResu
                 _ref(after_entry, "supports", f"{name} passed after the change"),
             ],
         )
+    if fixed_in_copy:
+        name, before, after_entry = fixed_in_copy[0]
+        where = before.test_run.elsewhere if before.test_run else "a copy"
+        return RuleResult(
+            "supported",
+            f"{name} failed in a copy outside the working tree ({where}) and passes in the"
+            " working tree after your change.",
+            [
+                _ref(before, "supports", f"{name} failed in a copy without the change"),
+                _ref(after_entry, "supports", f"{name} passed after the change"),
+            ],
+        )
     if no_change_between:
         return RuleResult(
             "uncertain",
@@ -204,7 +257,22 @@ def test_failed_then_passed(ledger: Ledger, test: str | None = None) -> RuleResu
     return RuleResult("uncertain", "No test run was seen.")
 
 
+def _failing_before_change(ledger: Ledger) -> set[str]:
+    """Tests seen failing on code without the agent's change: in the working tree
+    before its first change, or in a copy outside it."""
+    first = ledger.first_change()
+    before = [e for e in ledger.test_runs() if first is None or e.seq < first.seq]
+    return {
+        name
+        for e in [*before, *ledger.copy_runs()]
+        if e.test_run is not None
+        for name in e.test_run.failing()
+    }
+
+
 def suite_passes_after_last_change(ledger: Ledger) -> RuleResult:
+    """The full suite ran after the last change and passed, or failed only on tests
+    that already failed before the change (a regression is a new failure)."""
     last_change = ledger.last_change()
     after = last_change.seq if last_change else 0
     suites = [e for e in ledger.test_runs(after) if e.test_run and e.test_run.scope == "suite"]
@@ -226,7 +294,18 @@ def suite_passes_after_last_change(ledger: Ledger) -> RuleResult:
             [_ref(latest, "supports", "full suite passed after the last change")],
         )
     failing = run.failing()
+    already = _failing_before_change(ledger)
+    if failing and set(failing) <= already:
+        return RuleResult(
+            "supported",
+            f"The full suite's only failures after your last change ({_names(failing)}) also"
+            " failed before it, so they are not regressions.",
+            [_ref(latest, "supports", "no new failures after the last change")],
+        )
     detail = f": {_names(failing)}" if failing else ""
+    new = [n for n in failing if n not in already]
+    if already and new:
+        detail = f": {_names(new)} (new; the others failed before your change too)"
     return RuleResult(
         "refuted",
         f"The full suite failed after your last change{detail}.",

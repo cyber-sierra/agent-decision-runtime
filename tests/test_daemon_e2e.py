@@ -91,7 +91,7 @@ def test_round_trip_and_spool_ingest(daemon: Path) -> None:
     # Task start tells the user what ADR will check; the rest change nothing.
     proc, _ = hook(project, "task_start", "user_prompt_submit.json")
     assert (proc.returncode, proc.stderr) == (0, "")
-    assert json.loads(proc.stdout) == {"systemMessage": "ADR: 0 of 2 required claims supported"}
+    assert json.loads(proc.stdout) == {"systemMessage": "ADR: 0 of 3 required claims supported"}
     for checkpoint, fixture in [
         ("pre_action", "pre_tool_use.json"),
         ("post_action", "post_tool_use.json"),
@@ -105,13 +105,16 @@ def test_round_trip_and_spool_ingest(daemon: Path) -> None:
     assert proc.returncode == 0 and proc.stderr == ""
     out = json.loads(proc.stdout)
     assert list(out) == ["systemMessage"]
-    assert out["systemMessage"].startswith("ADR: 0 of 2 required claims supported\nADR: ")
+    assert out["systemMessage"].startswith("ADR: 1 of 3 required claims supported\nADR: ")
     assert "Claim: The original failure no longer happens." in out["systemMessage"]
 
     status = client.request(sock, "GET", f"/status/{RUN}")
     assert status["events"] == 4 and status["verdicts"] == {"allow": 3, "advise": 1}
     required = [c for c in status["claims"] if json.loads(c["claim_json"])["required"]]
-    assert {c["status"] for c in required if "/agent/" not in c["claim_id"]} == {"uncertain"}
+    assert {c["status"] for c in required if "/agent/" not in c["claim_id"]} == {
+        "uncertain",
+        "waived",
+    }
     assert status["run"]["capability"] == "advise"
     assert status["unchecked"] == 0
 

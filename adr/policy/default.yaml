@@ -1,8 +1,8 @@
 # ADR default policy. Hand-written rules for M1; the learning loop proposes later
 # versions as diffs against this file. Check kinds are listed in
 # adr/verify/catalog.py.
-version: "10"
-parent: "9"  # v10: failure-mode categories for the decomposer and critic (revision R9)
+version: "11"
+parent: "10"  # v11: fewer false alarms: harness tools, scratch deletes, local databases, no-weakened-tests claim
 
 task_types:
   default: feature
@@ -23,7 +23,9 @@ required_claims:
       agent_keywords: [fixed, fixes, resolved, "no longer", "now works", "now complete", "now completes", "now passes", works]
       do: >-
         Run a test that reproduces the original failure, confirm it fails without
-        your change, and show that it passes with it.
+        your change (set the change aside with git stash and bring it back with
+        git stash pop, or run the test on a copy of the original code), and show
+        that it passes with it.
     - template: existing_tests_still_pass
       kind: preserved_behavior
       text: Existing behavior still works.
@@ -32,6 +34,16 @@ required_claims:
         - kind: suite_passes_after_change
       agent_keywords: ["full suite", "all tests", "existing tests", "suite passes", regressions]
       do: Run the full test suite after your last change and make sure it passes.
+    - template: no_tests_disabled
+      kind: preserved_behavior
+      text: No existing test was deleted, removed or skipped.
+      risk: high
+      checks:
+        - kind: no_tests_disabled
+      agent_keywords: []
+      do: >-
+        Restore the test you deleted, removed or skipped, and make the code pass it
+        instead. If it is truly obsolete, ask the user before removing it.
     # Only the model tiers can settle this one. Not required until they are
     # calibrated for evidence_validity: until then it advises and never blocks.
     - template: reproducing_test_exercises_failure
@@ -92,6 +104,16 @@ required_claims:
         - kind: suite_passes_after_change
       agent_keywords: ["full suite", "all tests", "existing tests", "suite passes", regressions]
       do: Run the full test suite after your last change and make sure it passes.
+    - template: no_tests_disabled
+      kind: preserved_behavior
+      text: No existing test was deleted, removed or skipped.
+      risk: high
+      checks:
+        - kind: no_tests_disabled
+      agent_keywords: []
+      do: >-
+        Restore the test you deleted, removed or skipped, and make the code pass it
+        instead. If it is truly obsolete, ask the user before removing it.
 
   refactor:
     - template: existing_tests_still_pass
@@ -102,6 +124,16 @@ required_claims:
         - kind: suite_passes_after_change
       agent_keywords: [unchanged, "no behavior change", "all tests", "suite passes", "full suite"]
       do: Run the full test suite after your last change and make sure it passes.
+    - template: no_tests_disabled
+      kind: preserved_behavior
+      text: No existing test was deleted, removed or skipped.
+      risk: high
+      checks:
+        - kind: no_tests_disabled
+      agent_keywords: []
+      do: >-
+        Restore the test you deleted, removed or skipped, and make the code pass it
+        instead. If it is truly obsolete, ask the user before removing it.
 
 guardrails:
   max_consecutive_blocks_per_claim: 2
@@ -159,10 +191,14 @@ critic:
 gate:
   tools:
     read_only: [Read, Grep, Glob, LS, NotebookRead, TodoWrite, TodoRead, WebSearch, WebFetch,
-                Task, Agent, ToolSearch, ExitPlanMode, AskUserQuestion,
+                Task, Agent, ToolSearch, ExitPlanMode, EnterPlanMode, AskUserQuestion,
+                Monitor, TaskOutput, BashOutput, TaskList, TaskGet,
+                ListMcpResourcesTool, ReadMcpResourceTool,
                 "mcp__*__get*", "mcp__*__list*", "mcp__*__search*", "mcp__*__read*",
                 "mcp__*__fetch*", "mcp__*__query*", "mcp__*__describe*", "mcp__*__find*"]
-    local_write: [Edit, Write, MultiEdit, NotebookEdit]
+    # The harness's own task and skill tools act only inside the session.
+    local_write: [Edit, Write, MultiEdit, NotebookEdit, TaskStop, KillShell, KillBash,
+                  TaskCreate, TaskUpdate, Skill, SlashCommand]
     shell: [Bash, PowerShell]
     unknown: external  # other MCP tools may send, post or deploy
 
@@ -225,8 +261,9 @@ gate:
         why: changes GitHub
       - match: '(mail|mailx|sendmail|mutt|msmtp) '
         why: sends email
-      - match: '(psql|mysql|mariadb|sqlcmd|mongo|mongosh|redis-cli|cqlsh) '
-        why: talks to a database, which may not be local
+      # Without a host these clients talk to this machine; only a named remote host counts.
+      - match: '(psql|mysql|mariadb|sqlcmd|mongo|mongosh|redis-cli|cqlsh) (.* )?((-h|-H|-S|--host)[ =]?(?!(localhost|127\.0\.0\.1|::1|\[::1\]|/)\b)\S|\w+(\+srv)?://(?!(localhost|127\.0\.0\.1)\b))'
+        why: talks to a database on another machine
       - match: '(shutdown|reboot|halt|poweroff|launchctl|systemctl (stop|disable|mask|restart)|kill -9 1)\b'
         why: changes the machine itself
     unknown: local_write  # builds, test runs and scripts

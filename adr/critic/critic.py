@@ -17,6 +17,7 @@ Everything it returns is data; the request and claims it reads are data too.
 
 from __future__ import annotations
 
+import json
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -139,6 +140,23 @@ def _listed(claims: list[Claim]) -> str:
     )
 
 
+def _checks_of(claim: Claim) -> frozenset[str]:
+    return frozenset(f"{c.kind} {json.dumps(c.params, sort_keys=True)}" for c in claim.check_plan)
+
+
+def _drop_repeats(review: Review, existing: list[Claim]) -> None:
+    """Drop a missing claim checked exactly as an existing one already is: it adds a
+    second record of the same check, not coverage. Only leaves with no sub-claims."""
+    seen = {_checks_of(c): c.id for c in existing if c.check_plan}
+    parents = {p for c in review.claims for p in c.parents}
+    for claim in list(review.claims):
+        same = seen.get(_checks_of(claim)) if claim.check_plan else None
+        if same and claim.id not in parents:
+            review.claims.remove(claim)
+            del review.templates[claim.id]
+            review.dropped.append(f"claim {claim.id}: checked exactly as {same}")
+
+
 @dataclass
 class Review:
     claims: list[Claim] = field(default_factory=list)
@@ -224,6 +242,7 @@ class Critic:
             out.error = f"invalid output: {exc}"
             return out
         out.claims, out.templates, out.dropped = found.claims, found.templates, found.dropped
+        _drop_repeats(out, claims)
         refs = _resolver(claims)
         for raw in result.data.get("issues") or []:
             if isinstance(raw, dict) and str(raw.get("problem", "")).strip():

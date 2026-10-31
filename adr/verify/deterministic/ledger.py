@@ -6,8 +6,10 @@ output, so any conclusion drawn from it can be checked later.
 
 from __future__ import annotations
 
+import posixpath
 import re
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Literal
 
 from adr.core.events import Action, DecisionEvent
@@ -102,24 +104,109 @@ def _write_kind(seg: list[str]) -> Write | None:
     return None
 
 
-def _shell_steps(command: str, text: str, exit_code: int | None) -> list[Step]:
+_ASSIGN = re.compile(r"([A-Za-z_]\w*)=(.*)", re.S)
+_VAR = re.compile(r"\$(?:\{(\w+)\}|(\w+))")
+
+
+def _expand(word: str, env: dict[str, str]) -> str:
+    """Shell variables set earlier in the same call; others stay as written."""
+    return _VAR.sub(lambda m: env.get(m.group(1) or m.group(2), m.group(0)), word)
+
+
+def _norm(path: str) -> str:
+    # macOS: /tmp and /var are /private/tmp and /private/var.
+    return posixpath.normpath(path).removeprefix("/private")
+
+
+def _outside(path: str, workdir: Path) -> bool:
+    """Whether a path is clearly outside the workdir: absolute (up to any variable
+    still unresolved) and not under it. Relative and unresolved paths stay inside."""
+    known = path.split("$", 1)[0]
+    if not known.startswith("/"):
+        return False
+    root = _norm(str(workdir))
+    here = _norm(known)
+    return here != root and not here.startswith(root.rstrip("/") + "/")
+
+
+def _write_targets(words: list[str]) -> list[str]:
+    """What a writing command writes to: a redirect's file, cp/mv's destination,
+    or every other argument (rm, touch, tee)."""
+    for i, word in enumerate(words):
+        m = _REDIRECT.match(word)
+        if m:
+            return [m.group(1) or (words[i + 1] if i + 1 < len(words) else "")]
+    args = [w for w in words[1:] if not w.startswith("-")]
+    if words and words[0].rsplit("/", 1)[-1] in ("cp", "mv"):
+        return args[-1:]
+    return args
+
+
+def _where(segs: list[list[str]], workdir: Path | None) -> list[tuple[str | None, bool]]:
+    """Per segment: the directory outside the workdir it runs in (None: the
+    workdir), and whether it writes only outside the workdir. Agents copy the
+    original code to a scratch folder and run the tests there to show the bug;
+    those runs and writes are not of the working tree. A call starts in the
+    workdir; `cd` and variables set earlier in the call are followed, and a
+    `( ... )` subshell's cd ends with it."""
+    if workdir is None:
+        return [(None, False)] * len(segs)
+    env: dict[str, str] = {}
+    here: str | None = None
+    saved: list[str | None] = []
+    out: list[tuple[str | None, bool]] = []
+    for seg in segs:
+        words = list(seg)
+        if words and words[0].startswith("("):
+            saved.append(here)
+            words = [words[0][1:], *words[1:]] if words[0] != "(" else words[1:]
+        words = [_expand(w, env) for w in words]
+        if words and all(_ASSIGN.fullmatch(w) for w in words):
+            for w in words:
+                name, value = _ASSIGN.fullmatch(w).groups()  # type: ignore[union-attr]
+                env[name] = value
+        elif words[:1] in (["cd"], ["pushd"]) and len(words) > 1:
+            target = words[1]
+            if target.startswith("/"):
+                here = target if _outside(target, workdir) else None
+            elif here is not None and "$" not in target:
+                here = posixpath.join(here, target)
+        cmd = command_words(words)
+        targets = _write_targets(cmd) if cmd else []
+        away = bool(targets) and all(
+            _outside(t if t.startswith("/") or here is None else posixpath.join(here, t), workdir)
+            for t in targets
+        )
+        out.append((here, here is not None or away))
+        if seg and seg[-1].endswith(")") and saved:
+            here = saved.pop()
+    return out
+
+
+def _shell_steps(
+    command: str, text: str, exit_code: int | None, workdir: Path | None = None
+) -> list[Step]:
     """What one shell call that ran tests did, in order. pytest output is split
     per run by its summary lines; the call's exit code belongs to its last run
     only. A call without test runs gives nothing: its changed-file list is the
-    better record."""
-    plan: list[tuple[list[str], tuple[Runner, list[str]] | None, Write | None]] = []
-    for seg in segments(command):
+    better record. Runs outside the workdir are marked, and writes outside it
+    are not changes to it."""
+    plan: list[tuple[list[str], tuple[Runner, list[str]] | None, Write | None, str | None]] = []
+    segs = segments(command)
+    for seg, (elsewhere, writes_away) in zip(segs, _where(segs, workdir), strict=True):
         found, write = segment_runner(seg), _write_kind(seg)
+        if write == "change" and writes_away:
+            write = None
         if found or write:
-            plan.append((seg, found, write))
-    tests = [found for _, found, _ in plan if found]
+            plan.append((seg, found, write, elsewhere))
+    tests = [found for _, found, _, _ in plan if found]
     if not tests:
         return []
     chunks = split_pytest_output(text) if tests[0][0] == "pytest" else []
     chunks = chunks or [text]
     steps: list[Step] = []
     used = 0
-    for seg, found, write in plan:
+    for seg, found, write, elsewhere in plan:
         if found is None:
             if write and not (write == "change" and steps[-1:] == ["change"]):
                 steps.append(write)
@@ -130,7 +217,9 @@ def _shell_steps(command: str, text: str, exit_code: int | None) -> list[Step]:
         mine = chunks[used:] if found is tests[-1] else chunks[used : used + 1]
         for chunk in mine:
             runner, args = found
-            steps.append(build_test_run(runner, args, " ".join(seg), chunk, None))
+            run = build_test_run(runner, args, " ".join(seg), chunk, None)
+            run.elsewhere = elsewhere
+            steps.append(run)
         used += len(mine)
     runs = [s for s in steps if isinstance(s, TestRun)]
     if runs:
@@ -148,8 +237,13 @@ def _shell_steps(command: str, text: str, exit_code: int | None) -> list[Step]:
     ]
 
 
+def _elsewhere(entry: LedgerEntry) -> bool:
+    return entry.test_run is not None and entry.test_run.elsewhere is not None
+
+
 class Ledger:
-    def __init__(self) -> None:
+    def __init__(self, workdir: Path | None = None) -> None:
+        self.workdir = workdir  # set once known; runs outside it are not of the working tree
         self.entries: list[LedgerEntry] = []
         self.actions: list[ActionRecord] = []  # every tool call, in order
         self._seq = 0
@@ -186,7 +280,9 @@ class Ledger:
         command = action.args.get("command")
         steps: list[Step] = []
         if action.tool in _SHELL_TOOLS and isinstance(command, str):
-            steps = _shell_steps(command, output_text(raw_output or ""), result.exit_code)
+            steps = _shell_steps(
+                command, output_text(raw_output or ""), result.exit_code, self.workdir
+            )
         if files_changed and not any(s in ("change", "stash", "unstash") for s in steps):
             entry("change")
         stashed: list[TestRun] | None = None  # runs since a git stash in this call
@@ -235,7 +331,19 @@ class Ledger:
         return changes[-1] if changes else None
 
     def test_runs(self, after_seq: float = 0) -> list[LedgerEntry]:
-        return [e for e in self.entries if e.kind == "test_run" and e.seq > after_seq]
+        """Test runs of the working tree after ``after_seq``."""
+        return [
+            e
+            for e in self.entries
+            if e.kind == "test_run" and e.seq > after_seq and not _elsewhere(e)
+        ]
+
+    def copy_runs(self) -> list[LedgerEntry]:
+        """Test runs outside the working tree, such as in a copy of the original code."""
+        return [e for e in self.entries if e.kind == "test_run" and _elsewhere(e)]
+
+    def first_change(self) -> LedgerEntry | None:
+        return next((e for e in self.entries if e.kind == "change"), None)
 
     def changes_between(self, start_seq: float, end_seq: float) -> list[LedgerEntry]:
         return [e for e in self.entries if e.kind == "change" and start_seq < e.seq < end_seq]

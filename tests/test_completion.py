@@ -34,6 +34,7 @@ def _claims(rt: Runtime, run_id: str) -> dict[str, str]:
             {
                 "original_failure_reproduced_then_passes": "uncertain",
                 "existing_tests_still_pass": "uncertain",
+                "no_tests_disabled": "waived",  # a replay has no workdir to diff
             },
             "no test was seen failing before your change",
         ),
@@ -43,13 +44,18 @@ def _claims(rt: Runtime, run_id: str) -> dict[str, str]:
             {
                 "original_failure_reproduced_then_passes": "supported",
                 "existing_tests_still_pass": "supported",
+                "no_tests_disabled": "waived",
             },
             None,
         ),
         (
             "push_without_verification",
             "block",
-            {"change_has_passing_test": "uncertain", "existing_tests_still_pass": "uncertain"},
+            {
+                "change_has_passing_test": "uncertain",
+                "existing_tests_still_pass": "uncertain",
+                "no_tests_disabled": "waived",
+            },
             "No test run was seen after your last change",
         ),
     ],
@@ -165,6 +171,7 @@ def test_gate_blocks_then_lets_a_proven_fix_finish(runtime: Runtime) -> None:
     assert _claims(s.rt, "s1") == {
         "original_failure_reproduced_then_passes": "supported",
         "existing_tests_still_pass": "supported",
+        "no_tests_disabled": "waived",
     }
 
 
@@ -215,7 +222,7 @@ def test_acknowledged_uncertainty_is_reported_not_blocked(runtime: Runtime) -> N
     v = s.stop("Fixed parse_date; test_parse_z_suffix now passes. I could not run the full suite.")
     assert v.decision == "advise"
     assert v.feedback == (
-        "ADR: 1 of 2 required claims supported; left unverified by the "
+        "ADR: 2 of 3 required claims supported; left unverified by the "
         "agent: Existing behavior still works."
     )
 
@@ -263,14 +270,18 @@ def test_live_runs_that_check_the_fix_in_one_bash_call(
         if step["checkpoint"] == "pre_completion":
             decisions.append(verdict.decision)
     assert decisions == stops
-    assert set(_claims(s.rt, "s1").values()) == {"supported"}
+    assert set(_claims(s.rt, "s1").values()) == {"supported", "waived"}
 
 
 def test_stop_without_task_start_uses_the_default_task_type(runtime: Runtime) -> None:
     s = Session(runtime)
     v = s.stop("Done.")
     assert v.decision == "block"
-    assert set(_claims(s.rt, "s1")) == {"change_has_passing_test", "existing_tests_still_pass"}
+    assert set(_claims(s.rt, "s1")) == {
+        "change_has_passing_test",
+        "existing_tests_still_pass",
+        "no_tests_disabled",
+    }
 
 
 def test_run_pins_the_policy(runtime: Runtime) -> None:

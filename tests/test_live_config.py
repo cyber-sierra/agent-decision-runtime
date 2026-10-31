@@ -42,18 +42,18 @@ def test_level_change_applies_to_a_running_run(runtime: Runtime) -> None:
 
 def test_user_status_only_when_it_changes(runtime: Runtime) -> None:
     started = _send(runtime, "task_start", "user_prompt_submit.json")
-    assert started.user_status == "ADR: 0 of 2 required claims supported"
+    assert started.user_status == "ADR: 0 of 3 required claims supported"
     assert _send(runtime, "pre_action", "pre_tool_use.json").user_status is None
     assert _send(runtime, "post_action", "post_tool_use.json").user_status is None
     # Always at a stop, so the user sees where the run ended.
     stop = _send(runtime, "pre_completion", "stop.json")
-    assert stop.user_status == "ADR: 0 of 2 required claims supported"
+    assert stop.user_status == "ADR: 1 of 3 required claims supported"
     rendered = json.loads(
         ADAPTER.render(
             stop, ADAPTER.translate(json.loads((HOOKS / "stop.json").read_text()), "pre_completion")
         ).stdout
     )
-    assert rendered["systemMessage"].startswith("ADR: 0 of 2 required claims supported\nADR: ")
+    assert rendered["systemMessage"].startswith("ADR: 1 of 3 required claims supported\nADR: ")
 
 
 def test_observe_is_silent(runtime: Runtime) -> None:
@@ -72,4 +72,4 @@ def test_adr_commands_are_not_tasks(runtime: Runtime) -> None:
     assert runtime.store.latest_claims(run_id) == []
     # The real request that follows still gets its claims.
     started = _send(runtime, "task_start", "user_prompt_submit.json")
-    assert started.user_status == "ADR: 0 of 2 required claims supported"
+    assert started.user_status == "ADR: 0 of 3 required claims supported"
