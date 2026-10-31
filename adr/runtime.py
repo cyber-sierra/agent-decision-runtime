@@ -106,6 +106,17 @@ def _advisory_only(
     return bool(leaves) and all(_model_only(leaf) and not calibrated(leaf) for leaf in leaves)
 
 
+def _diagnosis(s: router.Settlement | None) -> str | None:
+    """Why a claim fails, from a model that said so and cited evidence the agent can
+    check itself: passed to the agent as advice, never as an instruction
+    (revision R9.2). T2 gives no reason, so this comes from the judge."""
+    for call in reversed(s.model_calls if s else []):
+        if call.choice == "refuted" and call.said and call.cited:
+            who = "the judge" if call.tier == "T3" else f"the {call.tier} model"
+            return f"Why, per {who} (advice; it cites {', '.join(call.cited)}): {call.said}"
+    return None
+
+
 def _leaf_gap(graph: ClaimGraph, claim: Claim) -> Claim:
     """An unsatisfied inner claim gets its status from its children; feedback goes
     to its worst unsatisfied deciding leaf."""
@@ -572,6 +583,7 @@ class Runtime:
                     latency_ms=call.latency_ms,
                     cost_usd=call.cost_usd,
                     result=f"{call.status}: {_clip(call.reason, 300)}"
+                    + (f" Reason: {_clip(call.said, 300)}" if call.said else "")
                     + (
                         f" [calibration {self.calibration_id[:12]}]"
                         if call.calibrated is not None and self.calibration_id
@@ -784,7 +796,12 @@ class Runtime:
                 if self._critic_challenge(event, run, ctx):
                     return self._completion_check(event, run, ctx, level)
             if acknowledged or model_only:
-                note = summarize(supported, len(required), acknowledged, model_only)
+                diagnoses = {
+                    c.id: d
+                    for c in model_only
+                    if (d := _diagnosis(settlements.get(_leaf_gap(ctx.graph, c).id)))
+                }
+                note = summarize(supported, len(required), acknowledged, model_only, diagnoses)
                 return Verdict(
                     decision="advise",
                     feedback=note,
@@ -805,7 +822,9 @@ class Runtime:
         settlement = settlements.get(gap.id) or router.Settlement(
             "uncertain", "No check settles this claim yet.", [], VerifierInfo(method="none")
         )
-        feedback = compose(gap, ctx.templates[gap.id], settlement.reason, asserted)
+        feedback = compose(
+            gap, ctx.templates[gap.id], settlement.reason, asserted, _diagnosis(settlement)
+        )
         outcome = guardrails.apply(
             "block",
             gap.id,

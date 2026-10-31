@@ -17,7 +17,11 @@ def _quote(sentence: str) -> str:
 
 
 def compose(
-    claim: Claim, template: ClaimTemplate, gap: str, asserted_in: list[str] | None = None
+    claim: Claim,
+    template: ClaimTemplate,
+    gap: str,
+    asserted_in: list[str] | None = None,
+    diagnosis: str | None = None,
 ) -> str:
     # Quote the most specific matching sentence: "Uploads now complete" beats "Fixed."
     said = (
@@ -25,11 +29,16 @@ def compose(
         if asserted_in
         else ""
     )
-    return f"Claim: {claim.text}\nGap: {gap}{said}\nDo: {template.do}"
+    why = f"\n{diagnosis}" if diagnosis else ""
+    return f"Claim: {claim.text}\nGap: {gap}{said}{why}\nDo: {template.do}"
 
 
 def summarize(
-    supported: int, total: int, uncertain: list[Claim], model_only: list[Claim] | None = None
+    supported: int,
+    total: int,
+    uncertain: list[Claim],
+    model_only: list[Claim] | None = None,
+    diagnoses: dict[str, str] | None = None,
 ) -> str:
     """The one-line status for the user, e.g. "ADR: 2 of 2 required claims supported"."""
     line = f"ADR: {supported} of {total} required claims supported"
@@ -37,5 +46,8 @@ def summarize(
         line += "; left unverified by the agent: " + "; ".join(c.text for c in uncertain)
     if model_only:
         line += "; not settled, and only uncalibrated model checks can settle them (advice): "
-        line += "; ".join(c.text for c in model_only)
+        line += "; ".join(
+            c.text + (f" ({diagnoses[c.id]})" if diagnoses and c.id in diagnoses else "")
+            for c in model_only
+        )
     return line

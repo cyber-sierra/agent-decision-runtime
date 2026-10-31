@@ -126,6 +126,11 @@ Model verdicts can block only once calibrated, so outcome-labelled runs are the 
 
 **Measure.** Failure-mode claims per run by label; how often each mode is caught, missed or a false alarm; and, with R9.2, the success rate after a diagnosis against after a plain block.
 
+**Status (2026-10-31): built, not yet run live.**
+- **R9.1:** claims carry an optional `failure_mode` label. The decomposer and the critic's review propose failure-mode claims for each task, labelled from policy v10's ten categories (prompts, not claims) or with a new snake_case label; a labelled claim keys as `<task type>/<kind>/mode:<label>`. The critic sees which modes are covered.
+- **R9.3:** every existing miner pattern counts per mode through that key. New patterns `mode_caught`, `mode_absent_in_miss` and `mode_emerging`, each with a proposer goal. `mode_absent_in_miss` is a correlation: matching a failed hidden test to a mode is not built.
+- **R9.2:** the judge's reason and the labels of the evidence it cited travel with its verdict instead of inside the verdict's reason. When it refuted a claim with citations, the block (between Gap and Do) and the advisory note for model-only claims carry "Why, per the judge (advice; it cites …): …". T2 gives no reason, so no diagnosis. Each eval result counts its diagnoses; whether they help is measured once runs exist.
+
 ### Order and what it replaces
 - R1 → R2 → R3 → R4 → R5 → R6, with R7 alongside R1 (small) and R8 after. R5's converter can start beside R1. R9 builds on R1–R7 (all built): R9.1 first, since R9.3 needs its labels, then R9.3 and R9.2.
 - The critic moves from M4 to here. M4 keeps pentest, browsing and the SDK adapter.

@@ -415,8 +415,8 @@ def test_the_summary_shows_claims_per_arm() -> None:
         ),
     ]
     text = render_markdown(with_claims)
-    assert "| gate | 1 | 2.0 | 0.0 | 0.0 | 0.0 | – | – | 0 | 0 | 0 | 0 | 0 |" in text
-    assert "| gate+d | 1 | 2.0 | 4.0 | 0.0 | 0.0 | 1200.0 | 0.01 | 1 | 0 | 0 | 0 | 0 |" in text
+    assert "| gate | 1 | 2.0 | 0.0 | 0.0 | 0.0 | – | – | 0 | 0 | 0 | 0 | 0 | 0 |" in text
+    assert "| gate+d | 1 | 2.0 | 4.0 | 0.0 | 0.0 | 1200.0 | 0.01 | 1 | 0 | 0 | 0 | 0 | 0 |" in text
 
 
 def test_relevance_and_critic_counts_come_from_the_record(tmp_path: Path) -> None:
@@ -519,3 +519,28 @@ def test_unsettled_model_only_claims_dont_stop_a_run_counting_as_done(tmp_path: 
     store.close()
     metrics = record_metrics(tmp_path / ".adr" / "record.sqlite", "run1")
     assert metrics is not None and metrics.all_required_supported is True
+
+
+def test_diagnoses_are_counted_from_the_feedback(tmp_path: Path) -> None:
+    from adr.core.events import DecisionEvent
+    from adr.core.verdict import Verdict
+
+    write_record(tmp_path, "run1", "gate", [])
+    store = RecordStore(tmp_path / ".adr" / "record.sqlite")
+    for i, feedback in enumerate(
+        ["Claim: x\nGap: y\nWhy, per the judge (advice; it cites diff): z", "Claim: x"]
+    ):
+        event = DecisionEvent(
+            event_id=f"e{i}",
+            run_id="run1",
+            harness="claude_code",
+            adapter_version="t",
+            checkpoint="pre_completion",
+            capability="gate",
+            deadline_ms=1000,
+        )
+        store.record_event(event)
+        store.record_verdict(event, Verdict(decision="block", feedback=feedback, record_id=f"r{i}"))
+    store.close()
+    metrics = record_metrics(tmp_path / ".adr" / "record.sqlite", "run1")
+    assert metrics is not None and metrics.diagnoses == 1
