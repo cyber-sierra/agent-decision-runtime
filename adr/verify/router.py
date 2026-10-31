@@ -60,6 +60,7 @@ class ModelTiers:
     calibrate: Calibrate | None = None
     budget_allows: Callable[[], bool] = lambda: True
     spend: Callable[[float | None], None] = lambda cost: None
+    spend_unpriced: Callable[[], None] = lambda: None
     decision_timeout_s: float = 2.0
     judge_timeout_s: float = 30.0
 
@@ -135,7 +136,13 @@ def _run_model(
         reason = f"{tier} failed: {exc}"
         cost = None if billed else 0.0
         return ModelCall(tier, verifier, "uncertain", reason, None, packet_hash, 0, cost), reason
-    tiers.spend(cost)
+    # A successful call ADR can't price (the model isn't in PRICES_PER_MTOK) is not
+    # billing-uncertain: use it normally, just don't count it toward the cap.
+    if cost is None:
+        tiers.spend_unpriced()
+        cost = 0.0
+    else:
+        tiers.spend(cost)
     calibrated = (
         tiers.calibrate(model.name, version, claim.kind, score) if tiers.calibrate else None
     )

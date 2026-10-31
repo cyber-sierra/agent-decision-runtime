@@ -242,6 +242,22 @@ def _clip(text: str, limit: int = 120) -> str:
     return text if len(text) <= limit else text[: limit - 1] + "…"
 
 
+def _spend(run: RunState, cost: float | None, ok: bool) -> float:
+    """Record a decomposer, critic or relevance call's cost, and return the value
+    to store on its check row. A failed call spends nothing it can bound (``cost``
+    is only None there for a timeout that may still be billed, handled like the
+    router's own model calls). A successful call ADR can't price is not uncertain:
+    it costs $0 against the cap, and the run notes its total cost is partial."""
+    if not ok:
+        run.spend(cost or 0.0)
+        return cost or 0.0
+    if cost is None:
+        run.spend_unpriced()
+        return 0.0
+    run.spend(cost)
+    return cost
+
+
 MAX_RUNS = 64  # runs kept in memory
 
 
@@ -394,6 +410,9 @@ class Runtime:
                 cost_cap_usd=self._cost_cap_usd,
             )
             # A run evicted earlier keeps what it already spent, so its cap holds.
+            # A stored check's cost is None only for a genuinely billing-uncertain
+            # call (_spend, _run_model): an unpriced success is stored as $0, so it
+            # doesn't resurrect the block on reload.
             run.cost_spent_usd, run.cost_unknown = self.store.run_spend(event.run_id)
             self._runs[event.run_id] = run
             self._contexts[event.run_id] = _RunContext()
@@ -566,8 +585,9 @@ class Runtime:
         """Add the decomposer's request-specific claims. A failure leaves the run with
         its template claims, and the record says why."""
         self._add_claims(ctx, result.claims, result.templates)
-        # A call that failed reports no cost; only a priced-out success is "unknown".
-        run.spend(result.cost_usd if result.fallback_reason is None else result.cost_usd or 0.0)
+        # A failed call spent nothing it can bound; a successful one ADR can't
+        # price doesn't block further paid calls, it just isn't counted.
+        cost = _spend(run, result.cost_usd, result.fallback_reason is None)
         outcome = (
             f"fallback: {result.fallback_reason}"
             if result.fallback_reason
@@ -583,7 +603,7 @@ class Runtime:
             model=result.model,
             model_version=PROMPT_VERSION,
             latency_ms=result.latency_ms,
-            cost_usd=result.cost_usd if result.fallback_reason is None else result.cost_usd or 0.0,
+            cost_usd=cost,
             result=outcome,
         )
 
@@ -603,7 +623,7 @@ class Runtime:
             self.store.record_objection(
                 run.run_id, claim_id, {"stage": "review", "problem": problem}, "noted"
             )
-        run.spend(review.cost_usd if review.error is None else review.cost_usd or 0.0)
+        cost = _spend(run, review.cost_usd, review.error is None)
         outcome = (
             f"error: {review.error}"
             if review.error
@@ -619,7 +639,7 @@ class Runtime:
             model=review.model,
             model_version=CRITIC_PROMPT_VERSION,
             latency_ms=review.latency_ms,
-            cost_usd=review.cost_usd if review.error is None else review.cost_usd or 0.0,
+            cost_usd=cost,
             result=outcome,
         )
 
@@ -646,7 +666,7 @@ class Runtime:
                 result=f"error: {_clip(str(answer), 300)}",
             )
             return
-        run.spend(answer.cost_usd)
+        cost = _spend(run, answer.cost_usd, True)
         self.store.record_check(
             run_id=run.run_id,
             claim_id=claim.id,
@@ -655,7 +675,7 @@ class Runtime:
             model=answer.model,
             model_version=getattr(self.decision_model, "prompt_version", None),
             latency_ms=answer.latency_ms,
-            cost_usd=answer.cost_usd or 0.0,
+            cost_usd=cost,
             result=f"{answer.choice}: p={answer.score:.2f}",
             score=answer.score,
         )
@@ -677,7 +697,7 @@ class Runtime:
         if not targets:
             return False
         result = self.critic.challenge(ctx.request or "", targets)
-        run.spend(result.cost_usd if result.error is None else result.cost_usd or 0.0)
+        cost = _spend(run, result.cost_usd, result.error is None)
         by_id = {c.id: c for c in targets}
         # Numbered after earlier requests' objections, so ids stay unique.
         first = sum(c.id.startswith(f"{event.run_id}/o/") for c in ctx.graph)
@@ -735,7 +755,7 @@ class Runtime:
             model=result.model,
             model_version=CRITIC_PROMPT_VERSION,
             latency_ms=result.latency_ms,
-            cost_usd=result.cost_usd if result.error is None else result.cost_usd or 0.0,
+            cost_usd=cost,
             result=outcome,
         )
         return bool(result.objections)
@@ -778,6 +798,7 @@ class Runtime:
             calibrate=self.calibrate,
             budget_allows=lambda: run.paid_calls_allowed,
             spend=run.spend,
+            spend_unpriced=run.spend_unpriced,
             decision_timeout_s=self.decision_timeout_s,
             judge_timeout_s=self.judge_timeout_s,
         )
@@ -1199,7 +1220,11 @@ class Runtime:
             outcome = f"stopped ({verdict.decision}"
             if verdict.downgraded_from:
                 outcome += f"; would have been {verdict.downgraded_from}"
-            outcome += "; some model cost unknown)" if run.cost_unknown else ")"
+            if run.cost_unknown:
+                outcome += "; some model cost unknown"
+            elif run.cost_unpriced:
+                outcome += "; some model cost unpriced"
+            outcome += ")"
             self.store.finish_run(run.run_id, outcome, run.cost_spent_usd)
         return verdict
 

@@ -11,7 +11,7 @@ from adr.record.artifacts import ArtifactStore
 from adr.record.store import RecordStore
 from adr.runtime import Runtime
 from adr.verify.decision_models.llm_fallback import LLMFallback
-from adr.verify.gateway import FakeModel, ModelResult
+from adr.verify.gateway import FakeModel, ModelError, ModelResult
 
 TRAJ = Path(__file__).parent / "fixtures" / "trajectories" / "bugfix_reproduced_then_passes.jsonl"
 CLAIM = "reproducing_test_exercises_failure"
@@ -81,12 +81,27 @@ def test_cost_cap_stops_paid_calls(tmp_path: Path) -> None:
     assert model.calls == [] and _t2_checks(rt) == []
 
 
-def test_unknown_cost_stops_paid_calls_under_a_cap(tmp_path: Path) -> None:
+def test_an_unpriced_success_does_not_stop_paid_calls(tmp_path: Path) -> None:
+    # A model missing from the price table still gets used normally; nothing
+    # about the call itself is uncertain, so later checks aren't cut off.
     rt = _run(tmp_path, _Priced(0.6, None), cap=5.0)
     run = rt._runs["run1"]
-    assert run.cost_unknown and not run.paid_calls_allowed
-    # The free gate keeps checking: the cap is not spent, only unknown.
-    assert not run.budget_exhausted
+    assert run.cost_unpriced and not run.cost_unknown
+    assert run.paid_calls_allowed and not run.budget_exhausted
+    assert _claim(rt)["status"] == "uncertain"  # the call's answer was still used
+    assert _t2_checks(rt)[0]["cost_usd"] == 0.0  # not counted, but not None either
+
+
+def test_a_maybe_billed_failure_stops_paid_calls_under_a_cap(tmp_path: Path) -> None:
+    # A timeout (or other exception) that may still have been charged leaves
+    # spend unbounded, so it does stop further paid calls, unlike an unpriced
+    # success: ADR can't tell how much of the cap is left.
+    model = FakeModel(ModelError("timed out", maybe_billed=True))
+    rt = _run(tmp_path, model, cap=5.0)
+    run = rt._runs["run1"]
+    assert run.cost_unknown and not run.cost_unpriced
+    assert not run.paid_calls_allowed
+    assert not run.budget_exhausted  # the free gate keeps checking
 
 
 def test_unknown_cost_leaves_the_pre_action_gate_on() -> None:
