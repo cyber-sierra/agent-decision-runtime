@@ -51,6 +51,7 @@ class CheckContext:
     store_artifact: Callable[[str], str] | None = None
     read_artifact: Callable[[str], str] | None = None
     request: str | None = None  # the task request, for evidence packets
+    pending_action: str | None = None  # at pre_action: the action about to run
 
     def artifact(self, text: str) -> str:
         return self.store_artifact(text) if self.store_artifact else "unstored"
@@ -80,6 +81,17 @@ class FileContainsParams(_Params):
 
 class ChangesWithinParams(_Params):
     globs: list[str] = Field(min_length=1)  # relative to the workdir
+
+
+class OrderParams(_Params):
+    first: str  # a regular expression over the earlier step's command, or tool and paths
+    then: str  # the same for the later step
+
+    @field_validator("first", "then")
+    @classmethod
+    def _regex(cls, pattern: str) -> str:
+        re.compile(pattern)  # a bad pattern fails validation, not a check
+        return pattern
 
 
 class ModelCheckParams(_Params):
@@ -285,6 +297,14 @@ CATALOG: dict[str, CheckKind] = {
             TestParams,
             lambda p, ctx: rules.test_failed_then_passed(ctx.ledger, p.test),
             "A test (or the named one) failed, the code changed, then the same test passed.",
+        ),
+        CheckKind(
+            "ran_before",
+            "ledger",
+            OrderParams,
+            lambda p, ctx: rules.ran_before(ctx.ledger, p.first, p.then, ctx.pending_action),
+            "Step order: a command (or tool and path) matching first succeeded before the"
+            " first one matching then. Also stops the later step before it runs.",
         ),
         CheckKind(
             "suite_passes_after_change",

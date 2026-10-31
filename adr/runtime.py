@@ -16,8 +16,10 @@ import concurrent.futures
 import functools
 import json
 import os
+import re
 import threading
 import time
+from collections.abc import Collection
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -45,7 +47,7 @@ from adr.record.store import RecordStore
 from adr.verify import router
 from adr.verify.catalog import CheckContext, model_only
 from adr.verify.decision_models import Decision, DecisionModel
-from adr.verify.deterministic.ledger import Ledger
+from adr.verify.deterministic.ledger import Ledger, action_text
 from adr.verify.evidence import Packet, evidence_item
 from adr.verify.gateway import ModelError, StructuredModel
 from adr.verify.judge import Judge
@@ -95,6 +97,29 @@ def _conversation(requests: list[str]) -> str:
         f"Request {n} of {len(requests)}" + (" (latest)" if n == len(requests) else "") + f":\n{r}"
         for n, r in enumerate(requests, 1)
     )
+
+
+def _orders(claim: Claim, action: str) -> bool:
+    """Whether a step-order claim is about running ``action`` as its later step."""
+    return any(
+        c.kind == "ran_before" and re.search(str(c.params.get("then", "")), action)
+        for c in claim.check_plan
+    )
+
+
+def _before_step(required: list[Claim], action: str) -> list[Claim]:
+    """The claims a risky action is held to. When a step-order claim places it in
+    step n, only the claims of earlier steps and the order claims about it: later
+    steps' claims, and claims about the end result, can't hold yet. Otherwise all."""
+    steps = [c.step for c in required if c.step is not None and _orders(c, action)]
+    if not steps:
+        return required
+    n = min(steps)
+    return [
+        c
+        for c in required
+        if c.step is not None and (c.step < n or (c.step == n and _orders(c, action)))
+    ]
 
 
 def _model_only(claim: Claim) -> bool:
@@ -654,8 +679,15 @@ class Runtime:
         return bool(result.objections)
 
     def _settle_all(
-        self, event: DecisionEvent, ctx: _RunContext, ledger_only: bool = False
+        self,
+        event: DecisionEvent,
+        ctx: _RunContext,
+        ledger_only: bool = False,
+        also_adr: Collection[str] = (),
     ) -> dict[str, router.Settlement]:
+        """Settle every leaf claim. ``ledger_only`` runs only ledger checks, except
+        for the claims in ``also_adr``, which get ADR's own checks too (no models)."""
+
         def store_artifact(text: str) -> str:
             digest = self.artifacts.put_text(text)
             self.store.record_evidence(digest, event.run_id, "check_output", event.event_id)
@@ -668,6 +700,9 @@ class Runtime:
             store_artifact=store_artifact,
             read_artifact=self.artifacts.get_text,
             request=ctx.request,
+            pending_action=action_text(event.action)
+            if event.checkpoint == "pre_action" and event.action
+            else None,
         )
         run = self._runs[event.run_id]
         tiers = router.ModelTiers(
@@ -688,7 +723,13 @@ class Runtime:
             if not claim.check_plan:
                 continue
             started = time.perf_counter()
-            s = router.settle(claim, check_ctx, ledger_only=ledger_only, tiers=tiers)
+            upgraded = ledger_only and claim.id in also_adr
+            s = router.settle(
+                claim,
+                check_ctx,
+                ledger_only=ledger_only and not upgraded,
+                tiers=None if upgraded else tiers,
+            )
             latency_ms = round((time.perf_counter() - started) * 1000)
             settlements[claim.id] = s
             for call in s.model_calls:
@@ -839,9 +880,21 @@ class Runtime:
             return allow, ["budget_exhausted"] if assessment.reason == "budget_exhausted" else []
 
         self._ensure_claims(event, ctx)
-        settlements = self._settle_all(event, ctx, ledger_only=True)
-        required = [c for c in ctx.graph.required() if c.id in ctx.templates]
-        gaps = [c for c in required if c.status not in ("supported", "waived")]
+        everything = [c for c in ctx.graph.required() if c.id in ctx.templates]
+        held = _before_step(everything, action_text(event.action) if event.action else "")
+        # Earlier steps' file checks are cheap and decide whether this step may start.
+        scoped = {c.id for c in held} if len(held) < len(everything) else set()
+        settlements = self._settle_all(event, ctx, ledger_only=True, also_adr=scoped)
+        ids = {c.id for c in held}
+        required = [c for c in ctx.graph.required() if c.id in ids]
+        # Models don't run here, so a claim only a model can settle can't clear before
+        # this action; as at the stop, it advises. A refutation already on record holds.
+        gaps = [
+            c
+            for c in required
+            if c.status not in ("supported", "waived")
+            and (c.status == "refuted" or not _advisory_only(ctx.graph, c, settlements))
+        ]
         for claim in required:
             if claim not in gaps:
                 guardrails.clear(run, _action_key(claim.id))

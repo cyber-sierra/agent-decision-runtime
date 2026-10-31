@@ -10,7 +10,7 @@ import re
 from dataclasses import dataclass, field
 from typing import Literal
 
-from adr.core.events import DecisionEvent
+from adr.core.events import Action, DecisionEvent
 from adr.verify.deterministic.parsers import (
     Runner,
     TestRun,
@@ -34,6 +34,29 @@ class LedgerEntry:
     artifact_hash: str | None = None
     files: list[str] = field(default_factory=list)
     test_run: TestRun | None = None
+
+
+@dataclass
+class ActionRecord:
+    """One tool call the agent made, for checks on the order of steps."""
+
+    seq: int
+    event_id: str
+    text: str  # action_text(): what step-order patterns match against
+    ok: bool  # it didn't report a failing exit code
+    artifact_hash: str | None = None
+
+
+def action_text(action: Action) -> str:
+    """An action as one line: a shell call's command, or the tool and its paths
+    (or its args when it names none)."""
+    command = action.args.get("command")
+    if action.tool in _SHELL_TOOLS and isinstance(command, str):
+        return command
+    detail = " ".join(action.target_paths) or " ".join(
+        f"{k}={v}" for k, v in sorted(action.args.items()) if isinstance(v, (str, int, float))
+    )
+    return f"{action.tool} {detail}".strip()
 
 
 _GIT_WRITES = frozenset(
@@ -128,6 +151,7 @@ def _shell_steps(command: str, text: str, exit_code: int | None) -> list[Step]:
 class Ledger:
     def __init__(self) -> None:
         self.entries: list[LedgerEntry] = []
+        self.actions: list[ActionRecord] = []  # every tool call, in order
         self._seq = 0
 
     def add(self, event: DecisionEvent, raw_output: str | None) -> list[LedgerEntry]:
@@ -142,6 +166,10 @@ class Ledger:
         self._seq += 1
         action, result = event.action, event.result
         artifact = result.output_refs[-1] if result.output_refs else None
+        ok = result.exit_code in (0, None)
+        self.actions.append(
+            ActionRecord(self._seq, event.event_id, action_text(action), ok, artifact)
+        )
         added: list[LedgerEntry] = []
 
         def entry(kind: Literal["change", "test_run"], run: TestRun | None = None) -> None:

@@ -6,11 +6,12 @@ a one-sentence reason that names the evidence, for the Gap line of feedback.
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, field
 from typing import Literal
 
 from adr.core.claims import ClaimStatus, EvidenceRef
-from adr.verify.deterministic.ledger import Ledger, LedgerEntry
+from adr.verify.deterministic.ledger import ActionRecord, Ledger, LedgerEntry
 from adr.verify.deterministic.parsers import TestRun, TestStatus, detect_runner, positional
 
 
@@ -74,6 +75,62 @@ def _timelines(ledger: Ledger) -> dict[str, list[tuple[LedgerEntry, TestStatus]]
             overall: TestStatus = "passed" if run.ok else "failed"
             timelines.setdefault(f"`{run.command}`", []).append((entry, overall))
     return timelines
+
+
+def _action_ref(
+    record: ActionRecord, stance: Literal["supports", "refutes"], note: str
+) -> EvidenceRef:
+    return EvidenceRef(
+        artifact_hash=record.artifact_hash or f"event:{record.event_id}",
+        kind="command_output",
+        stance=stance,
+        note=note,
+    )
+
+
+def ran_before(ledger: Ledger, first: str, then: str, pending: str | None = None) -> RuleResult:
+    """Step order: an action matching ``first`` succeeded before the first action
+    matching ``then`` (regexes over action_text). ``pending`` is the action about to
+    run, so the gate can stop a step taken too early, before it happens."""
+    thens = [a for a in ledger.actions if re.search(then, a.text)]
+    upto = thens[0].seq if thens else None
+    firsts = [
+        a
+        for a in ledger.actions
+        if a.ok and re.search(first, a.text) and (upto is None or a.seq < upto)
+    ]
+    if thens:
+        if firsts:
+            return RuleResult(
+                "supported",
+                f"`{_clip(firsts[0].text)}` succeeded before `{_clip(thens[0].text)}` ran.",
+                [
+                    _action_ref(firsts[0], "supports", "the earlier step"),
+                    _action_ref(thens[0], "supports", "the later step"),
+                ],
+            )
+        return RuleResult(
+            "refuted",
+            f"`{_clip(thens[0].text)}` ran before anything matching /{first}/ succeeded.",
+            [_action_ref(thens[0], "refutes", "the later step ran first")],
+        )
+    if pending is not None and re.search(then, pending):
+        if firsts:
+            return RuleResult(
+                "supported",
+                f"`{_clip(firsts[0].text)}` succeeded, so `{_clip(pending)}` may run now.",
+                [_action_ref(firsts[0], "supports", "the earlier step")],
+            )
+        return RuleResult(
+            "refuted",
+            f"`{_clip(pending)}` would run before anything matching /{first}/ has succeeded.",
+        )
+    done = " The earlier step has succeeded." if firsts else ""
+    return RuleResult("uncertain", f"Nothing matching /{then}/ has run yet.{done}")
+
+
+def _clip(text: str, limit: int = 80) -> str:
+    return text if len(text) <= limit else text[: limit - 1] + "…"
 
 
 def matches_test(name: str, test: str) -> bool:

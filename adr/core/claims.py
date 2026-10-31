@@ -58,3 +58,6 @@ class Claim(BaseModel):
     # a requirement: a short label, such as "boundary". It repeats across tasks where
     # the claim's text doesn't, so the learning loop can see a failure mode recur.
     failure_mode: str | None = None
+    # For a request that is a process: the step the claim belongs to, 1 first. A
+    # risky action in step n is held only to the claims of steps before n.
+    step: int | None = None

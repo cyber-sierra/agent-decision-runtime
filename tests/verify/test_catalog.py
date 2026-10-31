@@ -62,6 +62,7 @@ def _ctx(ledger: Ledger, workdir: Path | None = None, message: str | None = None
 def test_catalog_kinds_are_documented() -> None:
     assert set(CATALOG) == {
         "reproduced_then_passes",
+        "ran_before",
         "suite_passes_after_change",
         "test_passes_after_change",
         "file_exists",
