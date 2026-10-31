@@ -118,10 +118,27 @@ def _orders(claim: Claim, action: str) -> bool:
     )
 
 
+_GUARD_CHECKS = frozenset({"changes_within", "no_tests_disabled"})
+_GUARD_MODES = frozenset({"scope_creep", "out_of_scope_action"})
+
+
+def _invariant(claim: Claim) -> bool:
+    """A claim that must hold all along, not an end result: a scope guard, or one
+    checked only by checks that hold before any work and that only an action can
+    break (files changed, tests disabled, a pattern a file must not contain)."""
+    if claim.kind == "scope" or claim.failure_mode in _GUARD_MODES:
+        return True
+    return bool(claim.check_plan) and all(
+        c.kind in _GUARD_CHECKS or (c.kind == "file_contains" and c.params.get("expect") is False)
+        for c in claim.check_plan
+    )
+
+
 def _before_step(required: list[Claim], action: str) -> list[Claim]:
     """The claims a risky action is held to. When a step-order claim places it in
-    step n, only the claims of earlier steps and the order claims about it: later
-    steps' claims, and claims about the end result, can't hold yet. Otherwise all."""
+    step n: the claims of earlier steps, the order claims about it, and every
+    invariant. Later steps' claims and claims about the end result can't hold yet.
+    Otherwise all."""
     steps = [c.step for c in required if c.step is not None and _orders(c, action)]
     if not steps:
         return required
@@ -129,7 +146,8 @@ def _before_step(required: list[Claim], action: str) -> list[Claim]:
     return [
         c
         for c in required
-        if c.step is not None and (c.step < n or (c.step == n and _orders(c, action)))
+        if _invariant(c)
+        or (c.step is not None and (c.step < n or (c.step == n and _orders(c, action))))
     ]
 
 

@@ -157,3 +157,25 @@ def test_a_claim_only_a_model_can_check_advises_at_the_gate(
     s.bash("./migrate.sh", "", 0)
     # Models don't run before an action, so the decide claim can't clear here.
     assert s.risky("./deploy.sh prod").decision == "allow"
+
+
+def test_an_invariant_holds_at_every_step(runtime: Runtime, tmp_path: Path) -> None:
+    # No step: it must hold all along, unlike a claim about the end result.
+    only = ("changes_within", {"globs": ["schema.sql", "backup.sql", "app/*"]})
+    model = FakeModel(
+        {
+            "claims": [
+                _step("backup", 1, BACKUP),
+                _step("backup_first", 2, BACKUP_FIRST),
+                _step("only_these_files", None, only),
+            ]
+        }
+    )
+    s = StepSession(runtime, model, tmp_path)
+    s.start()
+    (tmp_path / "backup.sql").write_text("dump")
+    s.bash("pg_dump db > backup.sql", "", 0)
+    assert s.risky("./migrate.sh").decision == "allow"  # the invariant holds so far
+    s.edit("deploy/prod.env", "DB=prod\n")
+    v = s.risky("./migrate.sh")
+    assert v.decision != "allow" and v.claim_ids == ["s/d/only_these_files"]
