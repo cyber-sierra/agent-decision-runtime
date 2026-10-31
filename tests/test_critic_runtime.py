@@ -279,3 +279,24 @@ def test_the_relevance_question_keeps_proof_and_preservation_claims(
     assert (
         "a test proving the fix" in RELEVANCE_QUESTION and "must keep it true" in RELEVANCE_QUESTION
     )
+
+
+def test_the_critic_sees_and_adds_failure_modes(runtime: Runtime, tmp_path: Path) -> None:
+    edge = {
+        **_claim("edge", [STATUS], text="An empty upload still finishes."),
+        "failure_mode": "boundary",
+    }
+    critic = FakeModel(_review([edge]))
+    s = CriticSession(
+        runtime,
+        tmp_path,
+        decomposer=_decomposed({**_claim("status", [STATUS]), "failure_mode": "regression"}),
+        critic=critic,
+    )
+    s.start()
+    added = _claims(s.rt)["s/c/edge"]
+    assert (added["source"], added["failure_mode"]) == ("critic", "boundary")
+    assert added["template_key"].endswith("/mode:boundary")
+    prompt = critic.calls[0]["prompt"]
+    assert "failure mode regression" in prompt  # it sees which modes are covered
+    assert "Failure-mode categories (labels):" in prompt

@@ -85,6 +85,10 @@ class DecomposerPolicy(_Model):
     # Extra rules appended to the decomposer's instructions. Policy, not code, so the
     # learning loop can tune how claims are found (revision R6).
     guidance: str = ""
+    # Failure-mode categories, label -> what it covers: prompts the decomposer and
+    # critic turn into concrete claims for each task, not claims themselves. The
+    # learning loop grows it from labels they keep proposing (revision R9).
+    failure_modes: dict[str, str] = Field(default_factory=dict)
 
 
 class CriticPolicy(_Model):

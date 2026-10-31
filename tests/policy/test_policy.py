@@ -99,7 +99,9 @@ def test_decomposer_bounds() -> None:
     assert limits.enabled and limits.allow_required
     raw = _raw()
     del raw["decomposer"]
-    assert Policy.model_validate(raw).decomposer == limits  # the section is optional
+    # The section is optional; without it there are no failure-mode categories.
+    assert Policy.model_validate(raw).decomposer == limits.model_copy(update={"failure_modes": {}})
+    assert "boundary" in limits.failure_modes
     raw["decomposer"] = {"max_claims": 2, "surprise": True}
     with pytest.raises(ValidationError):
         Policy.model_validate(raw)

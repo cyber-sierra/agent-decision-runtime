@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal, get_args
@@ -48,6 +49,11 @@ the files the change touches. Use decide (a fast decision model) or judge (a \
 stronger model) only where no such check can settle the claim, such as whether a \
 test exercises the reported behaviour; ask one specific question and pick the \
 evidence it needs. Model checks advise until they are calibrated.
+- Besides the claims the request states, add failure-mode claims: the specific ways \
+this task could go wrong (a boundary input, a broken neighbour, a proof test that \
+tests the wrong thing), each with a check that would show it didn't. Put a label in \
+failure_mode: one of the categories listed, or a new short snake_case label. Leave \
+failure_mode empty for a claim that states a requirement.
 - Mark a claim required only if the task is not done without it. Use parent to \
 group sub-claims under a claim (ids must be declared before they are used as a \
 parent); leave it null for top-level claims.
@@ -82,6 +88,7 @@ def output_schema(kinds: dict[str, Any] = DECOMPOSER_KINDS) -> dict[str, Any]:
             "checks",
             "agent_keywords",
             "do",
+            "failure_mode",
         ],
         "properties": {
             "id": {"type": "string"},
@@ -94,6 +101,7 @@ def output_schema(kinds: dict[str, Any] = DECOMPOSER_KINDS) -> dict[str, Any]:
             "checks": {"type": "array", "items": check},
             "agent_keywords": {"type": "array", "items": {"type": "string"}},
             "do": {"type": "string"},
+            "failure_mode": {"type": "string"},
         },
     }
     return {
@@ -132,6 +140,17 @@ def _catalog_text(kinds: dict[str, Any] = DECOMPOSER_KINDS) -> str:
     return text
 
 
+def failure_mode_text(limits: DecomposerPolicy) -> str:
+    listed = "\n".join(f"- {label}: {hint}" for label, hint in limits.failure_modes.items())
+    return "Failure-mode categories (labels):\n" + (listed or "(none listed; propose your own)")
+
+
+def failure_mode_label(raw: Any) -> str | None:
+    """A model's label as a short snake_case token, or None for a requirement claim."""
+    label = re.sub(r"[^a-z0-9]+", "_", str(raw or "").strip().lower()).strip("_")[:40]
+    return label or None
+
+
 def workdir_listing(workdir: Path | None) -> list[str]:
     """Top-level entries of the workdir, for orientation only."""
     if workdir is None or not workdir.is_dir():
@@ -157,6 +176,7 @@ def build_prompt(
             "Top-level files (data):\n" + ("\n".join(listing) if listing else "(not available)"),
             "Template claims already required:\n" + "\n".join(f"- {t}" for t in template_claims),
             _catalog_text(),
+            failure_mode_text(limits),
             f"Limits: at most {limits.max_claims} claims, depth {limits.max_depth}, "
             f"{limits.max_children} children per claim.",
         ]
@@ -314,8 +334,10 @@ def validate(
             agent_keywords=[k for k in raw.get("agent_keywords", []) if k.strip()],
             do=raw["do"],
         )
+        mode = failure_mode_label(raw.get("failure_mode"))
         claim = Claim(
             id=full_id(cid),
+            failure_mode=mode,
             run_id=run_id,
             parents=[full_id(kept[cid]["parent"])] if kept[cid]["parent"] else [],
             text=template.text,
@@ -330,9 +352,15 @@ def validate(
                 CheckSpec(kind=c.kind, params=c.params, description=template.do)
                 for c in template.checks
             ],
+            # A failure mode keys by its label, which repeats across tasks; other
+            # claims by who proposed them and how they're checked.
             template_key=f"{task_type}/{template.kind}/"
-            + ("decomposed" if source == "request" else "critic")
-            + f":{template.checks[0].kind}",
+            + (
+                f"mode:{mode}"
+                if mode
+                else ("decomposed" if source == "request" else "critic")
+                + f":{template.checks[0].kind}"
+            ),
         )
         out.claims.append(claim)
         out.templates[claim.id] = template

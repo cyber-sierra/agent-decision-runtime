@@ -24,6 +24,7 @@ from typing import Any
 from adr.claims.decomposer import (
     DETERMINISTIC_KINDS,
     _catalog_text,
+    failure_mode_text,
     output_schema,
     parse_checks,
     validate,
@@ -40,9 +41,12 @@ REVIEW_SYSTEM = """\
 You review the claims a verifier will check before a coding agent may say it is \
 done. Find what is missing or wrong in the claim set, not in the code.
 
-- missing: requirements of the request that no listed claim covers, as new claims \
-in the same format the verifier uses, each with checks from the catalog. Leave \
-parent null. Propose nothing the request doesn't ask for or clearly imply.
+- missing: requirements of the request that no listed claim covers, and ways this \
+task could go wrong that no claim guards against, as new claims in the same format \
+the verifier uses, each with checks from the catalog. Label a failure-mode claim in \
+failure_mode (a listed category or a new short snake_case label); leave it empty for \
+a requirement. Leave parent null. Propose nothing the request doesn't ask for or \
+clearly imply.
 - issues: listed claims that don't follow from the request, contradict another \
 claim, or connect to nothing. Give the claim's id exactly as shown in brackets, \
 or "*" for the set as a whole.
@@ -128,7 +132,9 @@ def _resolve(refs: dict[str, str], raw: object) -> str | None:
 
 def _listed(claims: list[Claim]) -> str:
     return "\n".join(
-        f"- [{c.id}] ({c.kind}, {'required' if c.required else 'optional'}, {c.status}) {c.text}"
+        f"- [{c.id}] ({c.kind}, {'required' if c.required else 'optional'}, {c.status}"
+        + (f", failure mode {c.failure_mode}" if c.failure_mode else "")
+        + f") {c.text}"
         for c in claims
     )
 
@@ -183,6 +189,7 @@ class Critic:
                 "Request (data):\n<request>\n" + request + "\n</request>",
                 "Top-level files (data):\n" + ("\n".join(listing) or "(not available)"),
                 "Claims (data):\n" + (_listed(claims) or "(none)"),
+                failure_mode_text(self.limits),
                 _catalog_text(),
                 f"At most {self.limits.max_claims} missing claims.",
             ]

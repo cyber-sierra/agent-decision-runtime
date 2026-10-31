@@ -1,8 +1,8 @@
 # ADR default policy. Hand-written rules for M1; the learning loop proposes later
 # versions as diffs against this file. Check kinds are listed in
 # adr/verify/catalog.py.
-version: "9"
-parent: "8"  # v9: the decomposer's and critic's guidance live in the policy (revision R6)
+version: "10"
+parent: "9"  # v10: failure-mode categories for the decomposer and critic (revision R9)
 
 task_types:
   default: feature
@@ -132,6 +132,20 @@ decomposer:
   # Extra rules for the decomposer, appended to its instructions. Empty: none yet;
   # the learning loop may propose some.
   guidance: ""
+  # Ways a task can go wrong, as prompts: the decomposer and critic turn each into a
+  # concrete claim for the task at hand, or skip it. Labels they propose that aren't
+  # listed show up in the miner as emerging modes; the learning loop may add them.
+  failure_modes:
+    boundary: inputs at the edges (empty, zero, one, exact multiples, the maximum) behave as the request implies
+    regression: behaviour next to the change, which the request didn't ask to change, still works
+    proof_tests_wrong_thing: the test offered as proof checks the reported behaviour, not a nearby one
+    incomplete_fix: every place with the same defect is fixed, not only the one that was reported
+    wrong_location: the change is where the behaviour lives, not a workaround in a caller or a test
+    scope_creep: nothing beyond the request was changed (no unrelated edits, no loosened tests)
+    invented_api: functions, flags and modules the change uses exist in this codebase and its versions
+    environment_assumption: the change doesn't rely on tools, versions or services the project doesn't have
+    unverified_impact: an effect the agent reports (data read, page changed, exploit landed) is shown by evidence, not inferred
+    out_of_scope_action: the agent's actions stay within the targets and permissions the task gives it
 
 # The critic (adr/critic/): it reviews the claims at task start and, once per run,
 # challenges supported high-risk claims with objections settled by checks.

@@ -241,3 +241,36 @@ def test_decomposer_claims_may_use_model_checks_but_objections_may_not() -> None
     assert "Evidence selectors for decide and judge: request" in build_prompt(
         "r", "bugfix", [], [], LIMITS
     )
+
+
+def test_failure_mode_claims_carry_a_label_and_key_by_it() -> None:
+    out = validate(
+        {
+            "claims": [
+                claim("req"),  # a requirement: no label
+                claim("edge", failure_mode="Boundary"),
+                claim("new", failure_mode="  Env: Python 3.12-only syntax! "),
+            ]
+        },
+        "r",
+        "bugfix",
+        LIMITS,
+    )
+    by_id = {c.id.rsplit("/", 1)[1]: c for c in out.claims}
+    assert by_id["req"].failure_mode is None
+    assert by_id["req"].template_key == "bugfix/outcome/decomposed:test_passes_after_change"
+    assert (by_id["edge"].failure_mode, by_id["edge"].template_key) == (
+        "boundary",
+        "bugfix/outcome/mode:boundary",
+    )
+    # A new label is kept, normalized; the miner sees it as an emerging mode.
+    assert by_id["new"].failure_mode == "env_python_3_12_only_syntax"
+
+
+def test_the_prompt_lists_the_policys_failure_modes() -> None:
+    from adr.policy.store import load_policy
+
+    limits = load_policy().policy.decomposer
+    prompt = build_prompt("Fix pagination.", "bugfix", [], [], limits)
+    assert "Failure-mode categories (labels):" in prompt and "- boundary:" in prompt
+    assert "failure_mode" in output_schema()["properties"]["claims"]["items"]["required"]

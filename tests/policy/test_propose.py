@@ -38,7 +38,7 @@ def test_a_valid_edit_becomes_a_versioned_candidate(tmp_path: Path) -> None:
 
     candidate = Policy.model_validate(yaml.safe_load(proposal.text))
     parent = load_policy().policy
-    assert (candidate.version, candidate.parent) == (f"9-c{proposal.fingerprint[:8]}", "9")
+    assert (candidate.version, candidate.parent) == (f"10-c{proposal.fingerprint[:8]}", "10")
     assert proposal.fingerprint == proposer.fingerprint(candidate) != proposer.fingerprint(parent)
     # Comments and layout survive: the diff is the edit plus the version lines.
     changed = [
@@ -155,8 +155,8 @@ def test_router_thresholds_may_not_be_lowered_or_removed() -> None:
         PARENT,
         [
             {
-                "old": '  guidance: ""\n\n# The critic',
-                "new": '  guidance: "Name the test."\n\n# The critic',
+                "old": '  guidance: ""\n  # Ways a task',
+                "new": '  guidance: "Name the test."\n  # Ways a task',
             }
         ],
     )
