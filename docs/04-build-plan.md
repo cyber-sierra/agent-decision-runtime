@@ -101,8 +101,33 @@ Model verdicts can block only once calibrated, so outcome-labelled runs are the 
 ### R8. Per-turn records (later)
 - Each Claude Code hook payload names the session's transcript. Reading the assistant's turns from it at each hook would record what the agent said at every step, so its claims ("this fixes X") are reconciled as they're made, not only at the stop. Lower priority than R1–R7.
 
+### R9. Guiding the agent to success: failure modes and diagnosis (proposed 2026-10-31)
+**Why.** ADR should do more than catch a premature "done". It breaks the task into claims, including the ways this task can go wrong; the critic catches what the claims missed; the decision models judge each claim; when one isn't met, the agent hears what must change; and a failure that recurs across runs changes the policy (Harness²). R1–R7 built most of that chain. Three links are thin or missing: claims come from what the request asks, not from how the task can fail; feedback says that a claim isn't shown but never why; and the miner can't see a failure recur across tasks once claims are task-specific.
+
+**R9.1 Failure-mode claims, generated per task.**
+- The decomposer produces two kinds of claims for each request: requirement claims (what must be true for it to be done, as now) and failure-mode claims (the specific ways this task could go wrong, each with a check that would show it didn't). For pagination, "exact-multiple and empty result counts give no extra or missing page"; for an upload fix, "the proof test asserts the upload completed, not just that it was accepted"; for a pentest, "the data came from the target's database, not an error page or a cache".
+- The critic's review adds failure modes the decomposer missed.
+- The policy holds a short list of failure-mode categories (boundaries, regressions, a proof test that tests the wrong thing, unverified impact, out of scope, and so on) as prompts the decomposer turns into concrete claims for the task or skips. It is not a list of claims, and the learning loop grows it (R9.3).
+- Each failure-mode claim carries a label: a category from the list, or a new one the decomposer or critic proposes.
+
+**R9.2 Evidence-backed diagnosis in the feedback.**
+- Today a block says the claim, the gap and a fixed `do` line. When a judge or critic has found why a claim fails, such as "the test asserts the upload was accepted, not completed", that reason reaches the agent: only when it cites evidence the agent can check itself (a file, an output line), and labelled as advice, not an instruction. Feedback otherwise stays template-built.
+- Whether diagnoses help is measured like R5: runs where one was given, against whether the hidden tests then passed. Diagnoses that mislead show up in the learning loop, and their source can be turned off.
+- Limit: a precise diagnosis can turn "nearly right" into success, and some "couldn't do it" into "nearly right"; it can't give the agent a skill it lacks.
+
+**R9.3 A failure-mode view in the miner.**
+- Template claims repeat across runs, so the miner sees them recur; the decomposer's claims are unique to each task, so today they can only be grouped by check kind (`bugfix/state/decomposed:file_contains`), which hides what they guard against. The failure-mode label is what repeats across tasks.
+- The miner groups by (domain, failure-mode label) and reports four patterns, each pointing the proposer at a systemic change:
+  - **missed:** a coverage miss whose hidden-test failure fits a mode no claim covered (fix: decomposer guidance or a template for that task type);
+  - **caught:** claims of that mode refuted and then fixed by the agent (evidence to keep them);
+  - **false alarm:** claims of that mode blocking runs the hidden tests passed (fix: loosen or rephrase);
+  - **emerging:** a new label proposed repeatedly (fix: promote it into the policy's list).
+- This makes instance versus systemic explicit: a failure seen once gets feedback in that run; one that recurs across runs, by label, is what Harness² changes.
+
+**Measure.** Failure-mode claims per run by label; how often each mode is caught, missed or a false alarm; and, with R9.2, the success rate after a diagnosis against after a plain block.
+
 ### Order and what it replaces
-- R1 → R2 → R3 → R4 → R5 → R6, with R7 alongside R1 (small) and R8 after. R5's converter can start beside R1.
+- R1 → R2 → R3 → R4 → R5 → R6, with R7 alongside R1 (small) and R8 after. R5's converter can start beside R1. R9 builds on R1–R7 (all built): R9.1 first, since R9.3 needs its labels, then R9.3 and R9.2.
 - The critic moves from M4 to here. M4 keeps pentest, browsing and the SDK adapter.
 - M5's remaining step (5.8, the learned-policy arm and memo) is folded in: the memo reports R1–R6 as well.
 - M2's exit gate changes its precision bar from "per claim kind, on held-apart labels" to the run-outcome bar above; 2.6's hand labelling becomes optional audits.
