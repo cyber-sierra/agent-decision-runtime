@@ -38,7 +38,7 @@ def test_a_valid_edit_becomes_a_versioned_candidate(tmp_path: Path) -> None:
 
     candidate = Policy.model_validate(yaml.safe_load(proposal.text))
     parent = load_policy().policy
-    assert (candidate.version, candidate.parent) == (f"7-c{proposal.fingerprint[:8]}", "7")
+    assert (candidate.version, candidate.parent) == (f"9-c{proposal.fingerprint[:8]}", "9")
     assert proposal.fingerprint == proposer.fingerprint(candidate) != proposer.fingerprint(parent)
     # Comments and layout survive: the diff is the edit plus the version lines.
     changed = [
@@ -133,3 +133,31 @@ def test_the_risk_gate_cannot_be_switched_off_without_removing_a_rule(
     # Adding a guard is still allowed.
     stricter = PUSH + "      - match: 'git send-email\\b'\n        why: sends email\n"
     proposer.validate(proposer.apply_edits(PARENT, [{"old": PUSH, "new": stricter}]), parent, set())
+
+
+def test_router_thresholds_may_not_be_lowered_or_removed() -> None:
+    parent = load_policy().policy
+    lower = "outcome: {supported: 0.95, refuted: 0.80}"
+    with pytest.raises(ValueError, match=re.escape("may not be lowered or removed: ['outcome']")):
+        proposer.validate(
+            proposer.apply_edits(PARENT, [{"old": lower, "new": lower.replace("0.95", "0.90")}]),
+            parent,
+            set(),
+        )
+    with pytest.raises(ValueError, match="lowered or removed"):
+        proposer.validate(
+            proposer.apply_edits(PARENT, [{"old": "    " + lower + "\n", "new": ""}]), parent, set()
+        )
+    raised = proposer.apply_edits(PARENT, [{"old": lower, "new": lower.replace("0.95", "0.97")}])
+    proposer.validate(raised, parent, set())  # stricter is fine
+    # The decomposer's and critic's guidance are policy, so the learner may tune them.
+    guided = proposer.apply_edits(
+        PARENT,
+        [
+            {
+                "old": '  guidance: ""\n\n# The critic',
+                "new": '  guidance: "Name the test."\n\n# The critic',
+            }
+        ],
+    )
+    assert proposer.validate(guided, parent, set())[0].decomposer.guidance == "Name the test."

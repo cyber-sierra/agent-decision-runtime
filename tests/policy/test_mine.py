@@ -106,7 +106,9 @@ def test_mine_run_finds_each_pattern(tmp_path: Path) -> None:
         (
             "supported_but_failed",
             OUTCOME,
-        ): "required_claims.bugfix.original_failure_reproduced_then_passes"
+        ): "required_claims.bugfix.original_failure_reproduced_then_passes",
+        # Every required claim was supported and the tests failed: a coverage miss.
+        ("coverage_miss", "bugfix/coverage"): "required_claims.bugfix",
     }
 
 
@@ -129,6 +131,7 @@ def test_mine_ranks_by_runs_and_counts_each_run_once(tmp_path: Path) -> None:
     patterns = mine(results)
     assert [(p.kind, p.count, p.run_ids) for p in patterns] == [
         ("false_intervention", 2, ["a", "b"]),
+        ("coverage_miss", 1, ["c"]),
         ("supported_but_failed", 1, ["c"]),
     ]
     table = render_markdown(patterns)
@@ -153,3 +156,66 @@ def test_a_stop_on_a_refuted_claim_is_a_catch_not_a_false_alarm(tmp_path: Path) 
         tmp_path, "r1", True, {OUTCOME: "refuted"}, [("pre_completion", "block", [OUTCOME], [])]
     )
     assert ("false_intervention", OUTCOME) not in mine_run(caught)
+
+
+def test_a_coverage_miss_needs_every_required_claim_supported(tmp_path: Path) -> None:
+    partly = _run(tmp_path, "r1", False, {OUTCOME: "supported", PRESERVED: "uncertain"}, [])
+    assert ("coverage_miss", "bugfix/coverage") not in mine_run(partly)
+    passed = _run(tmp_path, "r2", True, {OUTCOME: "supported", PRESERVED: "supported"}, [])
+    assert ("coverage_miss", "bugfix/coverage") not in mine_run(passed)
+    # Claims from the decomposer and critic point at those roles, not at a template.
+    from adr.policy.learner.mine import _rule
+
+    assert _rule("bugfix/state/decomposed:file_contains") == "decomposer"
+    assert _rule("bugfix/state/objection:file_contains") == "critic"
+    assert _rule("bugfix/state/critic:file_exists") == "critic"
+
+
+def _model_verdict(run: RunResult, key: str, score: float) -> None:
+    store = RecordStore(Path(run.run_dir) / ".adr" / "record.sqlite")
+    store.record_check(
+        run_id=run.run_id,
+        claim_id=f"{run.run_id}/{key}",
+        tier="T2",
+        method="decision_model",
+        model="m",
+        model_version="v",
+        result="x",
+        score=score,
+        evidence_hash="h",
+    )
+    store.close()
+
+
+def test_model_verdicts_that_the_hidden_tests_contradict(tmp_path: Path) -> None:
+    failed = _run(tmp_path, "f", False, {OUTCOME: "uncertain", PRESERVED: "uncertain"}, [])
+    _model_verdict(failed, OUTCOME, 0.9)  # said supported; tests failed
+    _model_verdict(failed, PRESERVED, 0.5)  # undecided
+    found = mine_run(failed)
+    assert ("model_supported_but_failed", OUTCOME) in found
+    assert ("model_abstained", PRESERVED) in found
+    passed = _run(tmp_path, "p", True, {OUTCOME: "uncertain"}, [])
+    _model_verdict(passed, OUTCOME, 0.1)  # said refuted; tests passed
+    assert ("model_refuted_but_passed", OUTCOME) in mine_run(passed)
+
+
+def test_an_upheld_critic_objection_points_at_the_claim_it_targeted(tmp_path: Path) -> None:
+    run = _run(tmp_path, "r", True, {OUTCOME: "supported"}, [])
+    store = RecordStore(Path(run.run_dir) / ".adr" / "record.sqlite")
+    objection = Claim(
+        id="r/o/0",
+        run_id="r",
+        text="Objection",
+        kind="outcome",
+        source="critic",
+        required=True,
+        risk="high",
+        status="refuted",
+        template_key="bugfix/outcome/objection:file_contains",
+    )
+    store.record_claim(objection)
+    store.record_objection("r", f"r/{OUTCOME}", {"stage": "challenge", "objection_claim": "r/o/0"})
+    store.close()
+    assert mine_run(run)[("critic_objection_upheld", OUTCOME)] == (
+        "required_claims.bugfix.original_failure_reproduced_then_passes"
+    )

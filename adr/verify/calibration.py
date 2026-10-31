@@ -30,7 +30,9 @@ class Entry:
     model: str
     version: str
     kind: str
-    method: str  # "isotonic" or "temperature"
+    # "isotonic" or "temperature", fitted on labelled claims; or "outcome": the raw
+    # score as is, enabled by the run outcomes of the decision it drives.
+    method: str
     params: dict[str, list[float] | float]
     n: int  # labels it was fitted on
     ece: float  # on the held-apart labels
@@ -47,6 +49,8 @@ class Entry:
     refuted_enabled: bool = False
 
     def apply(self, raw: float) -> float:
+        if self.method == "outcome":
+            return raw
         if self.method == "isotonic":
             xs = self.params["x"]
             ys = self.params["y"]

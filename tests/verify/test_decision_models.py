@@ -110,6 +110,10 @@ def test_jev_contract(stub: str, monkeypatch: pytest.MonkeyPatch) -> None:
     sent = _Stub.seen[0]
     assert sent["path"] == "/v1/systemone"
     assert sent["questions"]["claim_holds"]["type"] == "noul"
+    # The criteria answer the packet's question; they don't restate "the claim holds".
+    criteria = sent["questions"]["claim_holds"]["criteria"]
+    assert "answer to the question is yes" in criteria["true"]
+    assert "claim holds" not in json.dumps(criteria)
     assert json.loads(sent["state"])["claim"] == PACKET.claim
 
 
@@ -164,3 +168,13 @@ def test_jev_live() -> None:
 def test_openai_decisions_live() -> None:
     d = OpenAIDecisions("gpt-6-luna", api_key_env="ADR_OPENAI_DECISIONS_TOKEN").decide(PACKET, 10)
     assert 0 <= d.score <= 1
+
+
+def test_each_backend_has_its_own_prompt_version(tmp_path: Path) -> None:
+
+    jev = JevDecisions("jev-latest", "https://api.example")
+    openai = OpenAIDecisions("gpt-6-luna")
+    assert (jev.prompt_version, openai.prompt_version) == ("t2-jev-2", "t2-openai-decisions-1")
+    assert CachedDecisions(jev, tmp_path).prompt_version == "t2-jev-2"
+    # A new prompt version never reuses answers cached under the old one.
+    assert jev.prompt_version in jev.cache_id and openai.prompt_version in openai.cache_id

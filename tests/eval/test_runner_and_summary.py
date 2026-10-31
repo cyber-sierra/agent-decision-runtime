@@ -340,3 +340,182 @@ def test_cli_stops_on_a_usage_limit(tmp_path: Path, capsys: pytest.CaptureFixtur
     assert code == 3
     assert "usage or rate limit" in capsys.readouterr().err
     assert load_results(out) == []
+
+
+def test_claims_and_decomposer_metrics_come_from_the_record(tmp_path: Path) -> None:
+    from adr.core.claims import Claim
+
+    write_record(tmp_path, "run1", "gate", [("pre_completion", "block")])
+    store = RecordStore(tmp_path / ".adr" / "record.sqlite")
+    for i, (source, kind) in enumerate(
+        [("policy", "outcome"), ("request", "outcome"), ("request", "state"), ("agent", "outcome")]
+    ):
+        claim = Claim(
+            id=f"run1/c{i}",
+            run_id="run1",
+            text="t",
+            kind=kind,  # type: ignore[arg-type]
+            source=source,  # type: ignore[arg-type]
+            required=True,
+            risk="low",
+            template_key=f"k{i}",
+        )
+        store.record_claim(claim)
+        store.record_claim(claim.model_copy(update={"status": "supported"}))  # counted once
+    store.record_check(
+        run_id="run1",
+        claim_id="*",
+        tier="decompose",
+        method="decomposer",
+        latency_ms=900,
+        cost_usd=0.004,
+        result="added 2 claims; dropped 2: claim x: bad; check y",
+    )
+    store.close()
+    metrics = record_metrics(tmp_path / ".adr" / "record.sqlite", "run1")
+    assert metrics is not None
+    assert metrics.claims == {
+        "policy/outcome": 1,
+        "request/outcome": 1,
+        "request/state": 1,
+        "agent/outcome": 1,
+    }
+    assert (metrics.decomposer_ms, metrics.decomposer_cost_usd) == (900, 0.004)
+    assert (metrics.decomposer_dropped, metrics.decomposer_fallback) == (2, None)
+
+    write_record(tmp_path, "run2", "gate", [])
+    store = RecordStore(tmp_path / ".adr" / "record.sqlite")
+    store.record_check(
+        run_id="run2",
+        claim_id="*",
+        tier="decompose",
+        method="decomposer",
+        result="fallback: timeout",
+    )
+    store.close()
+    failed = record_metrics(tmp_path / ".adr" / "record.sqlite", "run2")
+    assert failed is not None and failed.decomposer_fallback == "fallback: timeout"
+    assert failed.claims == {} and failed.decomposer_dropped == 0
+
+
+def test_the_summary_shows_claims_per_arm() -> None:
+    plain = render_markdown(SYNTHETIC)
+    assert "## Claims per arm" not in plain  # no run recorded claims
+    with_claims = [
+        _result("a", 1, "gate", True, claims={"policy/outcome": 2}),
+        _result(
+            "a",
+            1,
+            "gate+d",
+            True,
+            claims={"policy/outcome": 2, "request/outcome": 3, "request/state": 1},
+            decomposer_ms=1200,
+            decomposer_cost_usd=0.01,
+            decomposer_dropped=1,
+        ),
+    ]
+    text = render_markdown(with_claims)
+    assert "| gate | 1 | 2.0 | 0.0 | 0.0 | 0.0 | – | – | 0 | 0 | 0 | 0 | 0 |" in text
+    assert "| gate+d | 1 | 2.0 | 4.0 | 0.0 | 0.0 | 1200.0 | 0.01 | 1 | 0 | 0 | 0 | 0 |" in text
+
+
+def test_relevance_and_critic_counts_come_from_the_record(tmp_path: Path) -> None:
+    write_record(tmp_path, "run1", "gate", [])
+    store = RecordStore(tmp_path / ".adr" / "record.sqlite")
+    for result in ("refuted: p=0.05", "supported: p=0.95", "refuted: p=0.10"):
+        store.record_check(
+            run_id="run1", claim_id="c", tier="relevance", method="decision_model", result=result
+        )
+    store.record_objection("run1", "*", {"stage": "review", "problem": "vague"}, "noted")
+    store.record_objection("run1", "c", {"stage": "challenge", "problem": "p"})
+    store.record_objection("run1", "c", {"stage": "challenge", "problem": "q"})
+    store.close()
+    metrics = record_metrics(tmp_path / ".adr" / "record.sqlite", "run1")
+    assert metrics is not None
+    assert (metrics.relevance_demoted, metrics.critic_issues, metrics.critic_objections) == (
+        2,
+        1,
+        2,
+    )
+
+
+def test_all_required_supported_reads_each_claims_latest_row(tmp_path: Path) -> None:
+    from adr.core.claims import Claim
+
+    def claim(cid: str, required: bool = True) -> Claim:
+        return Claim(
+            id=cid,
+            run_id="run1",
+            text="t",
+            kind="outcome",
+            source="policy",
+            required=required,
+            risk="low",
+            template_key="bugfix/outcome/x",
+        )
+
+    write_record(tmp_path, "run1", "gate", [])
+    store = RecordStore(tmp_path / ".adr" / "record.sqlite")
+    store.record_claim(claim("a"))
+    store.record_claim(claim("a").model_copy(update={"status": "supported"}))
+    store.record_claim(claim("b"))  # open, then demoted: no longer required
+    store.record_claim(claim("b", required=False))
+    store.close()
+    db = tmp_path / ".adr" / "record.sqlite"
+    metrics = record_metrics(db, "run1")
+    assert metrics is not None and metrics.all_required_supported is True
+
+    store = RecordStore(db)
+    store.record_claim(claim("c"))  # a required claim still open
+    store.close()
+    metrics = record_metrics(db, "run1")
+    assert metrics is not None and metrics.all_required_supported is False
+    write_record(tmp_path, "run2", "gate", [])
+    empty = record_metrics(db, "run2")
+    assert empty is not None and empty.all_required_supported is None
+
+
+def test_the_summary_shows_coverage_per_arm() -> None:
+    assert "## Coverage" not in render_markdown(SYNTHETIC)
+    runs = [
+        _result("a", 1, "gate", True, all_required_supported=True, claims={"policy/outcome": 2}),
+        _result("b", 1, "gate", False, all_required_supported=True, claims={"policy/outcome": 2}),
+        _result("c", 1, "gate", False, all_required_supported=False, claims={"policy/outcome": 2}),
+        _result("a", 1, "gate+d+c", False, all_required_supported=True, critic_issues=1),
+        _result("b", 1, "gate+d+c", False, all_required_supported=True),
+    ]
+    text = render_markdown(runs)
+    assert "| gate | 3 | 2 | 1 | 50% | 0 |" in text  # one of two "done" runs failed
+    assert "| gate+d+c | 2 | 2 | 2 | 0% | 1 |" in text  # the critic flagged one miss
+
+
+def test_unsettled_model_only_claims_dont_stop_a_run_counting_as_done(tmp_path: Path) -> None:
+    from adr.core.claims import Claim
+    from adr.core.verdict import CheckSpec
+
+    write_record(tmp_path, "run1", "gate", [])
+    store = RecordStore(tmp_path / ".adr" / "record.sqlite")
+    decide = CheckSpec(
+        kind="decide", params={"question": "q", "evidence": ["diff"]}, description="d"
+    )
+    for cid, status, plan in (
+        ("t", "supported", []),
+        ("m", "uncertain", [decide]),  # only an uncalibrated model can settle it: advice
+    ):
+        store.record_claim(
+            Claim(
+                id=cid,
+                run_id="run1",
+                text=cid,
+                kind="outcome",
+                source="request",
+                required=True,
+                risk="high",
+                status=status,  # type: ignore[arg-type]
+                check_plan=plan,
+                template_key="bugfix/outcome/x",
+            )
+        )
+    store.close()
+    metrics = record_metrics(tmp_path / ".adr" / "record.sqlite", "run1")
+    assert metrics is not None and metrics.all_required_supported is True

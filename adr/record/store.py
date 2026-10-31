@@ -17,7 +17,7 @@ from pathlib import Path
 from typing import Any
 
 from adr.core.claims import Claim
-from adr.core.events import DecisionEvent
+from adr.core.events import DecisionEvent, new_id
 from adr.core.session import RunState
 from adr.core.verdict import Verdict
 from adr.record.redact import Redactor, default_redactor
@@ -406,6 +406,19 @@ class RecordStore:
             " ON c.claim_id = l.claim_id AND c.seq = l.seq ORDER BY l.first",
             (run_id,),
         )
+
+    def record_objection(
+        self, run_id: str, claim_id: str, objection: dict[str, Any], resolution: str | None = None
+    ) -> None:
+        """A critic objection or coherence issue; ``claim_id`` is "*" for the claim set."""
+        self._exec(
+            "INSERT INTO objections (objection_id, run_id, claim_id, objection_json, resolution,"
+            " recorded_at) VALUES (?, ?, ?, ?, ?, ?)",
+            (new_id(), run_id, claim_id, self._json(objection), resolution, _now()),
+        )
+
+    def objections_for_run(self, run_id: str) -> list[dict[str, Any]]:
+        return self._all("SELECT * FROM objections WHERE run_id = ? ORDER BY rowid", (run_id,))
 
     def record_policy_version(
         self, hash: str, version: str, parent_hash: str | None, diff: str, evidence_json: str

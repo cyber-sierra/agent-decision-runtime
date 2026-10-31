@@ -28,6 +28,11 @@
 ### R1. The decomposer in every eval
 - New arms with request claims: `gate+d`, `gate+d+t2`, `gate+d+t2t3` (and `advise+...`), plus the same with the critic (R2). The decomposer model comes from the project config, like the tiers, and its claims and cost are in each result.
 - Measure: claims per run by kind, decomposer cost and latency, claims dropped by validation.
+- **Status (2026-10-30): built.**
+  - **Arms:** `advise+d`, `gate+d`, `advise+d+t2`, `gate+d+t2`, `advise+d+t2t3`, `gate+d+t2t3`. The decomposer comes from the project config (`adr setup --decomposer-model`), and an arm with "d" refuses to run without one.
+  - **Recorded per result:** claims by source and kind (`policy`, `request`, `agent`), the decomposer's latency and cost, the checks and claims it proposed that failed validation, and why it added nothing when it failed. Its cost is also in the run's ADR cost and counts against the cost cap.
+  - **Summary:** a "Claims per arm" table with median template, request and agent claims, decomposer latency and cost, drops and fallbacks.
+  - Not yet run live.
 
 ### R2. Vetting the claims: a relevance check and the critic, right after the claims are made
 - **Relevance check, per claim:** the T2 decision model gets one yes/no question for each decomposer claim, "does the request require this?" (about 0.3 seconds and a fraction of a cent each). A "no" keeps the claim as advice only, so an invented requirement can't block. This asks whether a claim belongs to the request, not whether it holds in the code. It can err both ways: keep an invented claim (a false block now needs the decomposer and this check to both be wrong) or demote a real one (lost coverage). Both show up in the outcomes: an invented claim blocks on runs the hidden tests pass, and a demoted real one appears in coverage misses (R3).
@@ -35,11 +40,22 @@
 - **At completion,** it challenges high-risk claims the router marked supported, as designed: at most three objections per claim, each with a check or an evidence pointer, settled by running the check, one round, no debate.
 - Its objections are settled by checks, so it needs no calibration to be useful. Valid objections feed the miner and the regression suite (as in the design doc). Measure: objection precision (share whose check refuted the claim), claims added per run, and paired outcomes with the critic on and off.
 - It is a separate model role in `/adr:setup`, ideally from a different family than the agent.
+- **Status (2026-10-30): built.**
+  - **Relevance check:** with a T2 model configured, each new top-level required claim (the decomposer's or the critic's) gets one T2 question against the request alone; a "no" demotes it and its sub-claims to advisory. Recorded as a `relevance` check. Without T2, new claims go unvetted.
+  - **Critic review** (`adr/critic/`, prompt `critic-1`) at task start: missing claims validated exactly like the decomposer's (catalog checks only, source `critic`), and coherence issues recorded as objections on a claim or on the set.
+  - **Critic challenge,** once per run, when ADR would let the agent stop: up to three objections per supported high-risk leaf claim, each with one catalog check. Each objection becomes a claim beside its target (same parent, required-ness and risk, source `critic`), so it is settled at every later stop like any other claim and blocks if its check refutes it. Objection precision comes from those claims' final statuses.
+  - **Eval:** `+c` arms (`gate+d+c`, `gate+d+c+t2`, and so on); results count relevance demotions, critic issues and objections; the claims table shows them per arm.
+  - Not yet run live. A failing critic call never stops a run; the record says why.
 
 ### R3. Coverage and coherence as metrics
 - **Model-judged, per run:** the claim set's coverage of the request (the requirements left uncovered) and its coherence (contradictions, orphan claims, missing parent links). The critic produces this at task start (R2); a decision model can answer "is this requirement covered?" per requirement once they are listed.
 - **Objective, from outcomes:** a run where every required claim was supported but the hidden tests failed is a coverage miss, a requirement no claim captured (or a wrong verdict, which R6 separates). Its rate, per arm, is the ground-truth coverage number, and it scores the model-judged coverage above.
 - Reported per arm in every eval summary beside success, false interventions and cost.
+- **Status (2026-10-30): built.**
+  - **Per run:** `all_required_supported`, read from each claim's latest row, so a claim the relevance check demoted no longer counts as required.
+  - **Summary, "Coverage" table per arm:** runs where every required claim was supported, coverage misses among them, done precision (the share of those runs whose hidden tests passed, the quantity R5 calibrates), and how many misses the critic had flagged with claims, issues or objections.
+  - **Miner:** a `coverage_miss` pattern keyed by task type (`bugfix/coverage`), pointing at that task type's required claims, with a proposer goal to add or tighten a template. Patterns on the decomposer's and critic's own claims now name those roles instead of a template that doesn't exist.
+  - The model-judged side is the critic's review (R2); a per-requirement decision-model coverage check is not built.
 
 ### R4. Request claims checked by the models
 - The decomposer may pick `decide` and `judge` checks for its claims, with evidence selectors (request, diff, test output, test source).
@@ -48,6 +64,10 @@
   - For gate users, decomposer claims block once that measured false-block rate is inside the trial's false-intervention bound; until then they advise. The shipped default level is `advise`, so this only affects users who opted into `gate`.
 - Separately, a model's verdict that a claim *holds* still only advises until that model is calibrated (R5). A required claim whose remaining checks are all uncalibrated model checks is not a gap: it advises and never blocks.
 - The router's thresholds grow from `evidence_validity` to every kind: `outcome`, `preserved_behavior`, `state`, `scope`, `assumption`.
+- **Status (2026-10-30): built.**
+  - **Decomposer and critic review** may pick `decide` and `judge`, with evidence selectors listed in their prompt; the prompt says to use them only where no deterministic check can settle the claim. The critic's objections stay deterministic only: they are settled by facts.
+  - **Completion:** a required claim whose unsatisfied leaves are all model-only checks with no calibrated verdict (or no model configured) is advisory: the stop gets advice naming it, never a block. A calibrated verdict settles it like any other claim; a deterministic check still open keeps it a gap.
+  - **Policy v8** (parent 7) lists thresholds for every claim kind at the M2 bar (0.95 supported, 0.80 refuted). They take effect only with a calibration.
 
 ### R5. Calibration on run outcomes (the main line)
 Model verdicts can block only once calibrated, so outcome-labelled runs are the bottleneck. Sources, cheapest first:
@@ -55,16 +75,28 @@ Model verdicts can block only once calibrated, so outcome-labelled runs are the 
 2. **Published SWE-bench Pro trajectories, dev repos only** (new): a converter from SWE-Agent trajectories to ADR events, so published runs of five models replay through ADR with the decomposer, the critic and the T2 backends, labelled by their published result. Thousands of judged, labelled runs without agent runs, and how often ADR would have flagged each model's failures and passes. Source: `tarsur385/swebench-pro-top5-trajectories` (about 840 MB); Scale's repo has per-task runs for other models. Held-out repos are never replayed.
 - Each backend a user can pick needs its own calibration; replaying these runs through a new backend costs cents. Jev's data terms must allow sending packets before Jev is calibrated on them.
 - Exit: per (model, version), the "done" decision clears the bar above, or that model stays advise-only.
+- **Status (2026-10-30): built for our own runs.** `adr calibrate --runs RESULTS...` (in `adr/verify/labelling.py`, `calibrate_on_outcomes`), per (model, prompt version), at each claim's last verdict:
+  - **Done:** runs where every required claim counts as supported, the model's claims only if its score clears the kind's supported threshold; the share whose hidden tests passed must clear 0.95 at its Wilson lower bound to let it settle "supported".
+  - **Refuted:** runs where it scored a required claim at or below one minus the refuted threshold; the share whose hidden tests failed must clear the same bar to let it settle "refuted".
+  - Entries use method `outcome`: the score as is, so the router applies exactly the rule the bar was measured with. One entry per claim kind the model checked, sharing the run-level numbers. They override label-based entries for the same model, version and kind.
+  - **What the bar costs:** about 73 right decisions in a row to enable a direction; one wrong one among 81 keeps it off, and it takes about 120 right ones to absorb it.
+  - **Not built:** the SWE-Agent trajectory converter (source 2), and the fail-to-pass / pass-to-pass split, which needs the grader's per-test output.
 
 ### R6. Learning from judges, critic and coverage, in Harness²'s fuller scope
 - New miner patterns: every claim supported but the hidden tests failed (a coverage miss or a wrong verdict, split by whether the critic or a later check found the gap); a model said refuted and the run passed anyway; valid critic objections; kinds the models mostly abstain on.
 - What the proposer may change grows from gate rules and templates to: evidence selectors and judge questions per claim kind, the decomposer's and critic's limits and guidance, and the feedback text the agent gets. The guidance and feedback text move from code into the policy file, so the learner still changes only the policy.
 - Still out of the learner's reach: the risk gate (as in 5.3), the 0.95 bar and calibration itself.
 - The trial is unchanged: regression suite, tuning, validation, then a person keeps or rejects.
+- **Status (2026-10-30): built.**
+  - **Miner patterns:** `model_supported_but_failed` and `model_refuted_but_passed` (a T2 or T3 model's last verdict on a required claim, read as supported at 0.6 or more and refuted at 0.4 or less, against the hidden tests), `model_abstained`, and `critic_objection_upheld` (keyed by the claim the objection targeted). `coverage_miss` came with R3.
+  - **Into the policy (v9):** `decomposer.guidance` and a `critic` section (`guidance`, `max_objections`), appended to those models' instructions. The proposer's instructions name what it may tune: check questions and evidence, `do` text, both guidance fields.
+  - **Guard:** a candidate may not lower or remove a router threshold.
+  - **Left in code:** the fixed framing of ADR's feedback ("Claim: … Gap: … Do: …"); the part that varies, each claim's `do` text, was already policy.
 
 ### R7. First-run setup in the plugin
 - When a project has no ADR config, the session-start message asks the user to run `/adr:setup`, so they pick their models before the first task rather than running with every model role off.
 - `/adr:setup` adds the critic as a role, and stops saying it stays off until M4.
+- **Status (2026-10-30): built.** With no `.adr/adr.yaml`, the session-start message says ADR is running deterministic checks only and asks the user to run `/adr:setup` to choose the decomposer, critic, decision model and judge; once a config exists the plain message returns. `/adr:setup` asks its four questions in one call (the tool's limit) and the critic in a second, suggesting the judge's model, and passes `--critic-model`. Its closing note now points at `adr calibrate --runs`.
 
 ### R8. Per-turn records (later)
 - Each Claude Code hook payload names the session's transcript. Reading the assistant's turns from it at each hook would record what the agent said at every step, so its claims ("this fixes X") are reconciled as they're made, not only at the stop. Lower priority than R1–R7.

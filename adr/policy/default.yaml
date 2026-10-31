@@ -1,8 +1,8 @@
 # ADR default policy. Hand-written rules for M1; the learning loop proposes later
 # versions as diffs against this file. Check kinds are listed in
 # adr/verify/catalog.py.
-version: "7"
-parent: "6"  # v7: evidence-validity claims checked by the model tiers (M2), advisory until calibrated
+version: "9"
+parent: "8"  # v9: the decomposer's and critic's guidance live in the policy (revision R6)
 
 task_types:
   default: feature
@@ -129,6 +129,15 @@ decomposer:
   allow_required: true
   max_tokens: 4000
   timeout_s: 8.0
+  # Extra rules for the decomposer, appended to its instructions. Empty: none yet;
+  # the learning loop may propose some.
+  guidance: ""
+
+# The critic (adr/critic/): it reviews the claims at task start and, once per run,
+# challenges supported high-risk claims with objections settled by checks.
+critic:
+  max_objections: 3  # per claim
+  guidance: ""
 
 # The risk gate (adr/gate/). Tool names are fnmatch patterns; command patterns are
 # regexes over one simple command, with git's global options (-C, -c, ...) and
@@ -216,7 +225,14 @@ gate:
 
 # Model tiers settle a claim only for kinds listed here, and only with a current
 # calibration (adr calibrate); otherwise they advise. Thresholds are calibrated
-# probabilities: 0.95 precision on supported is the M2 bar.
+# probabilities: 0.95 precision on supported is the M2 bar. Every claim kind is
+# listed, so request claims checked by decide or judge can be settled once their
+# model is calibrated (revision R4).
 router:
   thresholds:
+    outcome: {supported: 0.95, refuted: 0.80}
+    preserved_behavior: {supported: 0.95, refuted: 0.80}
+    state: {supported: 0.95, refuted: 0.80}
     evidence_validity: {supported: 0.95, refuted: 0.80}
+    assumption: {supported: 0.95, refuted: 0.80}
+    scope: {supported: 0.95, refuted: 0.80}

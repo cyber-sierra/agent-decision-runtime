@@ -97,6 +97,7 @@ class AnthropicModel:
         effort: str = "low",
         fallbacks: bool = True,
         client: Any = None,
+        api_key_env: str | None = None,
     ) -> None:
         self.model = model
         self.effort = effort
@@ -105,6 +106,10 @@ class AnthropicModel:
         # What changes the answer, for the response cache's key.
         self.cache_id = f"{self.name}|effort={effort}|fallbacks={fallbacks}"
         self._client = client
+        # None: the SDK's own lookup (ANTHROPIC_API_KEY, a token, a profile). A named
+        # variable keeps ADR's key apart from the agent's: Claude Code also reads
+        # ANTHROPIC_API_KEY, and would bill the agent to it.
+        self.api_key_env = api_key_env
 
     def _get_client(self) -> Any:
         if self._client is None:
@@ -114,7 +119,13 @@ class AnthropicModel:
                 raise ModelError(
                     "the anthropic extra is not installed: pip install 'adr[anthropic]'"
                 ) from exc
-            self._client = anthropic.Anthropic(max_retries=1)
+            if self.api_key_env is None:
+                self._client = anthropic.Anthropic(max_retries=1)
+            else:
+                key = os.environ.get(self.api_key_env)
+                if not key:
+                    raise ModelError(f"{self.api_key_env} is not set")
+                self._client = anthropic.Anthropic(api_key=key, max_retries=1)
         return self._client
 
     def generate(
@@ -346,7 +357,7 @@ def model_from_spec(
     if provider not in PROVIDERS or not model:
         raise ValueError(f"unsupported model spec {spec!r}; expected anthropic:<id> or openai:<id>")
     if provider == "anthropic":
-        return AnthropicModel(model=model, effort=effort)
+        return AnthropicModel(model=model, effort=effort, api_key_env=api_key_env)
     return OpenAICompatibleModel(
         model,
         base_url=base_url or "https://api.openai.com/v1",

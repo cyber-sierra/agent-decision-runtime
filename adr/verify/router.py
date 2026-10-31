@@ -109,7 +109,10 @@ def _run_model(
     )
     packet: Packet = build_packet(claim.text, claim.kind, params.question, params.evidence, source)
     packet_hash = ctx.artifact(packet.to_json())
-    version = JUDGE_PROMPT_VERSION if is_judge else T2_PROMPT_VERSION
+    # A decision model without its own version (a test double) gets the fallback's.
+    version = (
+        JUDGE_PROMPT_VERSION if is_judge else getattr(model, "prompt_version", T2_PROMPT_VERSION)
+    )
     verifier = VerifierInfo(
         method="judge" if is_judge else "decision_model", model=model.name, version=version
     )

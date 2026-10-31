@@ -28,6 +28,7 @@ class LLMFallback:
         self.abstain = abstain
         self.max_tokens = max_tokens
         self.name = f"llm_fallback:{model.name}"
+        self.prompt_version = PROMPT_VERSION
         # The cached choice depends on the abstain threshold and the prompt too.
         inner = getattr(model, "cache_id", model.name)
         self.cache_id = f"{self.name}|{inner}|{PROMPT_VERSION}|abstain={abstain}"

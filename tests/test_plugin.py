@@ -209,3 +209,20 @@ def test_level_change_reaches_a_running_session(project: Path, adr_bin: Path) ->
     finally:
         os.environ.pop("CLAUDE_PROJECT_DIR")
         subprocess.run([bin_, "stop", "--project", str(project)], capture_output=True)
+
+
+def test_the_first_session_asks_for_setup(project: Path, adr_bin: Path) -> None:
+    """Without a config every model role is off; the user is told, once per session
+    start, to run /adr:setup. After setup the plain message returns."""
+    bin_ = str(adr_bin)
+    os.environ["CLAUDE_PROJECT_DIR"] = str(project)
+    try:
+        first = json.loads(_run("session-start.sh", adr_bin=bin_))["systemMessage"]
+        assert first.startswith("ADR on (level: advise), deterministic checks only")
+        assert "/adr:setup" in first and "critic" in first
+        _run("run.sh", "setup", "--level", "advise", adr_bin=bin_, cwd=project)
+        later = json.loads(_run("session-start.sh", adr_bin=bin_))["systemMessage"]
+        assert later.startswith("ADR on (level: advise).") and "/adr:setup" not in later
+    finally:
+        os.environ.pop("CLAUDE_PROJECT_DIR")
+        subprocess.run([bin_, "stop", "--project", str(project)], capture_output=True)

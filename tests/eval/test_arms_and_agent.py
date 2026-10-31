@@ -214,3 +214,37 @@ def test_a_session_that_carries_on_adds_up_its_turns() -> None:
     assert final is not None
     assert (final["num_turns"], final["duration_ms"]) == (26, 356831)
     assert final["total_cost_usd"] == 0.0233  # already a running total
+
+
+def test_decomposer_arms_add_request_claims_only_where_named(tmp_path: Path) -> None:
+    from adr.eval.arms import check_tier_models
+
+    models = cfg.Config(
+        decomposer=cfg.ModelRole(model="anthropic:claude-sonnet-5-5"),
+        decision=cfg.DecisionRole(backend="openai_decisions", model="gpt-6-luna"),
+    )
+    configure_workspace(ARMS["gate+d+t2"], tmp_path / "d", models)
+    written = cfg.read_file(tmp_path / "d")
+    assert written.decomposer is not None and written.decision is not None
+    assert written.decomposer.model == "anthropic:claude-sonnet-5-5"
+    configure_workspace(ARMS["gate+t2"], tmp_path / "t2", models)
+    assert cfg.read_file(tmp_path / "t2").decomposer is None  # no "d", no decomposer
+    check_tier_models([ARMS["gate+d"]], models)
+    with pytest.raises(ValueError, match="needs a decomposer"):
+        check_tier_models([ARMS["advise+d"]], cfg.Config())
+
+
+def test_critic_arms_need_and_get_a_critic(tmp_path: Path) -> None:
+    from adr.eval.arms import check_tier_models
+
+    models = cfg.Config(
+        decomposer=cfg.ModelRole(model="anthropic:claude-sonnet-5-5"),
+        critic=cfg.ModelRole(model="openai:gpt-6-sol"),
+    )
+    configure_workspace(ARMS["gate+d+c"], tmp_path / "c", models)
+    written = cfg.read_file(tmp_path / "c")
+    assert written.critic is not None and written.critic.model == "openai:gpt-6-sol"
+    configure_workspace(ARMS["gate+d"], tmp_path / "d", models)
+    assert cfg.read_file(tmp_path / "d").critic is None
+    with pytest.raises(ValueError, match="needs a critic"):
+        check_tier_models([ARMS["gate+d+c"]], cfg.Config(decomposer=models.decomposer))

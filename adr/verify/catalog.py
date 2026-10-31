@@ -23,7 +23,7 @@ import fnmatch
 import hashlib
 import re
 import subprocess
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
@@ -337,6 +337,22 @@ CATALOG: dict[str, CheckKind] = {
         ),
     ]
 }
+
+
+def model_only(kinds: Iterable[str]) -> bool:
+    """Whether checks of these kinds can only be settled by a model tier. Until that
+    model is calibrated such a claim advises and never blocks (the runtime's
+    completion check), so it doesn't count against "every required claim
+    supported" either (the eval's coverage and the miner)."""
+    kinds = list(kinds)
+    return bool(kinds) and all(k in CATALOG and CATALOG[k].runs == "model" for k in kinds)
+
+
+def unsettled_model_only(claim: dict[str, Any]) -> bool:
+    """A recorded claim (its JSON) only a model can settle, and not yet settled."""
+    return claim["status"] in ("open", "uncertain") and model_only(
+        s["kind"] for s in claim.get("check_plan") or []
+    )
 
 
 class UnknownCheck(ValueError):
