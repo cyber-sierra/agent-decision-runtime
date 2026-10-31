@@ -179,3 +179,11 @@ def test_an_invariant_holds_at_every_step(runtime: Runtime, tmp_path: Path) -> N
     s.edit("deploy/prod.env", "DB=prod\n")
     v = s.risky("./migrate.sh")
     assert v.decision != "allow" and v.claim_ids == ["s/d/only_these_files"]
+
+
+def test_a_first_step_is_not_held_to_its_own_claim(runtime: Runtime, tmp_path: Path) -> None:
+    # Nothing names step 1 as a later step; matching an order claim's earlier side
+    # places it there, so it is held to nothing before it.
+    s = StepSession(runtime, _process(), tmp_path)
+    s.start()
+    assert s.risky("pg_dump db | aws s3 cp - s3://b/backup.sql").decision == "allow"

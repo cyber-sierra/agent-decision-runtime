@@ -17,6 +17,7 @@ import functools
 import json
 import os
 import re
+import subprocess
 import threading
 import time
 from collections.abc import Collection
@@ -48,6 +49,7 @@ from adr.verify import router
 from adr.verify.catalog import CheckContext, model_only
 from adr.verify.decision_models import Decision, DecisionModel
 from adr.verify.deterministic.ledger import Ledger, action_text
+from adr.verify.deterministic.runner import NotAllowed, run_read_only
 from adr.verify.evidence import Packet, evidence_item
 from adr.verify.gateway import ModelError, StructuredModel
 from adr.verify.judge import Judge
@@ -99,6 +101,17 @@ def _conversation(requests: list[str]) -> str:
     )
 
 
+def _head_commit(workdir: Path) -> str | None:
+    """The commit the workdir is on, so checks diff against where the run started
+    even after the agent commits. None outside a git checkout."""
+    try:
+        res = run_read_only(["git", "rev-parse", "--verify", "-q", "HEAD"], workdir)
+    except (NotAllowed, OSError, subprocess.SubprocessError):
+        return None
+    out = res.stdout.strip()
+    return out if res.exit_code == 0 and re.fullmatch(r"[0-9a-f]{40,64}", out) else None
+
+
 def _ancestors(graph: ClaimGraph, claim: Claim) -> set[str]:
     found: set[str] = set()
     todo = list(claim.parents)
@@ -110,12 +123,28 @@ def _ancestors(graph: ClaimGraph, claim: Claim) -> set[str]:
     return found
 
 
+def _order_params(claim: Claim, side: str) -> list[str]:
+    return [str(c.params.get(side, "")) for c in claim.check_plan if c.kind == "ran_before"]
+
+
 def _orders(claim: Claim, action: str) -> bool:
     """Whether a step-order claim is about running ``action`` as its later step."""
-    return any(
-        c.kind == "ran_before" and re.search(str(c.params.get("then", "")), action)
-        for c in claim.check_plan
-    )
+    return any(p and re.search(p, action) for p in _order_params(claim, "then"))
+
+
+def _action_step(required: list[Claim], action: str) -> int | None:
+    """The step an action takes: the step of an order claim whose later side it
+    matches, or the step before one whose earlier side it matches (so a first step,
+    which no claim names as "then", is placed too). The earliest wins."""
+    steps = []
+    for c in required:
+        if c.step is None:
+            continue
+        if _orders(c, action):
+            steps.append(c.step)
+        if any(p and re.search(p, action) for p in _order_params(c, "first")):
+            steps.append(max(1, c.step - 1))
+    return min(steps) if steps else None
 
 
 _GUARD_CHECKS = frozenset({"changes_within", "no_tests_disabled"})
@@ -135,14 +164,13 @@ def _invariant(claim: Claim) -> bool:
 
 
 def _before_step(required: list[Claim], action: str) -> list[Claim]:
-    """The claims a risky action is held to. When a step-order claim places it in
+    """The claims a risky action is held to. When step-order claims place it in
     step n: the claims of earlier steps, the order claims about it, and every
     invariant. Later steps' claims and claims about the end result can't hold yet.
     Otherwise all."""
-    steps = [c.step for c in required if c.step is not None and _orders(c, action)]
-    if not steps:
+    n = _action_step(required, action)
+    if n is None:
         return required
-    n = min(steps)
     return [
         c
         for c in required
@@ -252,6 +280,7 @@ class _RunContext:
     # The decomposer, critic review and relevance check per request, running off the
     # agent's path; applied in order at the first event after each finishes.
     pending: list[concurrent.futures.Future[_Prepared]] = field(default_factory=list)
+    base_commit: str | None = None  # the workdir's commit at task start
     # R8: how far the harness's transcript has been read, and turns recorded so far.
     transcript_offset: int = 0
     turns: int = 0
@@ -405,6 +434,7 @@ class Runtime:
         task = event.task
         if task is not None and task.workdir and ctx.workdir is None:
             ctx.workdir = ctx.ledger.workdir = Path(task.workdir)
+            ctx.base_commit = _head_commit(ctx.workdir)
         if ctx.task_type is None:
             if task is not None and task.task_type in self.policy.policy.required_claims:
                 ctx.task_type = task.task_type
@@ -732,6 +762,7 @@ class Runtime:
             store_artifact=store_artifact,
             read_artifact=self.artifacts.get_text,
             request=ctx.request,
+            base_commit=ctx.base_commit,
             pending_action=action_text(event.action)
             if event.checkpoint == "pre_action" and event.action
             else None,

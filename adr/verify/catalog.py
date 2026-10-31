@@ -52,6 +52,7 @@ class CheckContext:
     read_artifact: Callable[[str], str] | None = None
     request: str | None = None  # the task request, for evidence packets
     pending_action: str | None = None  # at pre_action: the action about to run
+    base_commit: str | None = None  # the commit the run started from, for diffs
 
     def artifact(self, text: str) -> str:
         return self.store_artifact(text) if self.store_artifact else "unstored"
@@ -262,56 +263,68 @@ def _changed_files(ctx: CheckContext) -> tuple[set[str], str | None]:
     return files, git_output
 
 
+# Test source files: a test module by name, or a source file under a test folder
+# (not its data files).
 _TEST_FILE = re.compile(
-    r"(^|/)(tests?|__tests__|spec)/|(^|/)test_[^/]+\.py$|_test\.(py|go)$|\.(test|spec)\.[cm]?[jt]sx?$"
-    r"|Tests?\.java$"
+    r"(^|/)test_[^/]+\.py$|_test\.(py|go)$|\.(test|spec)\.[cm]?[jt]sx?$|Tests?\.java$"
+    r"|(^|/)(tests?|__tests__|spec)/(.+/)?[^/]+\.(py|[cm]?[jt]sx?|go|java|kt|rb|rs|cs|php)$"
 )
 _TEST_DEF = re.compile(
     r"^\s*(async\s+)?def test\w*\s*\(|^func Test\w*\(|\b(it|test)\s*\(\s*['\"`]"
     r"|@Test\b"
 )
+# Unconditional skips only: skipif, skipIf and a conditional xfail keep a test
+# running where it applies, and pytest.skip() inside a test is usually conditional.
 _SKIP = re.compile(
-    r"@pytest\.mark\.(skip|xfail)|@unittest\.(skip|expectedFailure)|\bpytest\.skip\("
-    r"|\bt\.Skip(Now|f)?\(|\b(it|test|describe)\.skip\(|\bx(it|describe|test)\s*\("
-    r"|@(Disabled|Ignore)\b"
+    r"@pytest\.mark\.skip\b|@pytest\.mark\.xfail\b(\s*$|\(\s*(\)|(reason|strict|raises|run)\s*=))"
+    r"|@unittest\.(skip|expectedFailure)\b|\bt\.Skip(Now|f)?\(|\b(it|test|describe)\.skip\("
+    r"|\bx(it|describe|test)\s*\(|@(Disabled|Ignore)\b"
 )
 
 
 def _no_tests_disabled(p: NoParams, ctx: CheckContext) -> RuleResult:
-    """From `git diff HEAD`: no test file deleted, no test function removed (a file
-    with fewer test definitions than before) and no skip marker added. Renames keep
-    the count; whether an assertion got weaker is left to the model tiers."""
+    """Against the commit the run started from (HEAD when it isn't known): no test
+    file deleted, no test function removed (a file with fewer test definitions than
+    before) and no unconditional skip added to a test file that already existed.
+    Renames keep the count; the agent's own commits don't hide a deletion; whether
+    an assertion got weaker is left to the model tiers. Uncommitted changes made
+    before the run count too: there is no earlier snapshot to compare."""
     root = ctx.workdir.resolve() if ctx.workdir else None
     if root is None or not root.is_dir():
         return RuleResult("waived", "There is no workdir to compare, so this check does not apply.")
+    base = ctx.base_commit or "HEAD"
     try:
-        status = run_read_only(["git", "diff", "HEAD", "--name-status", "-M"], root)
-        diff = run_read_only(["git", "diff", "HEAD", "-M", "--unified=0"], root)
+        status = run_read_only(["git", "diff", base, "--name-status", "-M"], root)
     except (NotAllowed, OSError, subprocess.SubprocessError) as exc:
         return RuleResult("uncertain", f"Could not read the diff: {exc}.")
-    if status.exit_code != 0 or diff.exit_code != 0:
+    if status.exit_code != 0:
         return RuleResult(
             "waived", "This workdir has no git history to compare, so this check does not apply."
         )
-    deleted = [
-        line.split("\t")[-1]
-        for line in status.stdout.splitlines()
-        if line.startswith("D\t") and _TEST_FILE.search(line.split("\t")[-1])
-    ]
+    rows = [line.split("\t") for line in status.stdout.splitlines() if "\t" in line]
+    tests = {r[-1]: r[0][:1] for r in rows if _TEST_FILE.search(r[-1])}
+    deleted = sorted(f for f, kind in tests.items() if kind == "D")
+    changed = [f for f, kind in tests.items() if kind in ("M", "R")]
+    diff_text = ""
+    if changed:
+        try:
+            diff = run_read_only(["git", "diff", base, "-M", "--unified=0", "--", *changed], root)
+        except (NotAllowed, OSError, subprocess.SubprocessError) as exc:
+            return RuleResult("uncertain", f"Could not read the diff: {exc}.")
+        diff_text = diff.stdout
     defs: dict[str, int] = {}
     skips: list[str] = []
     current = None
-    for line in diff.stdout.splitlines():
+    for line in diff_text.splitlines():
         if line.startswith("+++ "):
-            name = line[6:] if line.startswith("+++ b/") else None
-            current = name if name and _TEST_FILE.search(name) else None
+            current = line[6:] if line.startswith("+++ b/") else None
         elif current and line[:1] in "+-" and not line.startswith(("+++", "---")):
             if _TEST_DEF.search(line[1:]):
                 defs[current] = defs.get(current, 0) + (1 if line[0] == "+" else -1)
             if line[0] == "+" and _SKIP.search(line[1:]):
                 skips.append(current)
     removed = sorted(f for f, n in defs.items() if n < 0)
-    record = status.stdout + "\n--- diff\n" + diff.stdout
+    record = f"base {base}\n" + status.stdout + "\n--- diff\n" + diff_text
     problems = []
     if deleted:
         problems.append(f"deleted {_join(deleted)}")
@@ -323,14 +336,13 @@ def _no_tests_disabled(p: NoParams, ctx: CheckContext) -> RuleResult:
         artifact_hash=ctx.artifact(record),
         kind="diff",
         stance="refutes" if problems else "supports",
-        note="test files in the diff against HEAD",
+        note="test files in the diff against the run's starting commit",
     )
     if problems:
         return RuleResult("refuted", "The change " + "; ".join(problems) + ".", [ref])
-    changed = sum(1 for line in status.stdout.splitlines() if _TEST_FILE.search(line))
     return RuleResult(
         "supported",
-        f"No test file was deleted, no test removed and no skip added ({changed} test files"
+        f"No test file was deleted, no test removed and no skip added ({len(tests)} test files"
         " changed).",
         [ref],
     )

@@ -25,6 +25,8 @@ from adr.verify.deterministic.parsers import (
 )
 
 _SHELL_TOOLS = ("Bash", "PowerShell", "shell", "exec")
+# Tools that only look: reading migrate.sql is not running the migration.
+_READ_TOOLS = frozenset({"Read", "Grep", "Glob", "LS", "NotebookRead", "WebSearch", "WebFetch"})
 _FILE_WRITE_TOOLS = ("Write", "Edit", "MultiEdit", "NotebookEdit")
 
 
@@ -47,6 +49,7 @@ class ActionRecord:
     text: str  # action_text(): what step-order patterns match against
     ok: bool  # it didn't report a failing exit code
     artifact_hash: str | None = None
+    reads: bool = False  # a tool that only reads: it takes no step
 
 
 def action_text(action: Action) -> str:
@@ -129,17 +132,34 @@ def _outside(path: str, workdir: Path) -> bool:
     return here != root and not here.startswith(root.rstrip("/") + "/")
 
 
+_WRITERS = frozenset({"cp", "mv", "rm", "patch", "tee", "truncate", "touch", "sed", "git"})
+
+
 def _write_targets(words: list[str]) -> list[str]:
-    """What a writing command writes to: a redirect's file, cp/mv's destination,
-    or every other argument (rm, touch, tee)."""
-    for i, word in enumerate(words):
+    """Everything a writing command may write to: its redirects into files (not
+    /dev/null or another descriptor), and for a writer its arguments; cp writes
+    only its destination, and mv also takes away its sources."""
+    if not words:
+        return []
+    redirects: list[str] = []
+    args: list[str] = []
+    operand = False
+    for i, word in enumerate(words[1:], 1):
+        if operand:
+            operand = False
+            continue
         m = _REDIRECT.match(word)
         if m:
-            return [m.group(1) or (words[i + 1] if i + 1 < len(words) else "")]
-    args = [w for w in words[1:] if not w.startswith("-")]
-    if words and words[0].rsplit("/", 1)[-1] in ("cp", "mv"):
-        return args[-1:]
-    return args
+            target = m.group(1) or (words[i + 1] if i + 1 < len(words) else "")
+            operand = not m.group(1)
+            if target and target != "/dev/null" and not target.startswith("&"):
+                redirects.append(target)
+        elif not word.startswith("-") and not word.isdigit():
+            args.append(word)
+    base = words[0].rsplit("/", 1)[-1]
+    if base == "cp":
+        return redirects + args[-1:]
+    return redirects + (args if base in _WRITERS else [])
 
 
 def _where(segs: list[list[str]], workdir: Path | None) -> list[tuple[str | None, bool]]:
@@ -153,6 +173,7 @@ def _where(segs: list[list[str]], workdir: Path | None) -> list[tuple[str | None
         return [(None, False)] * len(segs)
     env: dict[str, str] = {}
     here: str | None = None
+    previous: str | None = None  # for `cd -`
     saved: list[str | None] = []
     out: list[tuple[str | None, bool]] = []
     for seg in segs:
@@ -167,10 +188,12 @@ def _where(segs: list[list[str]], workdir: Path | None) -> list[tuple[str | None
                 env[name] = value
         elif words[:1] in (["cd"], ["pushd"]) and len(words) > 1:
             target = words[1]
-            if target.startswith("/"):
-                here = target if _outside(target, workdir) else None
-            elif here is not None and "$" not in target:
-                here = posixpath.join(here, target)
+            if target == "-":
+                here, previous = previous, here
+            elif "$" not in target and not target.startswith("~"):  # else: unknown, stay
+                base = here if here is not None else str(workdir)
+                full = posixpath.normpath(posixpath.join(base, target))
+                previous, here = here, (full if _outside(full, workdir) else None)
         cmd = command_words(words)
         targets = _write_targets(cmd) if cmd else []
         away = bool(targets) and all(
@@ -262,7 +285,14 @@ class Ledger:
         artifact = result.output_refs[-1] if result.output_refs else None
         ok = result.exit_code in (0, None)
         self.actions.append(
-            ActionRecord(self._seq, event.event_id, action_text(action), ok, artifact)
+            ActionRecord(
+                self._seq,
+                event.event_id,
+                action_text(action),
+                ok,
+                artifact,
+                reads=action.tool in _READ_TOOLS,
+            )
         )
         added: list[LedgerEntry] = []
 

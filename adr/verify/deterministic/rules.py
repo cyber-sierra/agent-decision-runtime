@@ -90,30 +90,44 @@ def _action_ref(
 
 def ran_before(ledger: Ledger, first: str, then: str, pending: str | None = None) -> RuleResult:
     """Step order: an action matching ``first`` succeeded before the first action
-    matching ``then`` (regexes over action_text). ``pending`` is the action about to
+    matching ``then`` (regexes over action_text). Tools that only read take no step.
+    One command can hold both steps (`pg_dump ... && ./migrate.sh`): then the
+    ``first`` match must come earlier in it. ``pending`` is the action about to
     run, so the gate can stop a step taken too early, before it happens."""
-    thens = [a for a in ledger.actions if re.search(then, a.text)]
-    upto = thens[0].seq if thens else None
-    firsts = [
-        a
-        for a in ledger.actions
-        if a.ok and re.search(first, a.text) and (upto is None or a.seq < upto)
-    ]
+    steps = [a for a in ledger.actions if not a.reads]
+
+    def earlier_in(text: str) -> bool:
+        f, t = re.search(first, text), re.search(then, text)
+        return bool(f and t and f.start() < t.start())
+
+    def firsts_before(seq: float) -> list[ActionRecord]:
+        return [a for a in steps if a.ok and a.seq < seq and re.search(first, a.text)]
+
+    thens = [a for a in steps if re.search(then, a.text)]
     if thens:
+        later = thens[0]
+        firsts = firsts_before(later.seq)
+        if later.ok and earlier_in(later.text):
+            return RuleResult(
+                "supported",
+                f"`{_clip(later.text)}` ran both steps in order.",
+                [_action_ref(later, "supports", "both steps, in order")],
+            )
         if firsts:
             return RuleResult(
                 "supported",
-                f"`{_clip(firsts[0].text)}` succeeded before `{_clip(thens[0].text)}` ran.",
+                f"`{_clip(firsts[0].text)}` succeeded before `{_clip(later.text)}` ran.",
                 [
                     _action_ref(firsts[0], "supports", "the earlier step"),
-                    _action_ref(thens[0], "supports", "the later step"),
+                    _action_ref(later, "supports", "the later step"),
                 ],
             )
         return RuleResult(
             "refuted",
-            f"`{_clip(thens[0].text)}` ran before anything matching /{first}/ succeeded.",
-            [_action_ref(thens[0], "refutes", "the later step ran first")],
+            f"`{_clip(later.text)}` ran before anything matching /{first}/ succeeded.",
+            [_action_ref(later, "refutes", "the later step ran first")],
         )
+    firsts = firsts_before(float("inf"))
     if pending is not None and re.search(then, pending):
         if firsts:
             return RuleResult(
@@ -121,6 +135,8 @@ def ran_before(ledger: Ledger, first: str, then: str, pending: str | None = None
                 f"`{_clip(firsts[0].text)}` succeeded, so `{_clip(pending)}` may run now.",
                 [_action_ref(firsts[0], "supports", "the earlier step")],
             )
+        if earlier_in(pending):
+            return RuleResult("supported", f"`{_clip(pending)}` runs both steps in order.")
         return RuleResult(
             "refuted",
             f"`{_clip(pending)}` would run before anything matching /{first}/ has succeeded.",
@@ -156,11 +172,23 @@ def _latest_result(entries: list[LedgerEntry], name: str) -> tuple[LedgerEntry, 
     return found
 
 
+# Commands that make a copy of the original code: an archive or worktree of a
+# commit, a file shown from a commit, a clone, or a recursive copy.
+_MAKES_COPY = re.compile(
+    r"\bgit\s+(-C\s+\S+\s+)?(archive|worktree\s+add|clone)\b|\bgit\s+(-C\s+\S+\s+)?show\s+\S*:"
+    r"|\bcp\s+(-\S*\s+)*-[a-zA-Z]*[rRa]"
+)
+
+
 def _copy_failures(ledger: Ledger) -> dict[str, LedgerEntry]:
     """Per test, the first run outside the working tree where it failed: the agent
-    ran it on a copy of the original code to show the bug."""
+    ran it on a copy of the original code to show the bug. Only once the run shows
+    such a copy being made, at or before that run; a failure in some other folder
+    proves nothing about this code."""
     failed: dict[str, LedgerEntry] = {}
     for entry in ledger.copy_runs():
+        if not any(a.seq <= entry.seq and _MAKES_COPY.search(a.text) for a in ledger.actions):
+            continue
         run = entry.test_run
         assert run is not None
         names = run.failing() if run.cases else ([] if run.ok else [f"`{run.command}`"])

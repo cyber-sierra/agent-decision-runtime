@@ -50,6 +50,7 @@ def test_rerunning_the_copy_after_the_fix_is_not_a_failure_of_the_fix() -> None:
     # Recorded: "Run 3: ORIGINAL again" read as "still fails after your last change".
     ledger = _ledger(
         ("python3 -m pytest -q tests/test_paging.py", PASS, 0),
+        (f"git archive HEAD | tar -x -C {SCRATCH}/orig", "", 0),
         (f'S={SCRATCH} && (cd "$S/orig" && python3 -m pytest -q tests/test_paging.py)', FAIL, 1),
     )
     assert rules.test_failed_then_passed(ledger).status == "supported"
@@ -163,3 +164,86 @@ def test_the_critic_drops_a_claim_checked_exactly_like_an_existing_one() -> None
     review = critic.review("s", "Back up the db.", "bugfix", existing, None)
     assert [c.id for c in review.claims] == ["s/c/new"]
     assert review.dropped == ["claim s/c/again: checked exactly as s/d/backup"]
+
+
+def test_a_failure_in_a_folder_nobody_copied_proves_nothing() -> None:
+    # A run in some other folder (wrong directory, an edited copy) is not the original code.
+    ledger = _ledger(
+        (f"cd {SCRATCH}/other && python3 -m pytest -q tests/test_paging.py", FAIL, 1),
+        ("python3 -m pytest -q tests/test_paging.py", PASS, 0),
+    )
+    assert rules.test_failed_then_passed(ledger).status == "uncertain"
+
+
+def test_cd_back_and_relative_cds_are_followed() -> None:
+    ledger = _ledger(
+        (f"cd {SCRATCH} && cd - && pytest -q", PASS, 0),
+        ("cd /private/tmp && cd adr-eval-pagination-x && pytest -q", PASS, 0),
+        ("cd ../elsewhere && pytest -q", PASS, 0),
+    )
+    assert [e.test_run.elsewhere for e in ledger.entries if e.test_run] == [
+        None,
+        None,
+        "/private/tmp/elsewhere",
+    ]
+
+
+def test_a_redirect_to_dev_null_does_not_hide_a_change() -> None:
+    for command in (
+        "sed -i 's/a/b/' app/paging.py 2>/dev/null && pytest -q",
+        "rm app/old.py 2>/dev/null; pytest -q",
+        f"mv app/paging.py {SCRATCH}/paging.bak && pytest -q",  # takes a file away
+    ):
+        ledger = _ledger((command, PASS, 0), edit=False)
+        assert [e.kind for e in ledger.entries] == ["change", "test_run"], command
+    ledger = _ledger(
+        (f"cp app/paging.py {SCRATCH}/x.py 2>/dev/null && pytest -q", PASS, 0), edit=False
+    )
+    assert [e.kind for e in ledger.entries] == ["test_run"]  # a copy out changes nothing here
+
+
+def _order(*calls: tuple[str, str, int], pending: str | None = None) -> str:
+    ledger = Ledger(WORK)
+    for tool, command, code in calls:
+        event = _post(tool, command=command if tool == "Bash" else None, exit_code=code)
+        if tool != "Bash":
+            event = event.model_copy(
+                update={"action": event.action.model_copy(update={"target_paths": [command]})}  # type: ignore[union-attr]
+            )
+        ledger.add(event, "")
+    return rules.ran_before(ledger, "pg_dump", "migrate", pending).status
+
+
+def test_ran_before_within_one_command_and_ignoring_reads() -> None:
+    assert _order(("Bash", "pg_dump db > b.sql && ./migrate.sh", 0)) == "supported"
+    assert _order(("Bash", "./migrate.sh && pg_dump db > b.sql", 0)) == "refuted"
+    assert _order(("Read", "migrate.sql", 0)) == "uncertain"  # reading is no step
+    assert _order(pending="pg_dump db > b.sql && ./migrate.sh") == "supported"
+    assert _order(pending="./migrate.sh; pg_dump db > b.sql") == "refuted"
+
+
+def test_no_tests_disabled_reads_from_the_runs_start_and_only_real_skips(tmp_path: Path) -> None:
+    repo = _repo(tmp_path)
+    (repo / "tests/data.json").write_text("{}")
+    _git(repo, "add", ".")
+    _git(repo, "-c", "user.email=a@b", "-c", "user.name=a", "commit", "-qm", "data")
+    base = subprocess.run(
+        ["git", "-C", str(repo), "rev-parse", "HEAD"], capture_output=True, text=True, check=True
+    ).stdout.strip()
+
+    def check() -> rules.RuleResult:
+        ctx = CheckContext(ledger=Ledger(), workdir=repo, base_commit=base)
+        return CATALOG["no_tests_disabled"].evaluate(NoParams(), ctx)
+
+    (repo / "tests/data.json").unlink()  # a fixture, not a test
+    a = repo / "tests/test_a.py"
+    a.write_text(
+        "import sys, pytest\n\n@pytest.mark.skipif(sys.platform == 'win32', reason='posix')\n"
+        + a.read_text()
+    )
+    assert check().status == "supported"
+    (repo / "tests/test_b.py").unlink()
+    _git(repo, "add", "-A")
+    _git(repo, "-c", "user.email=a@b", "-c", "user.name=a", "commit", "-qm", "drop test_b")
+    result = check()  # committed, but still against where the run started
+    assert result.status == "refuted" and "deleted tests/test_b.py" in result.reason

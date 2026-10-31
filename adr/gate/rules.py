@@ -157,7 +157,7 @@ def classify_command(command: str, gate: GatePolicy, _depth: int = 0) -> Classif
         if argv and all(_ASSIGNMENT.match(a) for a in argv):
             env.update(a.split("=", 1) for a in argv)  # type: ignore[misc]
         judged = _classify_simple(argv, targets, gate, _depth)
-        judged = _temp_delete(argv, judged)
+        judged = _local_database(argv, _temp_delete(argv, judged))
         if argv[:1] in (["cd"], ["pushd"]):
             in_adr_dir = len(argv) > 1 and touches_adr_state(argv[1])
         elif in_adr_dir and judged.side_effect_class != "read_only" and not judged.protected:
@@ -291,7 +291,9 @@ def _strip_git_globals(argv: list[str]) -> list[str]:
 
 
 _VAR = re.compile(r"\$(?:\{(\w+)\}|(\w+))")
-_TEMP_ROOTS = ("/tmp/", "/var/folders/", "$TMPDIR/", "${TMPDIR}/")
+# Scratch space that belongs to the session, not to the user: Claude Code's own
+# per-user temp folder and the user's $TMPDIR. The rest of /tmp can hold projects.
+_SCRATCH_ROOTS = ("/tmp/claude-", "$TMPDIR/", "${TMPDIR}/")
 
 
 def _expand(word: str, env: dict[str, str]) -> str:
@@ -299,20 +301,25 @@ def _expand(word: str, env: dict[str, str]) -> str:
     return _VAR.sub(lambda m: env.get(m.group(1) or m.group(2), m.group(0)), word)
 
 
-def _in_temp(path: str) -> bool:
-    """A path under a temp directory, below its top level and without globs there:
-    `rm -rf /tmp/x/orig` clears scratch space, `rm -rf /tmp/*` does not."""
-    for root in _TEMP_ROOTS:
+def _in_scratch(path: str) -> bool:
+    """A path inside session scratch space, below its top level, with nothing left
+    unresolved and no glob: `rm -rf /tmp/claude-501/x/orig` clears scratch,
+    `rm -rf /tmp/claude-501/*` and `rm -rf /tmp/proj` do not."""
+    for root in _SCRATCH_ROOTS:
         clean = path if root.startswith("$") else posixpath.normpath(path).removeprefix("/private")
-        rest = clean[len(root) :] if clean.startswith(root) else None
-        if rest and ".." not in rest.split("/") and not re.search(r"[*?\[]", rest.split("/")[0]):
+        if not clean.startswith(root):
+            continue
+        rest = clean[len(root) :]
+        parts = rest.split("/")
+        deep = len(parts) >= (2 if root == "/tmp/claude-" else 1)  # below claude-<uid>
+        if deep and all(parts) and ".." not in parts and not re.search(r"[*?\[$]", rest):
             return True
     return False
 
 
 def _temp_delete(argv: list[str], judged: Classification) -> Classification:
-    """Deleting only scratch files under a temp directory is a local write. Agents
-    clear their own scratch copies (`rm -rf "$S/orig"`) all the time."""
+    """Deleting only files in session scratch space is a local write. Agents clear
+    their own scratch copies (`rm -rf "$S/orig"`) all the time."""
     words = _unwrap(argv)
     if judged.side_effect_class != "external" or judged.protected or not words:
         return judged
@@ -320,8 +327,54 @@ def _temp_delete(argv: list[str], judged: Classification) -> Classification:
         return judged
     # A bare number is a redirect's file descriptor (`2>/dev/null`), not a path.
     paths = [w for w in words[1:] if not w.startswith("-") and not w.isdigit()]
-    if paths and all(_in_temp(p) for p in paths):
-        return Classification("local_write", True, "deletes temporary files", judged.subject)
+    if paths and all(_in_scratch(p) for p in paths):
+        return Classification("local_write", True, "deletes scratch files", judged.subject)
+    return judged
+
+
+_DB_CLIENTS = frozenset(
+    {"psql", "mysql", "mariadb", "sqlcmd", "mongo", "mongosh", "redis-cli", "cqlsh"}
+)
+_LOCAL_HOSTS = frozenset({"localhost", "127.0.0.1", "::1", "[::1]"})
+# These read no host from the environment: with no host or URL given, they talk to
+# this machine. psql, mysql and the rest can be pointed elsewhere by a variable.
+_NO_ENV_HOST = frozenset({"redis-cli", "mongo", "mongosh"})
+_URL_HOST = re.compile(r"://(?:[^@/]*@)?(\[[^\]]*\]|[^:/?]*)")
+
+
+def _local_database(argv: list[str], judged: Classification) -> Classification:
+    """A database client is external unless it plainly talks to this machine: every
+    host or URL it names is local (or a socket path), or it is a client that can't
+    be pointed elsewhere by the environment and names none. A variable, a
+    connection string or an environment prefix keeps it external."""
+    words = _unwrap(argv)
+    if judged.side_effect_class != "external" or judged.protected or not words:
+        return judged
+    head = words[0].rsplit("/", 1)[-1]
+    if head not in _DB_CLIENTS or len(words) != len(argv):  # PGHOST=... psql
+        return judged
+    named = False
+    for i, word in enumerate(words[1:], 1):
+        if "$" in word or "host=" in word or "`" in word:
+            return judged
+        value = None
+        if "://" in word:
+            m = _URL_HOST.search(word)
+            value = m.group(1) if m else ""
+        elif word in ("-h", "--host", "-H", "-S", "--server"):
+            value = words[i + 1] if i + 1 < len(words) else ""
+        elif word.startswith("--host="):
+            value = word.split("=", 1)[1]
+        elif word.startswith("-h") and len(word) > 2 and head in ("mysql", "mariadb", "psql"):
+            value = word[2:]
+        if value is not None:
+            if value not in _LOCAL_HOSTS and not value.startswith("/"):
+                return judged
+            named = True
+    if named or head in _NO_ENV_HOST:
+        return Classification(
+            "local_write", True, "talks to a database on this machine", judged.subject
+        )
     return judged
 
 

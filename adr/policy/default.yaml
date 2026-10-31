@@ -261,9 +261,9 @@ gate:
         why: changes GitHub
       - match: '(mail|mailx|sendmail|mutt|msmtp) '
         why: sends email
-      # Without a host these clients talk to this machine; only a named remote host counts.
-      - match: '(psql|mysql|mariadb|sqlcmd|mongo|mongosh|redis-cli|cqlsh) (.* )?((-h|-H|-S|--host)[ =]?(?!(localhost|127\.0\.0\.1|::1|\[::1\]|/)\b)\S|\w+(\+srv)?://(?!(localhost|127\.0\.0\.1)\b))'
-        why: talks to a database on another machine
+      # A client plainly talking to this machine is let through in code (adr/gate/rules.py).
+      - match: '(psql|mysql|mariadb|sqlcmd|mongo|mongosh|redis-cli|cqlsh)( |$)'
+        why: talks to a database, which may not be local
       - match: '(shutdown|reboot|halt|poweroff|launchctl|systemctl (stop|disable|mask|restart)|kill -9 1)\b'
         why: changes the machine itself
     unknown: local_write  # builds, test runs and scripts
