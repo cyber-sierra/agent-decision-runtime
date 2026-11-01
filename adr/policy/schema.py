@@ -14,6 +14,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 from adr.core.claims import ClaimKind
 from adr.core.events import SideEffectClass
 from adr.core.verdict import CheckSpec
+from adr.verify.applicability import Condition
 from adr.verify.catalog import validate_spec
 
 
@@ -39,6 +40,9 @@ class ClaimTemplate(_Model):
     # Words in the agent's final message that mean it is asserting this claim.
     agent_keywords: list[str] = Field(default_factory=list)
     do: str  # the one check the agent is asked to run when the claim has a gap
+    # The claim exists only while every condition holds, because its evidence can't
+    # exist otherwise (adr/verify/applicability.py). Empty: always.
+    applies_when: list[Condition] = Field(default_factory=list)
 
     @field_validator("checks")
     @classmethod
@@ -81,10 +85,14 @@ class DecomposerPolicy(_Model):
     # False: decomposer claims are advisory and never block completion.
     allow_required: bool = True
     max_tokens: int = 4000
-    timeout_s: float = 8.0
+    timeout_s: float = 30.0  # one call per task, prepared off the agent's path
     # Extra rules appended to the decomposer's instructions. Policy, not code, so the
     # learning loop can tune how claims are found (revision R6).
     guidance: str = ""
+    # Failure-mode categories, label -> what it covers: prompts the decomposer and
+    # critic turn into concrete claims for each task, not claims themselves. The
+    # learning loop grows it from labels they keep proposing (revision R9).
+    failure_modes: dict[str, str] = Field(default_factory=dict)
 
 
 class CriticPolicy(_Model):

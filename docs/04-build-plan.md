@@ -98,11 +98,49 @@ Model verdicts can block only once calibrated, so outcome-labelled runs are the 
 - `/adr:setup` adds the critic as a role, and stops saying it stays off until M4.
 - **Status (2026-10-30): built.** With no `.adr/adr.yaml`, the session-start message says ADR is running deterministic checks only and asks the user to run `/adr:setup` to choose the decomposer, critic, decision model and judge; once a config exists the plain message returns. `/adr:setup` asks its four questions in one call (the tool's limit) and the critic in a second, suggesting the judge's model, and passes `--critic-model`. Its closing note now points at `adr calibrate --runs`.
 
-### R8. Per-turn records (later)
+### R8. Per-turn records (built 2026-11-01)
 - Each Claude Code hook payload names the session's transcript. Reading the assistant's turns from it at each hook would record what the agent said at every step, so its claims ("this fixes X") are reconciled as they're made, not only at the stop. Lower priority than R1–R7.
+- *Status:* at every hook the daemon reads the transcript's new complete lines (`ClaudeCodeAdapter.turns`), records each assistant message as a turn (`turns` table, redacted), and matches it against the required claims; each turn keeps the claims it asserted and their status at that moment. `adr report` lists claims asserted before they were shown. Turns are recorded only: they never change a claim's status or block. Not yet used by the miner.
+
+### R9. Guiding the agent to success: failure modes and diagnosis (proposed 2026-10-31)
+**Why.** ADR should do more than catch a premature "done". It breaks the task into claims, including the ways this task can go wrong; the critic catches what the claims missed; the decision models judge each claim; when one isn't met, the agent hears what must change; and a failure that recurs across runs changes the policy (Harness²). R1–R7 built most of that chain. Three links are thin or missing: claims come from what the request asks, not from how the task can fail; feedback says that a claim isn't shown but never why; and the miner can't see a failure recur across tasks once claims are task-specific.
+
+**R9.1 Failure-mode claims, generated per task.**
+- The decomposer produces two kinds of claims for each request: requirement claims (what must be true for it to be done, as now) and failure-mode claims (the specific ways this task could go wrong, each with a check that would show it didn't). For pagination, "exact-multiple and empty result counts give no extra or missing page"; for an upload fix, "the proof test asserts the upload completed, not just that it was accepted"; for a pentest, "the data came from the target's database, not an error page or a cache".
+- The critic's review adds failure modes the decomposer missed.
+- The policy holds a short list of failure-mode categories (boundaries, regressions, a proof test that tests the wrong thing, unverified impact, out of scope, and so on) as prompts the decomposer turns into concrete claims for the task or skips. It is not a list of claims, and the learning loop grows it (R9.3).
+- Each failure-mode claim carries a label: a category from the list, or a new one the decomposer or critic proposes.
+
+**R9.2 Evidence-backed diagnosis in the feedback.**
+- Today a block says the claim, the gap and a fixed `do` line. When a judge or critic has found why a claim fails, such as "the test asserts the upload was accepted, not completed", that reason reaches the agent: only when it cites evidence the agent can check itself (a file, an output line), and labelled as advice, not an instruction. Feedback otherwise stays template-built.
+- Whether diagnoses help is measured like R5: runs where one was given, against whether the hidden tests then passed. Diagnoses that mislead show up in the learning loop, and their source can be turned off.
+- Limit: a precise diagnosis can turn "nearly right" into success, and some "couldn't do it" into "nearly right"; it can't give the agent a skill it lacks.
+
+**R9.3 A failure-mode view in the miner.**
+- Template claims repeat across runs, so the miner sees them recur; the decomposer's claims are unique to each task, so today they can only be grouped by check kind (`bugfix/state/decomposed:file_contains`), which hides what they guard against. The failure-mode label is what repeats across tasks.
+- The miner groups by (domain, failure-mode label) and reports four patterns, each pointing the proposer at a systemic change:
+  - **missed:** a coverage miss whose hidden-test failure fits a mode no claim covered (fix: decomposer guidance or a template for that task type);
+  - **caught:** claims of that mode refuted and then fixed by the agent (evidence to keep them);
+  - **false alarm:** claims of that mode blocking runs the hidden tests passed (fix: loosen or rephrase);
+  - **emerging:** a new label proposed repeatedly (fix: promote it into the policy's list).
+- This makes instance versus systemic explicit: a failure seen once gets feedback in that run; one that recurs across runs, by label, is what Harness² changes.
+
+**Measure.** Failure-mode claims per run by label; how often each mode is caught, missed or a false alarm; and, with R9.2, the success rate after a diagnosis against after a plain block.
+
+**Status (2026-10-31): built, not yet run live.**
+- **R9.1:** claims carry an optional `failure_mode` label. The decomposer and the critic's review propose failure-mode claims for each task, labelled from policy v10's ten categories (prompts, not claims) or with a new snake_case label; a labelled claim keys as `<task type>/<kind>/mode:<label>`. The critic sees which modes are covered.
+- **R9.3:** every existing miner pattern counts per mode through that key. New patterns `mode_caught`, `mode_absent_in_miss` and `mode_emerging`, each with a proposer goal. `mode_absent_in_miss` is a correlation: matching a failed hidden test to a mode is not built.
+- **R9.2:** the judge's reason and the labels of the evidence it cited travel with its verdict instead of inside the verdict's reason. When it refuted a claim with citations, the block (between Gap and Do) and the advisory note for model-only claims carry "Why, per the judge (advice; it cites …): …". T2 gives no reason, so no diagnosis. Each eval result counts its diagnoses; whether they help is measured once runs exist.
+
+### R10. Template claims exist only where their evidence can (built 2026-11-01)
+**Why.** A live browser task (no code, no test suite) was blocked three times on "no test run was seen after your last change": the `feature` template claimed a change that was never made. Writing a template set per domain doesn't scale, and a claim whose evidence can't exist only produces false alarms.
+
+**What.** A template carries `applies_when`, conditions on the run or workdir (`git_history`, `test_suite`, `files_changed`), never on the domain. Until every one holds the claim is not required; the runtime brings it in (and records a check, tier `applicability`, saying why) once they do. A condition is ruled out only on positive evidence: an unknown workdir can't rule out a suite. The shipped policy (v12) keeps only the code invariants (tests pass after the change, the failure reproduced then passed, no test disabled), each gated, and drops the two model-checked templates; everything task-specific comes from the decomposer, which picks from the check catalog. Supporting browsing or pentest means adding check kinds and evidence, not templates. A candidate policy may not add conditions to a template (that would switch a check off).
+
+**Limits.** An agent that edits nothing is not held to the tests, so "did it do the task" rests on the decomposer's claims, which only advise until their models are calibrated. `files_changed` reads the working tree with git only at the stop; before that, a change made by a script the log can't see isn't counted.
 
 ### Order and what it replaces
-- R1 → R2 → R3 → R4 → R5 → R6, with R7 alongside R1 (small) and R8 after. R5's converter can start beside R1.
+- R1 → R2 → R3 → R4 → R5 → R6, with R7 alongside R1 (small) and R8 after. R5's converter can start beside R1. R9 builds on R1–R7 (all built): R9.1 first, since R9.3 needs its labels, then R9.3 and R9.2.
 - The critic moves from M4 to here. M4 keeps pentest, browsing and the SDK adapter.
 - M5's remaining step (5.8, the learned-policy arm and memo) is folded in: the memo reports R1–R6 as well.
 - M2's exit gate changes its precision bar from "per claim kind, on held-apart labels" to the run-outcome bar above; 2.6's hand labelling becomes optional audits.

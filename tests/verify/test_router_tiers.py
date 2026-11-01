@@ -91,7 +91,14 @@ def test_uncertain_t2_escalates_to_t3() -> None:
         calibrate=lambda model, version, kind, raw: (raw, True, True),
     )
     s = router.settle(_claim("decide", "judge"), _ctx(), tiers=tiers)
-    assert s.status == "refuted" and "Only checks 202" in s.reason
+    assert s.status == "refuted" and s.reason == "T3 says refuted (p=0.05 calibrated)."
+    # The judge's words and citations are kept apart from the verdict, for diagnosis.
+    call = s.model_calls[-1]
+    assert (call.choice, call.said, call.cited) == (
+        "refuted",
+        "Only checks 202.",
+        ["the task request"],
+    )
     assert [c.tier for c in s.model_calls] == ["T2", "T3"]
 
 

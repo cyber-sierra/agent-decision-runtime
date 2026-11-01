@@ -168,8 +168,8 @@ def _claims_table(results: list[RunResult]) -> list[str]:
         "",
         "| Arm | Runs | Median template claims | Median request claims | Median critic claims"
         " | Median agent claims | Decomposer median (ms) | Decomposer cost ($) | Dropped"
-        " | Fallbacks | Demoted by relevance | Critic issues | Critic objections |",
-        "|---|---|---|---|---|---|---|---|---|---|---|---|---|",
+        " | Fallbacks | Demoted by relevance | Critic issues | Critic objections | Diagnoses |",
+        "|---|---|---|---|---|---|---|---|---|---|---|---|---|---|",
     ]
     for arm in arm_order(results):
         runs = by_arm.get(arm)
@@ -191,7 +191,7 @@ def _claims_table(results: list[RunResult]) -> list[str]:
             f" | {_fmt(cost)} | {sum(r.decomposer_dropped for r in runs)}"
             f" | {sum(r.decomposer_fallback is not None for r in runs)}"
             f" | {sum(r.relevance_demoted for r in runs)} | {sum(r.critic_issues for r in runs)}"
-            f" | {sum(r.critic_objections for r in runs)} |"
+            f" | {sum(r.critic_objections for r in runs)} | {sum(r.diagnoses for r in runs)} |"
         )
     return lines
 

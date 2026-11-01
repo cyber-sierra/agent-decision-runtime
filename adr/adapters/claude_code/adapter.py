@@ -16,7 +16,7 @@ import re
 from pathlib import Path
 from typing import Any
 
-from adr.core.adapter import HookOutput
+from adr.core.adapter import HookOutput, Turn
 from adr.core.events import (
     DEFAULT_DEADLINE_MS,
     Action,
@@ -111,20 +111,59 @@ def _last_assistant_text(transcript_path: str | None) -> str | None:
         return None
     for line in reversed(lines):
         try:
+            text = _text_of(json.loads(line))
+        except json.JSONDecodeError:
+            continue
+        if text:
+            return text
+    return None
+
+
+def _text_of(entry: Any) -> str | None:
+    """The text an assistant transcript entry holds, if any (tool calls hold none)."""
+    message = entry.get("message") if isinstance(entry, dict) else None
+    if entry.get("type") != "assistant" or not isinstance(message, dict):
+        return None
+    content = message.get("content")
+    if isinstance(content, str):
+        return content or None
+    if isinstance(content, list):
+        texts = [
+            c.get("text", "") for c in content if isinstance(c, dict) and c.get("type") == "text"
+        ]
+        return "\n".join(t for t in texts if t) or None
+    return None
+
+
+def read_turns(transcript_path: str, offset: int) -> tuple[list[Turn], int]:
+    """Assistant messages with text added to the transcript since ``offset``. Only
+    complete lines are read (Claude Code may be mid-write), at most one tail's
+    worth per call; a transcript that shrank is read again from the start."""
+    path = Path(transcript_path)
+    try:
+        size = path.stat().st_size
+        if size < offset:
+            offset = 0
+        with path.open("rb") as f:
+            f.seek(offset)
+            data = f.read(_TRANSCRIPT_TAIL_BYTES)
+    except OSError:
+        return [], offset
+    end = data.rfind(b"\n") + 1
+    if end == 0 and len(data) == _TRANSCRIPT_TAIL_BYTES:
+        # One line longer than the window (a big tool output): step past it. The
+        # next read starts mid-line, and that fragment fails to parse and is skipped.
+        return [], offset + len(data)
+    turns = []
+    for line in data[:end].decode(errors="replace").splitlines():
+        try:
             entry = json.loads(line)
         except json.JSONDecodeError:
             continue
-        message = entry.get("message") if isinstance(entry, dict) else None
-        if entry.get("type") != "assistant" or not isinstance(message, dict):
-            continue
-        content = message.get("content")
-        if isinstance(content, str):
-            return content
-        if isinstance(content, list):
-            texts = [c.get("text", "") for c in content if c.get("type") == "text"]
-            if any(texts):
-                return "\n".join(t for t in texts if t)
-    return None
+        text = _text_of(entry)
+        if text:
+            turns.append(Turn(str(entry.get("uuid") or ""), text))
+    return turns, offset + end
 
 
 def _agent_message(payload: dict[str, Any]) -> str | None:
@@ -153,6 +192,7 @@ class ClaudeCodeAdapter:
         if checkpoint not in self.capabilities:
             raise ValueError(f"Claude Code has no hook for checkpoint {checkpoint!r}")
         native_event = payload.get("hook_event_name")
+        transcript = payload.get("transcript_path")
         tool_input = payload.get("tool_input") or {}
         prompt = str(payload.get("prompt", ""))
         action = (
@@ -179,11 +219,15 @@ class ClaudeCodeAdapter:
             result=_action_result(payload) if checkpoint == "post_action" else None,
             agent_message=_agent_message(payload) if checkpoint == "pre_completion" else None,
             native_event=native_event if isinstance(native_event, str) else None,
+            transcript_path=transcript if isinstance(transcript, str) and transcript else None,
             deadline_ms=DEFAULT_DEADLINE_MS[checkpoint],
         )
 
     def allow(self, checkpoint: Checkpoint) -> HookOutput:
         return HookOutput()
+
+    def turns(self, transcript_path: str, offset: int) -> tuple[list[Turn], int]:
+        return read_turns(transcript_path, offset)
 
     def render(self, verdict: Verdict, event: DecisionEvent) -> HookOutput:
         out = self._render(verdict, event)

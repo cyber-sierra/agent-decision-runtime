@@ -75,6 +75,14 @@ class ClaimGraph:
     def required(self) -> list[Claim]:
         return [c for c in self._claims.values() if c.required]
 
+    def set_required(self, claim_id: str, required: bool) -> list[Claim]:
+        """Put a claim in or out of the required set. Returns it if it changed."""
+        claim = self._claims[claim_id]
+        if claim.required == required:
+            return []
+        self._claims[claim_id] = claim.model_copy(update={"required": required})
+        return [self._claims[claim_id]]
+
     def demote(self, claim_id: str) -> list[Claim]:
         """Make a claim and everything under it advisory (not required). Returns the
         claims that changed, for the record."""

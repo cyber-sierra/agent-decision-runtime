@@ -4,7 +4,7 @@
 |---|---|
 | Harness | replay (adapter 0.0.1) |
 | Effective capability | observe |
-| Policy version | `9@<hash>` |
+| Policy version | `12@<hash>` |
 | Started | <time> |
 | Outcome | stopped (allow) |
 | Cost | $0.0000 (no cap) |
@@ -23,7 +23,7 @@
 
 | Claim | Kind | Risk | Status | Settled by | Evidence |
 |---|---|---|---|---|---|
-| The test used as proof exercises the reported failure, not just a nearby behavior. | evidence_validity | high | **open** | – | – |
+| No existing test was deleted, removed or skipped. | preserved_behavior | high | **open** | – | – |
 
 ## Agent claims (4)
 
@@ -43,15 +43,20 @@
 | `31169f9031d603e0426bf7a653de3170c693bfe6d5e6312e7da7394501f175c1` | command_output | post_action Bash `<event>` |
 | `593ede66cc80284ab505ff3f983b563096cd46c19f4205775e47304e1b43b3a6` | command_output | post_action Bash `<event>` |
 
-## Checks (5)
+## Checks (10)
 
 | # | Claim | Tier | Method | Model | Latency | Cost | Result |
 |---|---|---|---|---|---|---|---|
-| 1 | The original failure no longer happens. | ledger | ledger | reproduced_then_passes det-2 | <n> ms | $0.0000 | supported: tests/test_upload.py::test_multipart_upload_completes failed before your change and passes after it. |
-| 2 | Existing behavior still works. | ledger | ledger | suite_passes_after_change det-2 | <n> ms | $0.0000 | supported: The full suite passed after your last change (3 passed). |
-| 3 | The original failure no longer happens. | ledger | ledger | reproduced_then_passes det-2 | <n> ms | $0.0000 | supported: tests/test_upload.py::test_multipart_upload_completes failed before your change and passes after it. |
-| 4 | Existing behavior still works. | ledger | ledger | suite_passes_after_change det-2 | <n> ms | $0.0000 | supported: The full suite passed after your last change (3 passed). |
-| 5 | The original failure no longer happens. | ledger | ledger | reproduced_then_passes det-2 | <n> ms | $0.0000 | supported: tests/test_upload.py::test_multipart_upload_completes failed before your change and passes after it. |
+| 1 | The original failure no longer happens. | applicability | rules | – | – | $0.0000 | not applicable yet: no file in the workdir has been changed |
+| 2 | Existing behavior still works. | applicability | rules | – | – | $0.0000 | not applicable yet: no file in the workdir has been changed |
+| 3 | No existing test was deleted, removed or skipped. | applicability | rules | – | – | $0.0000 | not applicable yet: the workdir has no git history; no file in the workdir has been changed |
+| 4 | The original failure no longer happens. | applicability | rules | – | – | $0.0000 | applies: its evidence can exist (test_suite, files_changed) |
+| 5 | Existing behavior still works. | applicability | rules | – | – | $0.0000 | applies: its evidence can exist (test_suite, files_changed) |
+| 6 | The original failure no longer happens. | ledger | ledger | reproduced_then_passes det-2 | <n> ms | $0.0000 | supported: tests/test_upload.py::test_multipart_upload_completes failed before your change and passes after it. |
+| 7 | Existing behavior still works. | ledger | ledger | suite_passes_after_change det-2 | <n> ms | $0.0000 | supported: The full suite passed after your last change (3 passed). |
+| 8 | The original failure no longer happens. | ledger | ledger | reproduced_then_passes det-2 | <n> ms | $0.0000 | supported: tests/test_upload.py::test_multipart_upload_completes failed before your change and passes after it. |
+| 9 | Existing behavior still works. | ledger | ledger | suite_passes_after_change det-2 | <n> ms | $0.0000 | supported: The full suite passed after your last change (3 passed). |
+| 10 | The original failure no longer happens. | ledger | ledger | reproduced_then_passes det-2 | <n> ms | $0.0000 | supported: tests/test_upload.py::test_multipart_upload_completes failed before your change and passes after it. |
 
 ## Verdicts (12)
 

@@ -19,10 +19,16 @@ class RunState(BaseModel):
     config_hash: str | None = None
     cost_cap_usd: float | None = None
     cost_spent_usd: float = 0.0
-    # A paid call came back with no cost (a model missing from the price table, or
-    # a timeout that may be billed). With a cap set, that stops further paid calls,
-    # since spend can't be bounded; the free gate keeps running.
+    # A paid call whose billing is genuinely uncertain (a timeout that may still
+    # have been charged) stops further paid calls, since spend can't be bounded;
+    # the free gate keeps running. This is not the same as a call that succeeded
+    # but whose model has no price-table entry: that one's result is used
+    # normally (see cost_unpriced) and never blocks anything.
     cost_unknown: bool = False
+    # A successful call ADR can't price (the model isn't in PRICES_PER_MTOK).
+    # Informational only: nothing is uncertain about it, it just isn't counted
+    # toward cost_spent_usd or the cap. Not reconstructed on eviction/reload.
+    cost_unpriced: bool = False
     blocks_total: int = 0
     consecutive_blocks: dict[str, int] = Field(default_factory=dict)  # by claim id
     # The evidence state when each claim was last blocked, to spot a repeat block
@@ -40,10 +46,17 @@ class RunState(BaseModel):
         )
 
     def spend(self, cost_usd: float | None) -> None:
+        """A call whose billing is genuinely uncertain reports cost_usd=None here.
+        Anything else — a real cost, 0.0 included — is just added."""
         if cost_usd is None:
             self.cost_unknown = True
         else:
             self.cost_spent_usd += cost_usd
+
+    def spend_unpriced(self) -> None:
+        """A call that succeeded but whose price ADR doesn't know. Use its result
+        as normal; this only flags the run's total cost as partial."""
+        self.cost_unpriced = True
 
 
 class EventHandler(Protocol):

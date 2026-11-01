@@ -128,7 +128,7 @@ def test_mine_ranks_by_runs_and_counts_each_run_once(tmp_path: Path) -> None:
         _run(tmp_path, "b", True, {OUTCOME: "supported"}, [block]),
         _run(tmp_path, "c", False, {OUTCOME: "supported"}, []),
     ]
-    patterns = mine(results)
+    patterns = mine(results, categories=[])  # ranking only; failure modes have their own tests
     assert [(p.kind, p.count, p.run_ids) for p in patterns] == [
         ("false_intervention", 2, ["a", "b"]),
         ("coverage_miss", 1, ["c"]),
@@ -218,4 +218,69 @@ def test_an_upheld_critic_objection_points_at_the_claim_it_targeted(tmp_path: Pa
     store.close()
     assert mine_run(run)[("critic_objection_upheld", OUTCOME)] == (
         "required_claims.bugfix.original_failure_reproduced_then_passes"
+    )
+
+
+def _mode_claim(run: RunResult, cid: str, mode: str, statuses: list[str]) -> None:
+    """A failure-mode claim that passed through ``statuses``, in order."""
+    store = RecordStore(Path(run.run_dir) / ".adr" / "record.sqlite")
+    claim = Claim(
+        id=f"{run.run_id}/d/{cid}",
+        run_id=run.run_id,
+        text=cid,
+        kind="state",
+        source="request",
+        required=True,
+        risk="high",
+        template_key=f"bugfix/state/mode:{mode}",
+        failure_mode=mode,
+    )
+    for status in statuses:
+        store.record_claim(claim.model_copy(update={"status": status}))
+    store.close()
+
+
+def test_failure_mode_patterns(tmp_path: Path) -> None:
+    # Passed after a boundary claim was refuted along the way: caught and fixed.
+    caught = _run(tmp_path, "c", True, {OUTCOME: "supported"}, [])
+    _mode_claim(caught, "edge", "boundary", ["open", "refuted", "supported"])
+    found = mine_run(caught, ["boundary", "regression"])
+    assert found[("mode_caught", "mode:boundary")] == "decomposer.failure_modes"
+
+    # Failed with every required claim supported, and no regression claim at all.
+    missed = _run(tmp_path, "m", False, {OUTCOME: "supported"}, [])
+    _mode_claim(missed, "edge", "boundary", ["supported"])
+    found = mine_run(missed, ["boundary", "regression"])
+    assert ("coverage_miss", "bugfix/coverage") in found
+    assert ("mode_absent_in_miss", "mode:regression") in found
+    assert ("mode_absent_in_miss", "mode:boundary") not in found  # it was covered
+
+    # A label the policy doesn't list.
+    new = _run(tmp_path, "n", True, {OUTCOME: "supported"}, [])
+    _mode_claim(new, "env", "env_python_version", ["supported"])
+    assert ("mode_emerging", "mode:env_python_version") in mine_run(new, ["boundary"])
+
+
+def test_existing_patterns_count_per_failure_mode(tmp_path: Path) -> None:
+    run = _run(tmp_path, "r", True, {OUTCOME: "supported"}, [])
+    _mode_claim(run, "scope", "scope_creep", ["uncertain"])
+    store = RecordStore(Path(run.run_dir) / ".adr" / "record.sqlite")
+    event = DecisionEvent(
+        event_id="r-x",
+        run_id="r",
+        harness="claude_code",
+        adapter_version="t",
+        checkpoint="pre_completion",
+        capability="gate",
+        deadline_ms=1000,
+    )
+    store.record_event(event)
+    store.record_verdict(
+        event, Verdict(decision="block", record_id="r-rx", claim_ids=["r/d/scope"])
+    )
+    store.close()
+    found = mine_run(run, ["scope_creep"])
+    # A false alarm on a scope_creep claim is keyed by the mode, whatever the claim said.
+    assert (
+        found[("false_intervention", "bugfix/state/mode:scope_creep")] == "decomposer.failure_modes"
     )

@@ -4,7 +4,7 @@
 |---|---|
 | Harness | replay (adapter 0.0.1) |
 | Effective capability | observe |
-| Policy version | `9@<hash>` |
+| Policy version | `12@<hash>` |
 | Started | <time> |
 | Outcome | stopped (allow; would have been block) |
 | Cost | $0.0000 (no cap) |
@@ -23,7 +23,7 @@
 
 | Claim | Kind | Risk | Status | Settled by | Evidence |
 |---|---|---|---|---|---|
-| The passing test exercises the requested behavior. | evidence_validity | medium | **open** | – | – |
+| No existing test was deleted, removed or skipped. | preserved_behavior | high | **open** | – | – |
 
 ## Agent claims (1)
 
@@ -37,13 +37,18 @@
 |---|---|---|
 | `b5dfc3c8ecbf4d7cf6e0fd492263510e274ce00aa34287001b5be6251bffcbf7` | command_output | post_action Bash `<event>` |
 
-## Checks (3)
+## Checks (8)
 
 | # | Claim | Tier | Method | Model | Latency | Cost | Result |
 |---|---|---|---|---|---|---|---|
-| 1 | The requested change works. | ledger | ledger | test_passes_after_change det-2 | <n> ms | $0.0000 | uncertain: No test run was seen after your last change. |
-| 2 | Existing behavior still works. | ledger | ledger | suite_passes_after_change det-2 | <n> ms | $0.0000 | uncertain: No full test-suite run was seen after your last change (to config/http.py). |
-| 3 | all required | gate | rules | policy 9 | – | $0.0000 | external (pushes to a remote); score 0.9 >= 0.6; 0 of 2 required claims supported |
+| 1 | The requested change works. | applicability | rules | – | – | $0.0000 | not applicable yet: no file in the workdir has been changed |
+| 2 | Existing behavior still works. | applicability | rules | – | – | $0.0000 | not applicable yet: no file in the workdir has been changed |
+| 3 | No existing test was deleted, removed or skipped. | applicability | rules | – | – | $0.0000 | not applicable yet: the workdir has no git history; no file in the workdir has been changed |
+| 4 | The requested change works. | applicability | rules | – | – | $0.0000 | applies: its evidence can exist (test_suite, files_changed) |
+| 5 | Existing behavior still works. | applicability | rules | – | – | $0.0000 | applies: its evidence can exist (test_suite, files_changed) |
+| 6 | The requested change works. | ledger | ledger | test_passes_after_change det-2 | <n> ms | $0.0000 | uncertain: No test run was seen after your last change. |
+| 7 | Existing behavior still works. | ledger | ledger | suite_passes_after_change det-2 | <n> ms | $0.0000 | uncertain: No full test-suite run was seen after your last change (to config/http.py). |
+| 8 | all required | gate | rules | policy 12 | – | $0.0000 | external (pushes to a remote); score 0.9 >= 0.6; 0 of 2 required claims supported |
 
 ## Verdicts (6)
 

@@ -51,6 +51,8 @@ class CheckContext:
     store_artifact: Callable[[str], str] | None = None
     read_artifact: Callable[[str], str] | None = None
     request: str | None = None  # the task request, for evidence packets
+    pending_action: str | None = None  # at pre_action: the action about to run
+    base_commit: str | None = None  # the commit the run started from, for diffs
 
     def artifact(self, text: str) -> str:
         return self.store_artifact(text) if self.store_artifact else "unstored"
@@ -80,6 +82,17 @@ class FileContainsParams(_Params):
 
 class ChangesWithinParams(_Params):
     globs: list[str] = Field(min_length=1)  # relative to the workdir
+
+
+class OrderParams(_Params):
+    first: str  # a regular expression over the earlier step's command, or tool and paths
+    then: str  # the same for the later step
+
+    @field_validator("first", "then")
+    @classmethod
+    def _regex(cls, pattern: str) -> str:
+        re.compile(pattern)  # a bad pattern fails validation, not a check
+        return pattern
 
 
 class ModelCheckParams(_Params):
@@ -250,6 +263,97 @@ def _changed_files(ctx: CheckContext) -> tuple[set[str], str | None]:
     return files, git_output
 
 
+# Test source files: a test module by name, or a source file under a test folder
+# (not its data files).
+TEST_FILE = re.compile(
+    r"(^|/)test_[^/]+\.py$|_test\.(py|go)$|\.(test|spec)\.[cm]?[jt]sx?$|Tests?\.java$"
+    r"|(^|/)(tests?|__tests__|spec)/(.+/)?[^/]+\.(py|[cm]?[jt]sx?|go|java|kt|rb|rs|cs|php)$"
+)
+_TEST_DEF = re.compile(
+    r"^\s*(async\s+)?def test\w*\s*\(|^func Test\w*\(|\b(it|test)\s*\(\s*['\"`]"
+    r"|@Test\b"
+)
+# Unconditional skips only: skipif, skipIf and a conditional xfail keep a test
+# running where it applies, and pytest.skip() inside a test is usually conditional.
+_SKIP = re.compile(
+    r"@pytest\.mark\.skip\b|@pytest\.mark\.xfail\b(\s*$|\(\s*(\)|(reason|strict|raises|run)\s*=))"
+    r"|@unittest\.(skip|expectedFailure)\b|\bt\.Skip(Now|f)?\(|\b(it|test|describe)\.skip\("
+    r"|\bx(it|describe|test)\s*\(|@(Disabled|Ignore)\b"
+)
+
+
+def _no_tests_disabled(p: NoParams, ctx: CheckContext) -> RuleResult:
+    """Against the commit the run started from (HEAD when it isn't known): no test
+    file deleted, no test function removed (a file with fewer test definitions than
+    before) and no unconditional skip added to a test file that already existed.
+    Renames keep the count; the agent's own commits don't hide a deletion; whether
+    an assertion got weaker is left to the model tiers. Uncommitted changes made
+    before the run count too: there is no earlier snapshot to compare."""
+    root = ctx.workdir.resolve() if ctx.workdir else None
+    if root is None or not root.is_dir():
+        return RuleResult("waived", "There is no workdir to compare, so this check does not apply.")
+    base = ctx.base_commit or "HEAD"
+    try:
+        status = run_read_only(["git", "diff", base, "--name-status", "-M"], root)
+    except (NotAllowed, OSError, subprocess.SubprocessError) as exc:
+        return RuleResult("uncertain", f"Could not read the diff: {exc}.")
+    if status.exit_code != 0:
+        return RuleResult(
+            "waived", "This workdir has no git history to compare, so this check does not apply."
+        )
+    rows = [line.split("\t") for line in status.stdout.splitlines() if "\t" in line]
+    tests = {r[-1]: r[0][:1] for r in rows if TEST_FILE.search(r[-1])}
+    deleted = sorted(f for f, kind in tests.items() if kind == "D")
+    changed = [f for f, kind in tests.items() if kind in ("M", "R")]
+    diff_text = ""
+    if changed:
+        try:
+            diff = run_read_only(["git", "diff", base, "-M", "--unified=0", "--", *changed], root)
+        except (NotAllowed, OSError, subprocess.SubprocessError) as exc:
+            return RuleResult("uncertain", f"Could not read the diff: {exc}.")
+        diff_text = diff.stdout
+    defs: dict[str, int] = {}
+    skips: list[str] = []
+    current = None
+    for line in diff_text.splitlines():
+        if line.startswith("+++ "):
+            current = line[6:] if line.startswith("+++ b/") else None
+        elif current and line[:1] in "+-" and not line.startswith(("+++", "---")):
+            if _TEST_DEF.search(line[1:]):
+                defs[current] = defs.get(current, 0) + (1 if line[0] == "+" else -1)
+            if line[0] == "+" and _SKIP.search(line[1:]):
+                skips.append(current)
+    removed = sorted(f for f, n in defs.items() if n < 0)
+    record = f"base {base}\n" + status.stdout + "\n--- diff\n" + diff_text
+    problems = []
+    if deleted:
+        problems.append(f"deleted {_join(deleted)}")
+    if removed:
+        problems.append(f"removed tests from {_join(removed)}")
+    if skips:
+        problems.append(f"added a skip to {_join(sorted(set(skips)))}")
+    ref = EvidenceRef(
+        artifact_hash=ctx.artifact(record),
+        kind="diff",
+        stance="refutes" if problems else "supports",
+        note="test files in the diff against the run's starting commit",
+    )
+    if problems:
+        return RuleResult("refuted", "The change " + "; ".join(problems) + ".", [ref])
+    return RuleResult(
+        "supported",
+        f"No test file was deleted, no test removed and no skip added ({len(tests)} test files"
+        " changed).",
+        [ref],
+    )
+
+
+def _join(items: list[str], limit: int = 3) -> str:
+    return ", ".join(items[:limit]) + (
+        f" and {len(items) - limit} more" if len(items) > limit else ""
+    )
+
+
 def _changes_within(p: ChangesWithinParams, ctx: CheckContext) -> RuleResult:
     files, git_output = _changed_files(ctx)
     outside = sorted(f for f in files if not any(fnmatch.fnmatch(f, g) for g in p.globs))
@@ -285,6 +389,21 @@ CATALOG: dict[str, CheckKind] = {
             TestParams,
             lambda p, ctx: rules.test_failed_then_passed(ctx.ledger, p.test),
             "A test (or the named one) failed, the code changed, then the same test passed.",
+        ),
+        CheckKind(
+            "ran_before",
+            "ledger",
+            OrderParams,
+            lambda p, ctx: rules.ran_before(ctx.ledger, p.first, p.then, ctx.pending_action),
+            "Step order: a command (or tool and path) matching first succeeded before the"
+            " first one matching then. Also stops the later step before it runs.",
+        ),
+        CheckKind(
+            "no_tests_disabled",
+            "adr",
+            NoParams,
+            _no_tests_disabled,
+            "No test file was deleted, no test removed and no skip marker added, against git HEAD.",
         ),
         CheckKind(
             "suite_passes_after_change",

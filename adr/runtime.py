@@ -12,17 +12,22 @@ allowed for now.
 
 from __future__ import annotations
 
+import concurrent.futures
+import functools
 import json
 import os
+import re
+import subprocess
 import threading
 import time
+from collections.abc import Collection
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
 from adr.adapters.registry import get_adapter
 from adr.claims.decompose import required_claims
-from adr.claims.decomposer import PROMPT_VERSION, Decomposer
+from adr.claims.decomposer import PROMPT_VERSION, Decomposer, Decomposition
 from adr.claims.graph import ClaimGraph
 from adr.claims.reconcile import reconcile
 from adr.core.capability import downgrade, effective_level
@@ -31,7 +36,7 @@ from adr.core.events import Capability, DecisionEvent, new_id
 from adr.core.session import RunState
 from adr.core.verdict import CheckSpec, Verdict
 from adr.critic.critic import PROMPT_VERSION as CRITIC_PROMPT_VERSION
-from adr.critic.critic import Critic
+from adr.critic.critic import Critic, Review
 from adr.gate import risk
 from adr.gate.rules import Classification, classify
 from adr.intervene import guardrails
@@ -41,9 +46,11 @@ from adr.policy.store import LoadedPolicy, load_policy
 from adr.record.artifacts import ArtifactStore
 from adr.record.store import RecordStore
 from adr.verify import router
+from adr.verify.applicability import Applicability, describe
 from adr.verify.catalog import CheckContext, model_only
-from adr.verify.decision_models import DecisionModel
-from adr.verify.deterministic.ledger import Ledger
+from adr.verify.decision_models import Decision, DecisionModel
+from adr.verify.deterministic.ledger import Ledger, action_text
+from adr.verify.deterministic.runner import NotAllowed, run_read_only
 from adr.verify.evidence import Packet, evidence_item
 from adr.verify.gateway import ModelError, StructuredModel
 from adr.verify.judge import Judge
@@ -77,6 +84,101 @@ RELEVANCE_QUESTION = (
     " only if it adds a requirement the request neither states nor implies."
 )
 
+# Asked of an earlier request's open claims when the user sends a follow-up.
+STILL_WANTED_QUESTION = (
+    "The user's requests in this session are given as evidence, oldest first. Does the"
+    " user still want this claim to hold? Yes unless a later request withdraws,"
+    " reverses or replaces what the claim asks for."
+)
+
+
+def _conversation(requests: list[str]) -> str:
+    """A run's requests as one text, for the models and checks that read it."""
+    if len(requests) == 1:
+        return requests[0]
+    return "\n\n".join(
+        f"Request {n} of {len(requests)}" + (" (latest)" if n == len(requests) else "") + f":\n{r}"
+        for n, r in enumerate(requests, 1)
+    )
+
+
+def _head_commit(workdir: Path) -> str | None:
+    """The commit the workdir is on, so checks diff against where the run started
+    even after the agent commits. None outside a git checkout."""
+    try:
+        res = run_read_only(["git", "rev-parse", "--verify", "-q", "HEAD"], workdir)
+    except (NotAllowed, OSError, subprocess.SubprocessError):
+        return None
+    out = res.stdout.strip()
+    return out if res.exit_code == 0 and re.fullmatch(r"[0-9a-f]{40,64}", out) else None
+
+
+def _ancestors(graph: ClaimGraph, claim: Claim) -> set[str]:
+    found: set[str] = set()
+    todo = list(claim.parents)
+    while todo:
+        pid = todo.pop()
+        if pid not in found:
+            found.add(pid)
+            todo += graph.get(pid).parents
+    return found
+
+
+def _order_params(claim: Claim, side: str) -> list[str]:
+    return [str(c.params.get(side, "")) for c in claim.check_plan if c.kind == "ran_before"]
+
+
+def _orders(claim: Claim, action: str) -> bool:
+    """Whether a step-order claim is about running ``action`` as its later step."""
+    return any(p and re.search(p, action) for p in _order_params(claim, "then"))
+
+
+def _action_step(required: list[Claim], action: str) -> int | None:
+    """The step an action takes: the step of an order claim whose later side it
+    matches, or the step before one whose earlier side it matches (so a first step,
+    which no claim names as "then", is placed too). The earliest wins."""
+    steps = []
+    for c in required:
+        if c.step is None:
+            continue
+        if _orders(c, action):
+            steps.append(c.step)
+        if any(p and re.search(p, action) for p in _order_params(c, "first")):
+            steps.append(max(1, c.step - 1))
+    return min(steps) if steps else None
+
+
+_GUARD_CHECKS = frozenset({"changes_within", "no_tests_disabled"})
+_GUARD_MODES = frozenset({"scope_creep", "out_of_scope_action"})
+
+
+def _invariant(claim: Claim) -> bool:
+    """A claim that must hold all along, not an end result: a scope guard, or one
+    checked only by checks that hold before any work and that only an action can
+    break (files changed, tests disabled, a pattern a file must not contain)."""
+    if claim.kind == "scope" or claim.failure_mode in _GUARD_MODES:
+        return True
+    return bool(claim.check_plan) and all(
+        c.kind in _GUARD_CHECKS or (c.kind == "file_contains" and c.params.get("expect") is False)
+        for c in claim.check_plan
+    )
+
+
+def _before_step(required: list[Claim], action: str) -> list[Claim]:
+    """The claims a risky action is held to. When step-order claims place it in
+    step n: the claims of earlier steps, the order claims about it, and every
+    invariant. Later steps' claims and claims about the end result can't hold yet.
+    Otherwise all."""
+    n = _action_step(required, action)
+    if n is None:
+        return required
+    return [
+        c
+        for c in required
+        if _invariant(c)
+        or (c.step is not None and (c.step < n or (c.step == n and _orders(c, action))))
+    ]
+
 
 def _model_only(claim: Claim) -> bool:
     return model_only(s.kind for s in claim.check_plan)
@@ -106,6 +208,17 @@ def _advisory_only(
     return bool(leaves) and all(_model_only(leaf) and not calibrated(leaf) for leaf in leaves)
 
 
+def _diagnosis(s: router.Settlement | None) -> str | None:
+    """Why a claim fails, from a model that said so and cited evidence the agent can
+    check itself: passed to the agent as advice, never as an instruction
+    (revision R9.2). T2 gives no reason, so this comes from the judge."""
+    for call in reversed(s.model_calls if s else []):
+        if call.choice == "refuted" and call.said and call.cited:
+            who = "the judge" if call.tier == "T3" else f"the {call.tier} model"
+            return f"Why, per {who} (advice; it cites {', '.join(call.cited)}): {call.said}"
+    return None
+
+
 def _leaf_gap(graph: ClaimGraph, claim: Claim) -> Claim:
     """An unsatisfied inner claim gets its status from its children; feedback goes
     to its worst unsatisfied deciding leaf."""
@@ -130,7 +243,39 @@ def _clip(text: str, limit: int = 120) -> str:
     return text if len(text) <= limit else text[: limit - 1] + "…"
 
 
+def _spend(run: RunState, cost: float | None, ok: bool) -> float:
+    """Record a decomposer, critic or relevance call's cost, and return the value
+    to store on its check row. A failed call spends nothing it can bound (``cost``
+    is only None there for a timeout that may still be billed, handled like the
+    router's own model calls). A successful call ADR can't price is not uncertain:
+    it costs $0 against the cap, and the run notes its total cost is partial."""
+    if not ok:
+        run.spend(cost or 0.0)
+        return cost or 0.0
+    if cost is None:
+        run.spend_unpriced()
+        return 0.0
+    run.spend(cost)
+    return cost
+
+
 MAX_RUNS = 64  # runs kept in memory
+
+
+@dataclass
+class _Prepared:
+    """What the model calls behind a run's request claims returned, not yet applied."""
+
+    decomposition: Decomposition | None
+    review: Review | None
+    relevance: list[tuple[Claim, Decision | ModelError]]
+    # On a follow-up: whether the user still wants each earlier open claim.
+    still_wanted: list[tuple[Claim, Decision | ModelError]] = field(default_factory=list)
+
+
+# How long a stop waits for claims still being prepared. The stop's own hook allows
+# 60 s, and the checks and the critic's challenge need part of it.
+PREPARE_WAIT_S = 30.0
 
 
 @dataclass
@@ -146,8 +291,20 @@ class _RunContext:
     # that finds nothing new adds no row.
     checked: dict[str, str] = field(default_factory=dict)
     last_user_status: str | None = None
-    request: str | None = None  # the task request, for model tiers' evidence packets
-    challenged: bool = False  # the critic challenges a run's conclusions once
+    requests: list[str] = field(default_factory=list)  # the user's, in order
+    request: str | None = None  # the requests as one text, for model tiers' evidence packets
+    challenged: bool = False  # the critic challenges a request's conclusions once
+    # The decomposer, critic review and relevance check per request, running off the
+    # agent's path; applied in order at the first event after each finishes.
+    pending: list[concurrent.futures.Future[_Prepared]] = field(default_factory=list)
+    base_commit: str | None = None  # the workdir's commit at task start
+    # Template claims with applies_when: whether each applies now (see
+    # _sync_applicability), and what has been seen so far.
+    applies: dict[str, bool] = field(default_factory=dict)
+    applicability: Applicability = field(default_factory=Applicability)
+    # R8: how far the harness's transcript has been read, and turns recorded so far.
+    transcript_offset: int = 0
+    turns: int = 0
 
 
 class Runtime:
@@ -164,8 +321,15 @@ class Runtime:
         judge: Judge | None = None,
         calibrate: router.Calibrate | None = None,
         critic_model: StructuredModel | None = None,
+        claims_in_background: bool = True,
     ) -> None:
         self.store = store
+        # Off by default only where a caller needs the claims in place right after the
+        # task starts (tests); the daemon prepares them in the background.
+        self.claims_in_background = claims_in_background
+        self._claim_workers = concurrent.futures.ThreadPoolExecutor(
+            max_workers=4, thread_name_prefix="adr-claims"
+        )
         self.artifacts = artifacts
         self.policy = policy or load_policy()
         self.configure(
@@ -251,6 +415,9 @@ class Runtime:
                 cost_cap_usd=self._cost_cap_usd,
             )
             # A run evicted earlier keeps what it already spent, so its cap holds.
+            # A stored check's cost is None only for a genuinely billing-uncertain
+            # call (_spend, _run_model): an unpriced success is stored as $0, so it
+            # doesn't resurrect the block on reload.
             run.cost_spent_usd, run.cost_unknown = self.store.run_spend(event.run_id)
             self._runs[event.run_id] = run
             self._contexts[event.run_id] = _RunContext()
@@ -285,54 +452,147 @@ class Runtime:
     # --- claims ---------------------------------------------------------
 
     def _ensure_claims(self, event: DecisionEvent, ctx: _RunContext) -> None:
-        """Create the run's required claims, once. A run first seen mid-way (the
+        """Create the run's required claims, once, and the claims for each request
+        the user sends, the first and every follow-up. A run first seen mid-way (the
         daemon started late) gets the policy's default task type."""
         task = event.task
         if task is not None and task.workdir and ctx.workdir is None:
-            ctx.workdir = Path(task.workdir)
-        if ctx.task_type is not None:
+            ctx.workdir = ctx.ledger.workdir = Path(task.workdir)
+            ctx.base_commit = _head_commit(ctx.workdir)
+        if ctx.task_type is None:
+            if task is not None and task.task_type in self.policy.policy.required_claims:
+                ctx.task_type = task.task_type
+            elif task is not None:
+                ctx.task_type = self.policy.classify(task.request)
+            else:
+                ctx.task_type = self.policy.policy.task_types.default
+            templates = {t.template: t for t in self.policy.policy.required_claims[ctx.task_type]}
+            for claim in required_claims(self.policy, ctx.task_type, event.run_id):
+                ctx.graph.add(claim)
+                ctx.templates[claim.id] = templates[claim.id.rsplit("/", 1)[1]]
+                self.store.record_claim(claim)
+        # The same prompt again (a retry) asks for nothing new.
+        if task is None or (ctx.requests and ctx.requests[-1] == task.request):
             return
+        turn = len(ctx.requests)
+        ctx.requests.append(task.request)
+        ctx.request = _conversation(ctx.requests)
+        ctx.challenged = False  # a follow-up's work gets its own challenge
         run = self._runs[event.run_id]
-        if task is not None and task.task_type in self.policy.policy.required_claims:
-            ctx.task_type = task.task_type
-        elif task is not None:
-            ctx.task_type = self.policy.classify(task.request)
-        else:
-            ctx.task_type = self.policy.policy.task_types.default
-        templates = {t.template: t for t in self.policy.policy.required_claims[ctx.task_type]}
-        for claim in required_claims(self.policy, ctx.task_type, event.run_id):
-            ctx.graph.add(claim)
-            ctx.templates[claim.id] = templates[claim.id.rsplit("/", 1)[1]]
-            self.store.record_claim(claim)
-        ctx.request = task.request if task is not None else None
-        if task is None:
+        if not (self.decomposer or self.critic) or not run.paid_calls_allowed:
             return
-        added: list[Claim] = []
-        if self.decomposer is not None and run.paid_calls_allowed:
-            added = self._decompose(
-                event, run, ctx, task.request, [t.text for t in templates.values()]
-            )
-        if self.critic is not None and run.paid_calls_allowed:
-            added += self._critic_review(event, run, ctx, task.request)
-        self._vet_relevance(event, run, ctx, added)
-
-    def _decompose(
-        self,
-        event: DecisionEvent,
-        run: RunState,
-        ctx: _RunContext,
-        request: str,
-        template_texts: list[str],
-    ) -> list[Claim]:
-        """Add the decomposer's request-specific claims, and return them. Any failure
-        leaves the run with its template claims, and the record says why."""
-        assert self.decomposer is not None and ctx.task_type is not None
-        result = self.decomposer.decompose(
-            event.run_id, request, ctx.task_type, template_texts, ctx.workdir
+        # Earlier requests' claims stay. The models are told they exist, so they add
+        # only what the follow-up asks, and T2 asks whether open ones are still wanted.
+        recheck = [
+            c
+            for c in ctx.graph
+            if turn
+            and c.source in ("request", "critic")
+            and c.required
+            and not c.parents
+            and c.status not in ("supported", "waived")
+        ]
+        job = functools.partial(
+            self._prepare_claims,
+            event.run_id,
+            ctx.request,
+            ctx.task_type,
+            list(ctx.graph),
+            [c.text for c in ctx.graph if c.source == "policy" or turn],
+            ctx.workdir,
+            turn,
+            recheck,
         )
+        if self.claims_in_background:
+            ctx.pending.append(self._claim_workers.submit(job))
+        else:
+            self._apply_prepared(run, ctx, job())
+
+    def _prepare_claims(
+        self,
+        run_id: str,
+        request: str,
+        task_type: str,
+        existing: list[Claim],
+        covered: list[str],
+        workdir: Path | None,
+        turn: int = 0,
+        recheck: list[Claim] | None = None,
+    ) -> _Prepared:
+        """The model calls behind a request's claims: the decomposer, the critic's
+        review, then the relevance check on what they added and, on a follow-up,
+        whether earlier open claims are still wanted. Writes nothing, so it can run
+        off the agent's path, without the run's lock; the cost cap was checked when
+        it started, and its spend is counted on apply."""
+        decomposition = (
+            self.decomposer.decompose(run_id, request, task_type, covered, workdir, turn)
+            if self.decomposer is not None
+            else None
+        )
+        added = list(decomposition.claims) if decomposition else []
+        review = (
+            self.critic.review(run_id, request, task_type, existing + added, workdir, turn)
+            if self.critic is not None
+            else None
+        )
+        added += review.claims if review else []
+        prepared = _Prepared(decomposition, review, [])
+        if self.decision_model is not None:
+            request_item = evidence_item("request", "request", request, 8000)
+            asks = [(c, RELEVANCE_QUESTION, prepared.relevance) for c in added]
+            asks = [a for a in asks if not a[0].parents and a[0].required]
+            asks += [(c, STILL_WANTED_QUESTION, prepared.still_wanted) for c in recheck or []]
+            for claim, question, answers in asks:
+                packet = Packet(claim.text, "relevance", question, [request_item])
+                try:
+                    answers.append(
+                        (claim, self.decision_model.decide(packet, self.decision_timeout_s))
+                    )
+                except ModelError as exc:
+                    answers.append((claim, exc))
+        return prepared
+
+    def _apply_pending(self, run: RunState, ctx: _RunContext, wait_s: float = 0.0) -> None:
+        """Apply the run's prepared claims once they're ready, in request order, under
+        the run's lock. A stop waits up to ``wait_s`` in all for them; what still
+        isn't ready then is judged without, and applies at the next event."""
+        deadline = time.monotonic() + wait_s
+        while ctx.pending:
+            future = ctx.pending[0]
+            try:
+                prepared = future.result(timeout=max(0.0, deadline - time.monotonic()))
+            except concurrent.futures.TimeoutError:
+                return
+            except Exception as exc:  # noqa: BLE001 - a failed preparation must not take the run down
+                ctx.pending.pop(0)
+                self.store.record_check(
+                    run_id=run.run_id,
+                    claim_id="*",
+                    tier="decompose",
+                    method="decomposer",
+                    result=f"fallback: preparing claims failed: {_clip(str(exc), 300)}",
+                )
+                continue
+            ctx.pending.pop(0)
+            self._apply_prepared(run, ctx, prepared)
+
+    def _apply_prepared(self, run: RunState, ctx: _RunContext, prepared: _Prepared) -> None:
+        if prepared.decomposition is not None:
+            self._record_decomposition(run, ctx, prepared.decomposition)
+        if prepared.review is not None:
+            self._record_review(run, ctx, prepared.review)
+        for claim, answer in prepared.relevance:
+            self._record_relevance(run, ctx, claim, answer)
+        for claim, answer in prepared.still_wanted:
+            self._record_relevance(run, ctx, claim, answer, tier="still_wanted")
+
+    def _record_decomposition(self, run: RunState, ctx: _RunContext, result: Decomposition) -> None:
+        """Add the decomposer's request-specific claims. A failure leaves the run with
+        its template claims, and the record says why."""
         self._add_claims(ctx, result.claims, result.templates)
-        # A call that failed reports no cost; only a priced-out success is "unknown".
-        run.spend(result.cost_usd if result.fallback_reason is None else result.cost_usd or 0.0)
+        # A failed call spent nothing it can bound; a successful one ADR can't
+        # price doesn't block further paid calls, it just isn't counted.
+        cost = _spend(run, result.cost_usd, result.fallback_reason is None)
         outcome = (
             f"fallback: {result.fallback_reason}"
             if result.fallback_reason
@@ -341,17 +601,16 @@ class Runtime:
         if result.dropped:  # the count first: a reason may itself contain "; "
             outcome += f"; dropped {len(result.dropped)}: " + "; ".join(result.dropped)
         self.store.record_check(
-            run_id=event.run_id,
+            run_id=run.run_id,
             claim_id="*",
             tier="decompose",
             method="decomposer",
             model=result.model,
             model_version=PROMPT_VERSION,
             latency_ms=result.latency_ms,
-            cost_usd=result.cost_usd if result.fallback_reason is None else result.cost_usd or 0.0,
+            cost_usd=cost,
             result=outcome,
         )
-        return result.claims
 
     def _add_claims(
         self, ctx: _RunContext, claims: list[Claim], templates: dict[str, ClaimTemplate]
@@ -361,21 +620,15 @@ class Runtime:
             ctx.templates[claim.id] = templates[claim.id]
             self.store.record_claim(claim)
 
-    def _critic_review(
-        self, event: DecisionEvent, run: RunState, ctx: _RunContext, request: str
-    ) -> list[Claim]:
-        """The critic's pass over the claim set: claims for requirements nothing
-        covers, and coherence issues, recorded as objections on the set."""
-        assert self.critic is not None and ctx.task_type is not None
-        review = self.critic.review(
-            event.run_id, request, ctx.task_type, list(ctx.graph), ctx.workdir
-        )
+    def _record_review(self, run: RunState, ctx: _RunContext, review: Review) -> None:
+        """The critic's pass over the claim set: claims for requirements and failure
+        modes nothing covers, and coherence issues, recorded as objections on the set."""
         self._add_claims(ctx, review.claims, review.templates)
         for claim_id, problem in review.issues:
             self.store.record_objection(
-                event.run_id, claim_id, {"stage": "review", "problem": problem}, "noted"
+                run.run_id, claim_id, {"stage": "review", "problem": problem}, "noted"
             )
-        run.spend(review.cost_usd if review.error is None else review.cost_usd or 0.0)
+        cost = _spend(run, review.cost_usd, review.error is None)
         outcome = (
             f"error: {review.error}"
             if review.error
@@ -384,64 +637,56 @@ class Runtime:
         if review.dropped:
             outcome += f"; dropped {len(review.dropped)}: " + "; ".join(review.dropped)
         self.store.record_check(
-            run_id=event.run_id,
+            run_id=run.run_id,
             claim_id="*",
             tier="critic",
             method="critic_review",
             model=review.model,
             model_version=CRITIC_PROMPT_VERSION,
             latency_ms=review.latency_ms,
-            cost_usd=review.cost_usd if review.error is None else review.cost_usd or 0.0,
+            cost_usd=cost,
             result=outcome,
         )
-        return review.claims
 
-    def _vet_relevance(
-        self, event: DecisionEvent, run: RunState, ctx: _RunContext, claims: list[Claim]
+    def _record_relevance(
+        self,
+        run: RunState,
+        ctx: _RunContext,
+        claim: Claim,
+        answer: Decision | ModelError,
+        tier: str = "relevance",
     ) -> None:
-        """Ask the T2 decision model, per new top-level required claim, whether the
-        request requires it. A "no" makes the claim and its sub-claims advisory, so
-        an invented requirement can't block. Without a T2 model claims go unvetted."""
-        if self.decision_model is None or not ctx.request:
-            return
-        request_item = evidence_item("request", "request", ctx.request, 8000)
-        for claim in claims:
-            if claim.parents or not claim.required or not run.paid_calls_allowed:
-                continue
-            packet = Packet(
-                claim.text,
-                "relevance",
-                RELEVANCE_QUESTION,
-                [request_item],
-            )
-            try:
-                d = self.decision_model.decide(packet, self.decision_timeout_s)
-            except ModelError as exc:
-                self.store.record_check(
-                    run_id=event.run_id,
-                    claim_id=claim.id,
-                    tier="relevance",
-                    method="decision_model",
-                    model=self.decision_model.name,
-                    result=f"error: {_clip(str(exc), 300)}",
-                )
-                continue
-            run.spend(d.cost_usd)
+        """T2's answer to "does this claim belong to the task?" for one new claim, or
+        to "is it still wanted?" for an earlier one after a follow-up. A "no" makes
+        the claim and its sub-claims advisory, so an invented or withdrawn
+        requirement can't block. Without a T2 model claims go unvetted."""
+        assert self.decision_model is not None
+        if isinstance(answer, ModelError):
             self.store.record_check(
-                run_id=event.run_id,
+                run_id=run.run_id,
                 claim_id=claim.id,
-                tier="relevance",
+                tier=tier,
                 method="decision_model",
-                model=d.model,
-                model_version=getattr(self.decision_model, "prompt_version", None),
-                latency_ms=d.latency_ms,
-                cost_usd=d.cost_usd or 0.0,
-                result=f"{d.choice}: p={d.score:.2f}",
-                score=d.score,
+                model=self.decision_model.name,
+                result=f"error: {_clip(str(answer), 300)}",
             )
-            if d.choice == "refuted":
-                for changed in ctx.graph.demote(claim.id):
-                    self.store.record_claim(changed)
+            return
+        cost = _spend(run, answer.cost_usd, True)
+        self.store.record_check(
+            run_id=run.run_id,
+            claim_id=claim.id,
+            tier=tier,
+            method="decision_model",
+            model=answer.model,
+            model_version=getattr(self.decision_model, "prompt_version", None),
+            latency_ms=answer.latency_ms,
+            cost_usd=cost,
+            result=f"{answer.choice}: p={answer.score:.2f}",
+            score=answer.score,
+        )
+        if answer.choice == "refuted":
+            for changed in ctx.graph.demote(claim.id):
+                self.store.record_claim(changed)
 
     def _critic_challenge(self, event: DecisionEvent, run: RunState, ctx: _RunContext) -> bool:
         """The critic's one challenge, when ADR would let the agent stop: each
@@ -457,9 +702,11 @@ class Runtime:
         if not targets:
             return False
         result = self.critic.challenge(ctx.request or "", targets)
-        run.spend(result.cost_usd if result.error is None else result.cost_usd or 0.0)
+        cost = _spend(run, result.cost_usd, result.error is None)
         by_id = {c.id: c for c in targets}
-        for n, objection in enumerate(result.objections):
+        # Numbered after earlier requests' objections, so ids stay unique.
+        first = sum(c.id.startswith(f"{event.run_id}/o/") for c in ctx.graph)
+        for n, objection in enumerate(result.objections, first):
             target = by_id[objection.claim_id]
             do = f"The critic objected: {objection.problem} Run or show the check that settles it."
             template = ClaimTemplate(
@@ -513,14 +760,49 @@ class Runtime:
             model=result.model,
             model_version=CRITIC_PROMPT_VERSION,
             latency_ms=result.latency_ms,
-            cost_usd=result.cost_usd if result.error is None else result.cost_usd or 0.0,
+            cost_usd=cost,
             result=outcome,
         )
         return bool(result.objections)
 
+    def _sync_applicability(self, run: RunState, ctx: _RunContext, deep: bool = False) -> None:
+        """Keep template claims whose evidence can't exist out of the required set,
+        and bring them in once it can (policy ``applies_when``). Each change is
+        recorded as a check, so a report says why a claim was or wasn't required.
+        ``deep`` also reads the working tree with git: only the stop can afford it."""
+        for claim in list(ctx.graph):
+            template = ctx.templates.get(claim.id)
+            if template is None or not template.applies_when or not template.required:
+                continue
+            unmet = ctx.applicability.unmet(
+                list(template.applies_when), ctx.ledger, ctx.workdir, ctx.base_commit, deep
+            )
+            applies = not unmet
+            if ctx.applies.get(claim.id) == applies:
+                continue
+            ctx.applies[claim.id] = applies
+            for changed in ctx.graph.set_required(claim.id, applies):
+                self.store.record_claim(changed)
+            self.store.record_check(
+                run_id=run.run_id,
+                claim_id=claim.id,
+                tier="applicability",
+                method="rules",
+                result="applies: its evidence can exist (" + ", ".join(template.applies_when) + ")"
+                if applies
+                else "not applicable yet: " + "; ".join(describe(c) for c in unmet),
+            )
+
     def _settle_all(
-        self, event: DecisionEvent, ctx: _RunContext, ledger_only: bool = False
+        self,
+        event: DecisionEvent,
+        ctx: _RunContext,
+        ledger_only: bool = False,
+        also_adr: Collection[str] = (),
     ) -> dict[str, router.Settlement]:
+        """Settle every leaf claim. ``ledger_only`` runs only ledger checks, except
+        for the claims in ``also_adr``, which get ADR's own checks too (no models)."""
+
         def store_artifact(text: str) -> str:
             digest = self.artifacts.put_text(text)
             self.store.record_evidence(digest, event.run_id, "check_output", event.event_id)
@@ -533,6 +815,10 @@ class Runtime:
             store_artifact=store_artifact,
             read_artifact=self.artifacts.get_text,
             request=ctx.request,
+            base_commit=ctx.base_commit,
+            pending_action=action_text(event.action)
+            if event.checkpoint == "pre_action" and event.action
+            else None,
         )
         run = self._runs[event.run_id]
         tiers = router.ModelTiers(
@@ -545,15 +831,22 @@ class Runtime:
             calibrate=self.calibrate,
             budget_allows=lambda: run.paid_calls_allowed,
             spend=run.spend,
+            spend_unpriced=run.spend_unpriced,
             decision_timeout_s=self.decision_timeout_s,
             judge_timeout_s=self.judge_timeout_s,
         )
         settlements = {}
         for claim in ctx.graph.leaves():
-            if not claim.check_plan:
-                continue
+            if not claim.check_plan or ctx.applies.get(claim.id) is False:
+                continue  # no evidence can exist yet: nothing to settle
             started = time.perf_counter()
-            s = router.settle(claim, check_ctx, ledger_only=ledger_only, tiers=tiers)
+            upgraded = ledger_only and claim.id in also_adr
+            s = router.settle(
+                claim,
+                check_ctx,
+                ledger_only=ledger_only and not upgraded,
+                tiers=None if upgraded else tiers,
+            )
             latency_ms = round((time.perf_counter() - started) * 1000)
             settlements[claim.id] = s
             for call in s.model_calls:
@@ -572,6 +865,7 @@ class Runtime:
                     latency_ms=call.latency_ms,
                     cost_usd=call.cost_usd,
                     result=f"{call.status}: {_clip(call.reason, 300)}"
+                    + (f" Reason: {_clip(call.said, 300)}" if call.said else "")
                     + (
                         f" [calibration {self.calibration_id[:12]}]"
                         if call.calibrated is not None and self.calibration_id
@@ -628,15 +922,20 @@ class Runtime:
             # nothing; the run's claims wait for a real request.
             if event.task is not None:
                 self._ensure_claims(event, ctx)
+                self._sync_applicability(run, ctx)
         elif event.checkpoint == "pre_action":
             return self._pre_action_check(event, run, ctx, level)
         elif event.checkpoint == "post_action":
             # Evidence is always recorded; re-settling claims is a check, which
             # stops once the budget is spent.
-            if ctx.ledger.add(event, raw_output) and risk.budget_allows("post_action", run):
+            added = ctx.ledger.add(event, raw_output)
+            if added:
+                self._sync_applicability(run, ctx)  # an edit or a test run can bring claims in
+            if added and risk.budget_allows("post_action", run):
                 self._settle_all(event, ctx, ledger_only=True)
         elif event.checkpoint == "pre_completion":
             self._ensure_claims(event, ctx)
+            self._sync_applicability(run, ctx, deep=True)
             return self._completion_check(event, run, ctx, level)
         return Verdict(decision="allow", record_id=new_id()), []
 
@@ -703,9 +1002,24 @@ class Runtime:
             return allow, ["budget_exhausted"] if assessment.reason == "budget_exhausted" else []
 
         self._ensure_claims(event, ctx)
-        settlements = self._settle_all(event, ctx, ledger_only=True)
-        required = [c for c in ctx.graph.required() if c.id in ctx.templates]
-        gaps = [c for c in required if c.status not in ("supported", "waived")]
+        self._sync_applicability(run, ctx)
+        everything = [c for c in ctx.graph.required() if c.id in ctx.templates]
+        held = _before_step(everything, action_text(event.action) if event.action else "")
+        # ADR's own checks of the held claims (a file read, a git diff) are cheap, and
+        # a claim only they settle could never clear before an action otherwise.
+        held_ids = {c.id for c in held}
+        leaves = {c.id for c in ctx.graph.leaves() if held_ids & {c.id, *_ancestors(ctx.graph, c)}}
+        settlements = self._settle_all(event, ctx, ledger_only=True, also_adr=leaves)
+        ids = {c.id for c in held}
+        required = [c for c in ctx.graph.required() if c.id in ids]
+        # Models don't run here, so a claim only a model can settle can't clear before
+        # this action; as at the stop, it advises. A refutation already on record holds.
+        gaps = [
+            c
+            for c in required
+            if c.status not in ("supported", "waived")
+            and (c.status == "refuted" or not _advisory_only(ctx.graph, c, settlements))
+        ]
         for claim in required:
             if claim not in gaps:
                 guardrails.clear(run, _action_key(claim.id))
@@ -784,7 +1098,12 @@ class Runtime:
                 if self._critic_challenge(event, run, ctx):
                     return self._completion_check(event, run, ctx, level)
             if acknowledged or model_only:
-                note = summarize(supported, len(required), acknowledged, model_only)
+                diagnoses = {
+                    c.id: d
+                    for c in model_only
+                    if (d := _diagnosis(settlements.get(_leaf_gap(ctx.graph, c).id)))
+                }
+                note = summarize(supported, len(required), acknowledged, model_only, diagnoses)
                 return Verdict(
                     decision="advise",
                     feedback=note,
@@ -805,7 +1124,9 @@ class Runtime:
         settlement = settlements.get(gap.id) or router.Settlement(
             "uncertain", "No check settles this claim yet.", [], VerifierInfo(method="none")
         )
-        feedback = compose(gap, ctx.templates[gap.id], settlement.reason, asserted)
+        feedback = compose(
+            gap, ctx.templates[gap.id], settlement.reason, asserted, _diagnosis(settlement)
+        )
         outcome = guardrails.apply(
             "block",
             gap.id,
@@ -823,6 +1144,36 @@ class Runtime:
             record_id=new_id(),
         )
         return verdict, outcome.hits
+
+    def _record_turns(self, event: DecisionEvent, ctx: _RunContext) -> None:
+        """R8: record what the agent said since the last hook, read from the harness's
+        transcript, with the required claims each message asserts and their status
+        at that moment. A claim asserted while unproven shows up when it's made, not
+        only at the stop. Recorded only: a turn never changes a claim's status."""
+        if not event.transcript_path:
+            return
+        try:
+            adapter = get_adapter(event.harness)
+        except ValueError:
+            return
+        turns, ctx.transcript_offset = adapter.turns(event.transcript_path, ctx.transcript_offset)
+        required = [(c, ctx.templates[c.id]) for c in ctx.graph.required() if c.id in ctx.templates]
+        phrases = self.policy.policy.reconcile.uncertainty_phrases
+        for turn in turns:
+            ctx.turns += 1
+            matches = reconcile(turn.text, required, phrases).matches
+            asserted = [
+                {
+                    "claim": claim_id,
+                    "status": ctx.graph.get(claim_id).status,
+                    "hedged": not m.asserted_in,
+                }
+                for claim_id, m in matches.items()
+                if m.asserted_in or m.acknowledged_uncertain_in
+            ]
+            self.store.record_turn(
+                event.run_id, event.event_id, ctx.turns, turn.message_id, turn.text, asserted
+            )
 
     def _record_agent_claims(
         self, event: DecisionEvent, ctx: _RunContext, matches: dict[str, Any]
@@ -872,6 +1223,12 @@ class Runtime:
 
     def _handle(self, event: DecisionEvent) -> Verdict:
         run = self._run_for(event)
+        self._apply_pending(
+            run,
+            self._contexts[run.run_id],
+            PREPARE_WAIT_S if event.checkpoint == "pre_completion" else 0.0,
+        )
+        self._record_turns(event, self._contexts[run.run_id])
         # The user may have raised the level since the last event (`adr level`). A
         # lower level waits for the next run: the agent can write the config too.
         level_now = self._run_level(run.harness)
@@ -902,7 +1259,11 @@ class Runtime:
             outcome = f"stopped ({verdict.decision}"
             if verdict.downgraded_from:
                 outcome += f"; would have been {verdict.downgraded_from}"
-            outcome += "; some model cost unknown)" if run.cost_unknown else ")"
+            if run.cost_unknown:
+                outcome += "; some model cost unknown"
+            elif run.cost_unpriced:
+                outcome += "; some model cost unpriced"
+            outcome += ")"
             self.store.finish_run(run.run_id, outcome, run.cost_spent_usd)
         return verdict
 

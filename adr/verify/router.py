@@ -47,6 +47,9 @@ class ModelCall:
     latency_ms: int
     cost_usd: float | None
     calibrated: float | None = None  # the probability the router judged by
+    choice: str = ""  # the model's own answer, before calibration
+    said: str = ""  # the judge's reason, kept apart from the verdict (T2 gives none)
+    cited: list[str] = field(default_factory=list)  # labels of the evidence it relied on
 
 
 @dataclass
@@ -57,6 +60,7 @@ class ModelTiers:
     calibrate: Calibrate | None = None
     budget_allows: Callable[[], bool] = lambda: True
     spend: Callable[[float | None], None] = lambda cost: None
+    spend_unpriced: Callable[[], None] = lambda: None
     decision_timeout_s: float = 2.0
     judge_timeout_s: float = 30.0
 
@@ -119,11 +123,11 @@ def _run_model(
     try:
         if isinstance(model, Judge):
             v = model.judge(packet, tiers.judge_timeout_s)
-            choice, score, said = v.choice, v.score, v.reason
+            choice, score, said, cited = v.choice, v.score, v.reason, v.cited
             latency, cost = v.latency_ms, v.cost_usd
         else:
             d = model.decide(packet, tiers.decision_timeout_s)
-            choice, score, said = d.choice, d.score, ""
+            choice, score, said, cited = d.choice, d.score, "", []
             latency, cost = d.latency_ms, d.cost_usd
     except Exception as exc:  # noqa: BLE001 - a bad reply must not take the settlement down
         billed = getattr(exc, "maybe_billed", False)
@@ -132,7 +136,13 @@ def _run_model(
         reason = f"{tier} failed: {exc}"
         cost = None if billed else 0.0
         return ModelCall(tier, verifier, "uncertain", reason, None, packet_hash, 0, cost), reason
-    tiers.spend(cost)
+    # A successful call ADR can't price (the model isn't in PRICES_PER_MTOK) is not
+    # billing-uncertain: use it normally, just don't count it toward the cap.
+    if cost is None:
+        tiers.spend_unpriced()
+        cost = 0.0
+    else:
+        tiers.spend(cost)
     calibrated = (
         tiers.calibrate(model.name, version, claim.kind, score) if tiers.calibrate else None
     )
@@ -140,7 +150,9 @@ def _run_model(
     if status != choice:
         status = "uncertain"  # the model's own choice and its probability must agree
     shown = f"{score:.2f}" if calibrated is None else f"{calibrated[0]:.2f} calibrated"
-    reason = f"{tier} says {choice} (p={shown})" + (f": {said}" if said else ".")
+    # The judge's own words stay out of the verdict's reason: they reach the agent
+    # only as labelled advice, and only with citations (the runtime's diagnosis).
+    reason = f"{tier} says {choice} (p={shown})."
     if status == "uncertain" and choice != "uncertain":
         if calibrated is None:
             reason += " Not yet calibrated, so this is advice only."
@@ -149,7 +161,21 @@ def _run_model(
         else:
             reason += " Not enough to settle the claim at its calibrated precision."
     p = calibrated[0] if calibrated else None
-    call = ModelCall(tier, verifier, status, reason, score, packet_hash, latency, cost, p)
+    labels = {item.hash: item.label for item in packet.items}
+    call = ModelCall(
+        tier,
+        verifier,
+        status,
+        reason,
+        score,
+        packet_hash,
+        latency,
+        cost,
+        p,
+        choice,
+        said,
+        [labels[h] for h in cited if h in labels],
+    )
     return call, reason
 
 
@@ -202,7 +228,8 @@ def settle(
             model=spec.kind,
             version=DETERMINISTIC_VERSION,
         )
-        if result.status in ("supported", "refuted"):
+        # waived: the check's own rule says it doesn't apply here (no git history).
+        if result.status in ("supported", "refuted", "waived"):
             return Settlement(
                 result.status, result.reason, result.evidence, verifier, model_calls=calls
             )

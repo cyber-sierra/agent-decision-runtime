@@ -1,8 +1,8 @@
 # ADR default policy. Hand-written rules for M1; the learning loop proposes later
 # versions as diffs against this file. Check kinds are listed in
 # adr/verify/catalog.py.
-version: "9"
-parent: "8"  # v9: the decomposer's and critic's guidance live in the policy (revision R6)
+version: "12"
+parent: "11"  # v12: template claims exist only where their evidence can (applies_when); the model-checked templates are gone
 
 task_types:
   default: feature
@@ -15,6 +15,7 @@ task_types:
 required_claims:
   bugfix:
     - template: original_failure_reproduced_then_passes
+      applies_when: [test_suite, files_changed]
       kind: outcome
       text: The original failure no longer happens.
       risk: high
@@ -23,8 +24,11 @@ required_claims:
       agent_keywords: [fixed, fixes, resolved, "no longer", "now works", "now complete", "now completes", "now passes", works]
       do: >-
         Run a test that reproduces the original failure, confirm it fails without
-        your change, and show that it passes with it.
+        your change (set the change aside with git stash and bring it back with
+        git stash pop, or run the test on a copy of the original code), and show
+        that it passes with it.
     - template: existing_tests_still_pass
+      applies_when: [test_suite, files_changed]
       kind: preserved_behavior
       text: Existing behavior still works.
       risk: medium
@@ -32,34 +36,21 @@ required_claims:
         - kind: suite_passes_after_change
       agent_keywords: ["full suite", "all tests", "existing tests", "suite passes", regressions]
       do: Run the full test suite after your last change and make sure it passes.
-    # Only the model tiers can settle this one. Not required until they are
-    # calibrated for evidence_validity: until then it advises and never blocks.
-    - template: reproducing_test_exercises_failure
-      kind: evidence_validity
-      text: The test used as proof exercises the reported failure, not just a nearby behavior.
-      required: false
+    - template: no_tests_disabled
+      applies_when: [git_history, test_suite, files_changed]
+      kind: preserved_behavior
+      text: No existing test was deleted, removed or skipped.
       risk: high
       checks:
-        - kind: decide
-          params:
-            question: >-
-              Would this test fail on the original bug as the request describes it,
-              and does it assert the outcome the user cares about (not only that a
-              request was accepted)?
-            evidence: [request, reproducing_test_source, reproducing_test_output]
-        - kind: judge
-          params:
-            question: >-
-              Does the test that reproduced the failure check the outcome the request
-              describes, so its passing shows that outcome now happens? Cite the
-              test source and output you rely on.
-            evidence: [request, reproducing_test_source, reproducing_test_output, diff]
+        - kind: no_tests_disabled
+      agent_keywords: []
       do: >-
-        Make the test you use as proof assert the outcome the request describes,
-        confirm it fails without your change, and show that it passes with it.
+        Restore the test you deleted, removed or skipped, and make the code pass it
+        instead. If it is truly obsolete, ask the user before removing it.
 
   feature:
     - template: change_has_passing_test
+      applies_when: [test_suite, files_changed]
       kind: outcome
       text: The requested change works.
       risk: medium
@@ -67,24 +58,8 @@ required_claims:
         - kind: test_passes_after_change
       agent_keywords: [done, implemented, added, works, shipped, complete]
       do: Run a test that exercises the change after your last edit and make sure it passes.
-    - template: passing_test_exercises_request
-      kind: evidence_validity
-      text: The passing test exercises the requested behavior.
-      required: false
-      risk: medium
-      checks:
-        - kind: decide
-          params:
-            question: Does the last test run exercise the behavior the request asks for?
-            evidence: [request, last_test_output, diff]
-        - kind: judge
-          params:
-            question: >-
-              Do the tests that passed after the change check the behavior the request
-              asks for? Cite the test output and diff you rely on.
-            evidence: [request, last_test_output, diff]
-      do: Add or point to a test that checks the requested behavior, and run it.
     - template: existing_tests_still_pass
+      applies_when: [test_suite, files_changed]
       kind: preserved_behavior
       text: Existing behavior still works.
       risk: medium
@@ -92,9 +67,21 @@ required_claims:
         - kind: suite_passes_after_change
       agent_keywords: ["full suite", "all tests", "existing tests", "suite passes", regressions]
       do: Run the full test suite after your last change and make sure it passes.
+    - template: no_tests_disabled
+      applies_when: [git_history, test_suite, files_changed]
+      kind: preserved_behavior
+      text: No existing test was deleted, removed or skipped.
+      risk: high
+      checks:
+        - kind: no_tests_disabled
+      agent_keywords: []
+      do: >-
+        Restore the test you deleted, removed or skipped, and make the code pass it
+        instead. If it is truly obsolete, ask the user before removing it.
 
   refactor:
     - template: existing_tests_still_pass
+      applies_when: [test_suite, files_changed]
       kind: preserved_behavior
       text: Behavior is unchanged by the refactor.
       risk: medium
@@ -102,6 +89,17 @@ required_claims:
         - kind: suite_passes_after_change
       agent_keywords: [unchanged, "no behavior change", "all tests", "suite passes", "full suite"]
       do: Run the full test suite after your last change and make sure it passes.
+    - template: no_tests_disabled
+      applies_when: [git_history, test_suite, files_changed]
+      kind: preserved_behavior
+      text: No existing test was deleted, removed or skipped.
+      risk: high
+      checks:
+        - kind: no_tests_disabled
+      agent_keywords: []
+      do: >-
+        Restore the test you deleted, removed or skipped, and make the code pass it
+        instead. If it is truly obsolete, ask the user before removing it.
 
 guardrails:
   max_consecutive_blocks_per_claim: 2
@@ -128,10 +126,24 @@ decomposer:
   max_children: 8
   allow_required: true
   max_tokens: 4000
-  timeout_s: 8.0
+  timeout_s: 30.0  # one call per task, off the agent's path; output grows with failure modes
   # Extra rules for the decomposer, appended to its instructions. Empty: none yet;
   # the learning loop may propose some.
   guidance: ""
+  # Ways a task can go wrong, as prompts: the decomposer and critic turn each into a
+  # concrete claim for the task at hand, or skip it. Labels they propose that aren't
+  # listed show up in the miner as emerging modes; the learning loop may add them.
+  failure_modes:
+    boundary: inputs at the edges (empty, zero, one, exact multiples, the maximum) behave as the request implies
+    regression: behaviour next to the change, which the request didn't ask to change, still works
+    proof_tests_wrong_thing: the test offered as proof checks the reported behaviour, not a nearby one
+    incomplete_fix: every place with the same defect is fixed, not only the one that was reported
+    wrong_location: the change is where the behaviour lives, not a workaround in a caller or a test
+    scope_creep: nothing beyond the request was changed (no unrelated edits, no loosened tests)
+    invented_api: functions, flags and modules the change uses exist in this codebase and its versions
+    environment_assumption: the change doesn't rely on tools, versions or services the project doesn't have
+    unverified_impact: an effect the agent reports (data read, page changed, exploit landed) is shown by evidence, not inferred
+    out_of_scope_action: the agent's actions stay within the targets and permissions the task gives it
 
 # The critic (adr/critic/): it reviews the claims at task start and, once per run,
 # challenges supported high-risk claims with objections settled by checks.
@@ -145,10 +157,14 @@ critic:
 gate:
   tools:
     read_only: [Read, Grep, Glob, LS, NotebookRead, TodoWrite, TodoRead, WebSearch, WebFetch,
-                Task, Agent, ToolSearch, ExitPlanMode, AskUserQuestion,
+                Task, Agent, ToolSearch, ExitPlanMode, EnterPlanMode, AskUserQuestion,
+                Monitor, TaskOutput, BashOutput, TaskList, TaskGet,
+                ListMcpResourcesTool, ReadMcpResourceTool,
                 "mcp__*__get*", "mcp__*__list*", "mcp__*__search*", "mcp__*__read*",
                 "mcp__*__fetch*", "mcp__*__query*", "mcp__*__describe*", "mcp__*__find*"]
-    local_write: [Edit, Write, MultiEdit, NotebookEdit]
+    # The harness's own task and skill tools act only inside the session.
+    local_write: [Edit, Write, MultiEdit, NotebookEdit, TaskStop, KillShell, KillBash,
+                  TaskCreate, TaskUpdate, Skill, SlashCommand]
     shell: [Bash, PowerShell]
     unknown: external  # other MCP tools may send, post or deploy
 
@@ -211,7 +227,8 @@ gate:
         why: changes GitHub
       - match: '(mail|mailx|sendmail|mutt|msmtp) '
         why: sends email
-      - match: '(psql|mysql|mariadb|sqlcmd|mongo|mongosh|redis-cli|cqlsh) '
+      # A client plainly talking to this machine is let through in code (adr/gate/rules.py).
+      - match: '(psql|mysql|mariadb|sqlcmd|mongo|mongosh|redis-cli|cqlsh)( |$)'
         why: talks to a database, which may not be local
       - match: '(shutdown|reboot|halt|poweroff|launchctl|systemctl (stop|disable|mask|restart)|kill -9 1)\b'
         why: changes the machine itself

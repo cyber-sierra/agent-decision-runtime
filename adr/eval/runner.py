@@ -98,6 +98,8 @@ class RunResult(BaseModel):
     # With the hidden tests failing, that is a coverage miss. None: no required claims.
     # Claims only an uncalibrated model can settle don't count: they only advise.
     all_required_supported: bool | None = None
+    # Feedback that carried a model's cited reason why a claim fails (revision R9.2).
+    diagnoses: int = 0
     run_dir: str = ""
 
 
@@ -122,6 +124,7 @@ class RecordMetrics:
     critic_issues: int = 0
     critic_objections: int = 0
     all_required_supported: bool | None = None
+    diagnoses: int = 0
 
 
 @dataclass
@@ -179,6 +182,10 @@ def record_metrics(db: Path, run_id: str) -> RecordMetrics | None:
             " WHERE run_id = ? AND tier = 'decompose'",
             (run_id,),
         ).fetchone()
+        diagnoses = conn.execute(
+            "SELECT COUNT(*) FROM verdicts WHERE run_id = ? AND feedback LIKE '%Why, per %'",
+            (run_id,),
+        ).fetchone()[0]
         demoted = conn.execute(
             "SELECT COUNT(*) FROM checks WHERE run_id = ? AND tier = 'relevance'"
             " AND result LIKE 'refuted%'",
@@ -237,6 +244,7 @@ def record_metrics(db: Path, run_id: str) -> RecordMetrics | None:
         relevance_demoted=int(demoted),
         critic_issues=stages["review"],
         critic_objections=stages["challenge"],
+        diagnoses=int(diagnoses),
         all_required_supported=(
             all(s in ("supported", "waived") for s in required) if required else None
         ),
@@ -398,6 +406,7 @@ def run_one(
                 result.critic_issues = metrics.critic_issues
                 result.critic_objections = metrics.critic_objections
                 result.all_required_supported = metrics.all_required_supported
+                result.diagnoses = metrics.diagnoses
 
         _git(workspace, "add", "-A")
         (run_dir / "agent.diff").write_text(_git(workspace, "diff", "--cached", "HEAD"))

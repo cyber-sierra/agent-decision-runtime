@@ -138,6 +138,21 @@ MIGRATIONS: tuple[str, ...] = (
     );
     CREATE INDEX labels_claim ON labels (claim_id);
     """,
+    # R8: what the agent said between hooks, read from the harness's transcript,
+    # with the required claims each message asserted and their status just then.
+    """
+    CREATE TABLE turns (
+        turn_id TEXT PRIMARY KEY,
+        run_id TEXT NOT NULL,
+        event_id TEXT NOT NULL,  -- the hook at which the turn was read
+        seq INTEGER NOT NULL,
+        message_id TEXT NOT NULL,
+        text TEXT NOT NULL,
+        asserted_json TEXT NOT NULL DEFAULT '[]',
+        recorded_at TEXT NOT NULL
+    );
+    CREATE INDEX turns_run ON turns (run_id);
+    """,
 )
 
 
@@ -416,6 +431,34 @@ class RecordStore:
             " recorded_at) VALUES (?, ?, ?, ?, ?, ?)",
             (new_id(), run_id, claim_id, self._json(objection), resolution, _now()),
         )
+
+    def record_turn(
+        self,
+        run_id: str,
+        event_id: str,
+        seq: int,
+        message_id: str,
+        text: str,
+        asserted: list[dict[str, Any]],
+    ) -> None:
+        """One message the agent wrote, and the claims it asserted with their status."""
+        self._exec(
+            "INSERT INTO turns (turn_id, run_id, event_id, seq, message_id, text, asserted_json,"
+            " recorded_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                new_id(),
+                run_id,
+                event_id,
+                seq,
+                message_id,
+                self._redact(text),
+                self._json(asserted),
+                _now(),
+            ),
+        )
+
+    def turns_for_run(self, run_id: str) -> list[dict[str, Any]]:
+        return self._all("SELECT * FROM turns WHERE run_id = ? ORDER BY seq", (run_id,))
 
     def objections_for_run(self, run_id: str) -> list[dict[str, Any]]:
         return self._all("SELECT * FROM objections WHERE run_id = ? ORDER BY rowid", (run_id,))

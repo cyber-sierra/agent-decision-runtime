@@ -49,6 +49,7 @@ class CriticSession(Session):
             decomposer_model=decomposer,
             decision_model=t2,
             critic_model=critic,
+            claims_in_background=False,
         )
         self.workdir = tmp_path
 
@@ -114,7 +115,8 @@ def test_without_t2_new_claims_are_unvetted_and_block(runtime: Runtime, tmp_path
 def test_the_critic_review_adds_missing_claims_and_notes_issues(
     runtime: Runtime, tmp_path: Path
 ) -> None:
-    missing = _claim("marks", [STATUS], text="Completed uploads get a status.")
+    marked = ("file_contains", {"path": "app/upload.py", "pattern": "status"})
+    missing = _claim("marks", [marked], text="Completed uploads get a status.")
     critic = FakeModel(
         _review(
             [missing, {"id": "bad"}],
@@ -279,3 +281,28 @@ def test_the_relevance_question_keeps_proof_and_preservation_claims(
     assert (
         "a test proving the fix" in RELEVANCE_QUESTION and "must keep it true" in RELEVANCE_QUESTION
     )
+
+
+def test_the_critic_sees_and_adds_failure_modes(runtime: Runtime, tmp_path: Path) -> None:
+    edge = {
+        **_claim(
+            "edge",
+            [("file_exists", {"path": "app/upload.py"})],
+            text="An empty upload still finishes.",
+        ),
+        "failure_mode": "boundary",
+    }
+    critic = FakeModel(_review([edge]))
+    s = CriticSession(
+        runtime,
+        tmp_path,
+        decomposer=_decomposed({**_claim("status", [STATUS]), "failure_mode": "regression"}),
+        critic=critic,
+    )
+    s.start()
+    added = _claims(s.rt)["s/c/edge"]
+    assert (added["source"], added["failure_mode"]) == ("critic", "boundary")
+    assert added["template_key"].endswith("/mode:boundary")
+    prompt = critic.calls[0]["prompt"]
+    assert "failure mode regression" in prompt  # it sees which modes are covered
+    assert "Failure-mode categories (labels):" in prompt

@@ -83,6 +83,15 @@ _GOALS = {
     "critic_objection_upheld": "The critic's objection to this claim was confirmed by a check: "
     "the claim's own checks missed it. Add or tighten a check on the claim so the policy "
     "catches this without the critic.",
+    "mode_caught": "Claims of this failure mode caught real problems that the agent then fixed. "
+    "Make the mode more reliably covered: sharpen its description in "
+    "decomposer.failure_modes, or add guidance on when to use it.",
+    "mode_absent_in_miss": "Runs failed their hidden tests while no claim covered this failure "
+    "mode. Make the decomposer consider it: sharpen its description in "
+    "decomposer.failure_modes or add guidance on which tasks need it.",
+    "mode_emerging": "The decomposer or critic keeps proposing this failure-mode label, which "
+    "the policy doesn't list. If it is a real, recurring way tasks go wrong, add it to "
+    "decomposer.failure_modes with a one-line description.",
 }
 
 SCHEMA = {
@@ -255,6 +264,17 @@ def validate(candidate_text: str, parent: Policy, exclude: set[str]) -> tuple[Po
         parent.gate.commands.unparsable,
     ):
         raise ValueError("gate.risk and gate.commands.unparsable may not change")
+    # A condition added to a template makes its claim apply less often: another way
+    # to switch a check off without removing it.
+    widened = sorted(
+        f"{task_type}.{t.template}"
+        for task_type, templates in policy.required_claims.items()
+        for t in templates
+        for before in parent.required_claims.get(task_type, [])
+        if before.template == t.template and not set(t.applies_when) <= set(before.applies_when)
+    )
+    if widened:
+        raise ValueError(f"a template's applies_when may not gain conditions: {widened}")
     # A lower threshold would let a model settle claims below the bar it was calibrated to.
     lowered = [
         kind

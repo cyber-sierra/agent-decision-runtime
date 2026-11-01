@@ -76,4 +76,7 @@ class DecisionEvent(_Model):
     # The harness's own name for the hook that fired, such as "PostToolUseFailure",
     # when one checkpoint maps to several native hooks. Adapters render with it.
     native_event: str | None = None
+    # Where the harness keeps the session's transcript, so the daemon can record
+    # what the agent said between hooks (its turns), not only at the stop.
+    transcript_path: str | None = None
     deadline_ms: int

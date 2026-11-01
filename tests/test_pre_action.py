@@ -118,6 +118,7 @@ def test_an_unverified_push_is_blocked_at_gate(runtime: Runtime) -> None:
 
 def test_claude_code_renders_the_block_as_a_deny(runtime: Runtime) -> None:
     s = Session(runtime)
+    s.edit("config/http.py")
     v = s.pre("Bash", command="git push")
     out = json.loads(ClaudeCodeAdapter().render(v, s.last).stdout)
     assert out["hookSpecificOutput"]["permissionDecision"] == "deny"
@@ -125,12 +126,15 @@ def test_claude_code_renders_the_block_as_a_deny(runtime: Runtime) -> None:
 
 
 def test_ask_human_level_asks_a_person(runtime: Runtime) -> None:
-    v = Session(runtime, level="ask_human").pre("Bash", command="git push")
-    assert v.decision == "ask_human"
+    s = Session(runtime, level="ask_human")
+    s.edit("config/http.py")
+    assert s.pre("Bash", command="git push").decision == "ask_human"
 
 
 def test_default_level_only_advises(runtime: Runtime) -> None:
-    v = Session(runtime, level="advise").pre("Bash", command="git push")
+    s = Session(runtime, level="advise")
+    s.edit("config/http.py")
+    v = s.pre("Bash", command="git push")
     assert (v.decision, v.downgraded_from) == ("advise", "ask_human")
     assert v.feedback is not None
 
@@ -138,6 +142,7 @@ def test_default_level_only_advises(runtime: Runtime) -> None:
 def test_a_reversible_external_action_is_blocked_not_asked(runtime: Runtime) -> None:
     s = Session(runtime, level="ask_human")
     s.rt.policy.policy.gate.commands.external[0].reversible = True  # git push, for this test
+    s.edit("config/http.py")
     assert s.pre("Bash", command="git push").decision == "block"
 
 
@@ -151,6 +156,7 @@ def test_a_verified_push_is_allowed(runtime: Runtime) -> None:
 
 def test_a_repeat_push_with_no_new_evidence_is_let_through(runtime: Runtime) -> None:
     s = Session(runtime)
+    s.edit("config/http.py")
     assert s.pre("Bash", command="git push").decision == "block"
     assert s.pre("Bash", command="git push").decision == "allow"
     hits = [json.loads(v["guardrail_hits_json"]) for v in s.rt.store.verdicts_for_run("s1")]
@@ -167,6 +173,7 @@ def test_action_blocks_do_not_use_up_the_stop_gate(runtime: Runtime) -> None:
 
 def test_spent_budget_stops_pre_action_checks(runtime: Runtime) -> None:
     s = Session(runtime, cost_cap_usd=0.0)
+    s.edit("config/http.py")
     v = s.pre("Bash", command="git push")
     assert v.decision == "allow"
     [row] = [r for r in s.rt.store.verdicts_for_run("s1") if r["decision"] == "allow"][-1:]
@@ -177,6 +184,7 @@ def test_spent_budget_stops_pre_action_checks(runtime: Runtime) -> None:
 
 def test_a_harness_prefilled_class_wins(runtime: Runtime) -> None:
     s = Session(runtime)
+    s.edit("config/http.py")
     v = s.send(
         {
             "checkpoint": "pre_action",
@@ -257,6 +265,7 @@ def test_lowering_the_level_does_not_apply_mid_run(runtime: Runtime) -> None:
     `cd .adr; echo ... > adr.yaml` or `python -m adr.cli level observe`. Whatever
     writes the config, a lower level must not reach the running session."""
     s = Session(runtime)
+    s.edit("config/http.py")
     stop = {"checkpoint": "pre_completion", "agent_message": "Done."}
     assert s.send(stop).decision == "block"
     s.rt.configure(user_levels={"claude_code": "observe"})  # the daemon's reload

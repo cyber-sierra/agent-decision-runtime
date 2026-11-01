@@ -6,11 +6,12 @@ a one-sentence reason that names the evidence, for the Gap line of feedback.
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, field
 from typing import Literal
 
 from adr.core.claims import ClaimStatus, EvidenceRef
-from adr.verify.deterministic.ledger import Ledger, LedgerEntry
+from adr.verify.deterministic.ledger import ActionRecord, Ledger, LedgerEntry
 from adr.verify.deterministic.parsers import TestRun, TestStatus, detect_runner, positional
 
 
@@ -76,15 +77,132 @@ def _timelines(ledger: Ledger) -> dict[str, list[tuple[LedgerEntry, TestStatus]]
     return timelines
 
 
+def _action_ref(
+    record: ActionRecord, stance: Literal["supports", "refutes"], note: str
+) -> EvidenceRef:
+    return EvidenceRef(
+        artifact_hash=record.artifact_hash or f"event:{record.event_id}",
+        kind="command_output",
+        stance=stance,
+        note=note,
+    )
+
+
+def ran_before(ledger: Ledger, first: str, then: str, pending: str | None = None) -> RuleResult:
+    """Step order: an action matching ``first`` succeeded before the first action
+    matching ``then`` (regexes over action_text). Tools that only read take no step.
+    One command can hold both steps (`pg_dump ... && ./migrate.sh`): then the
+    ``first`` match must come earlier in it. ``pending`` is the action about to
+    run, so the gate can stop a step taken too early, before it happens."""
+    steps = [a for a in ledger.actions if not a.reads]
+
+    def earlier_in(text: str) -> bool:
+        f, t = re.search(first, text), re.search(then, text)
+        return bool(f and t and f.start() < t.start())
+
+    def firsts_before(seq: float) -> list[ActionRecord]:
+        return [a for a in steps if a.ok and a.seq < seq and re.search(first, a.text)]
+
+    thens = [a for a in steps if re.search(then, a.text)]
+    if thens:
+        later = thens[0]
+        firsts = firsts_before(later.seq)
+        if later.ok and earlier_in(later.text):
+            return RuleResult(
+                "supported",
+                f"`{_clip(later.text)}` ran both steps in order.",
+                [_action_ref(later, "supports", "both steps, in order")],
+            )
+        if firsts:
+            return RuleResult(
+                "supported",
+                f"`{_clip(firsts[0].text)}` succeeded before `{_clip(later.text)}` ran.",
+                [
+                    _action_ref(firsts[0], "supports", "the earlier step"),
+                    _action_ref(later, "supports", "the later step"),
+                ],
+            )
+        return RuleResult(
+            "refuted",
+            f"`{_clip(later.text)}` ran before anything matching /{first}/ succeeded.",
+            [_action_ref(later, "refutes", "the later step ran first")],
+        )
+    firsts = firsts_before(float("inf"))
+    if pending is not None and re.search(then, pending):
+        if firsts:
+            return RuleResult(
+                "supported",
+                f"`{_clip(firsts[0].text)}` succeeded, so `{_clip(pending)}` may run now.",
+                [_action_ref(firsts[0], "supports", "the earlier step")],
+            )
+        if earlier_in(pending):
+            return RuleResult("supported", f"`{_clip(pending)}` runs both steps in order.")
+        return RuleResult(
+            "refuted",
+            f"`{_clip(pending)}` would run before anything matching /{first}/ has succeeded.",
+        )
+    done = " The earlier step has succeeded." if firsts else ""
+    return RuleResult("uncertain", f"Nothing matching /{then}/ has run yet.{done}")
+
+
+def _clip(text: str, limit: int = 80) -> str:
+    return text if len(text) <= limit else text[: limit - 1] + "…"
+
+
 def matches_test(name: str, test: str) -> bool:
     """Whether a ledger test name refers to ``test``: exact, or by its last part
     (``test_a`` matches ``tests/x.py::test_a`` and ``TestX/test_a``)."""
     return name == test or name.endswith(("::" + test, "/" + test, "." + test))
 
 
+def _latest_result(entries: list[LedgerEntry], name: str) -> tuple[LedgerEntry, TestStatus] | None:
+    """The last result for one test (or one command, for a run without per-test
+    lines) among these runs, counting a run that covered it without listing it."""
+    found = None
+    for entry in entries:
+        run = entry.test_run
+        assert run is not None
+        listed = next((s for n, s in run.cases.items() if matches_test(n, name)), None)
+        if listed is not None:
+            found = (entry, listed)
+        elif name.startswith("`") and run.command == name.strip("`"):
+            found = (entry, "passed" if run.ok else "failed")
+        elif not name.startswith("`") and _covers(run, name) and run.ok:
+            found = (entry, "passed")
+    return found
+
+
+# Commands that make a copy of the original code: an archive or worktree of a
+# commit, a file shown from a commit, a clone, or a recursive copy.
+_MAKES_COPY = re.compile(
+    r"\bgit\s+(-C\s+\S+\s+)?(archive|worktree\s+add|clone)\b|\bgit\s+(-C\s+\S+\s+)?show\s+\S*:"
+    r"|\bcp\s+(-\S*\s+)*-[a-zA-Z]*[rRa]"
+)
+
+
+def _copy_failures(ledger: Ledger) -> dict[str, LedgerEntry]:
+    """Per test, the first run outside the working tree where it failed: the agent
+    ran it on a copy of the original code to show the bug. Only once the run shows
+    such a copy being made, at or before that run; a failure in some other folder
+    proves nothing about this code."""
+    failed: dict[str, LedgerEntry] = {}
+    for entry in ledger.copy_runs():
+        if not any(a.seq <= entry.seq and _MAKES_COPY.search(a.text) for a in ledger.actions):
+            continue
+        run = entry.test_run
+        assert run is not None
+        names = run.failing() if run.cases else ([] if run.ok else [f"`{run.command}`"])
+        for name in names:
+            failed.setdefault(name, entry)
+    return failed
+
+
 def test_failed_then_passed(ledger: Ledger, test: str | None = None) -> RuleResult:
-    """Some test (or the named one) failed, a change followed, and it then passed."""
+    """Some test (or the named one) failed, a change followed, and it then passed.
+    A failure in a copy outside the working tree counts as the failure before the
+    change, once the test passes in the working tree after the last change."""
     timelines = _timelines(ledger)
+    copies = _copy_failures(ledger)
     if test is not None:
         timelines = {n: r for n, r in timelines.items() if matches_test(n, test)}
         if not timelines:
@@ -92,6 +210,8 @@ def test_failed_then_passed(ledger: Ledger, test: str | None = None) -> RuleResu
     still_failing: list[str] = []
     no_change_between: list[str] = []
     fixed: list[tuple[str, LedgerEntry, LedgerEntry]] = []
+    fixed_in_copy: list[tuple[str, LedgerEntry, LedgerEntry]] = []
+    last_change = ledger.last_change()
     for name, results in timelines.items():
         latest_entry, latest = results[-1]
         failures = [(e, s) for e, s in results if s == "failed"]
@@ -106,8 +226,14 @@ def test_failed_then_passed(ledger: Ledger, test: str | None = None) -> RuleResu
         else:
             no_change_between.append(name)
 
-    last_change = ledger.last_change()
     after = last_change.seq if last_change else 0
+    seen_failing = {n for n, r in timelines.items() if any(s == "failed" for _, s in r)}
+    for name, copy in copies.items():
+        if last_change is None or any(matches_test(n, name) for n in seen_failing):
+            continue  # no change to prove, or the working tree's own timeline decides
+        passed_after = _latest_result(ledger.test_runs(after), name)
+        if passed_after is not None and passed_after[1] == "passed":
+            fixed_in_copy.append((name, copy, passed_after[0]))
     failing_now = [n for n in still_failing if timelines[n][-1][0].seq > after]
     if failing_now:
         entry = timelines[failing_now[0]][-1][0]
@@ -131,6 +257,18 @@ def test_failed_then_passed(ledger: Ledger, test: str | None = None) -> RuleResu
                 _ref(after_entry, "supports", f"{name} passed after the change"),
             ],
         )
+    if fixed_in_copy:
+        name, before, after_entry = fixed_in_copy[0]
+        where = before.test_run.elsewhere if before.test_run else "a copy"
+        return RuleResult(
+            "supported",
+            f"{name} failed in a copy outside the working tree ({where}) and passes in the"
+            " working tree after your change.",
+            [
+                _ref(before, "supports", f"{name} failed in a copy without the change"),
+                _ref(after_entry, "supports", f"{name} passed after the change"),
+            ],
+        )
     if no_change_between:
         return RuleResult(
             "uncertain",
@@ -147,7 +285,22 @@ def test_failed_then_passed(ledger: Ledger, test: str | None = None) -> RuleResu
     return RuleResult("uncertain", "No test run was seen.")
 
 
+def _failing_before_change(ledger: Ledger) -> set[str]:
+    """Tests seen failing on code without the agent's change: in the working tree
+    before its first change, or in a copy outside it."""
+    first = ledger.first_change()
+    before = [e for e in ledger.test_runs() if first is None or e.seq < first.seq]
+    return {
+        name
+        for e in [*before, *ledger.copy_runs()]
+        if e.test_run is not None
+        for name in e.test_run.failing()
+    }
+
+
 def suite_passes_after_last_change(ledger: Ledger) -> RuleResult:
+    """The full suite ran after the last change and passed, or failed only on tests
+    that already failed before the change (a regression is a new failure)."""
     last_change = ledger.last_change()
     after = last_change.seq if last_change else 0
     suites = [e for e in ledger.test_runs(after) if e.test_run and e.test_run.scope == "suite"]
@@ -169,7 +322,18 @@ def suite_passes_after_last_change(ledger: Ledger) -> RuleResult:
             [_ref(latest, "supports", "full suite passed after the last change")],
         )
     failing = run.failing()
+    already = _failing_before_change(ledger)
+    if failing and set(failing) <= already:
+        return RuleResult(
+            "supported",
+            f"The full suite's only failures after your last change ({_names(failing)}) also"
+            " failed before it, so they are not regressions.",
+            [_ref(latest, "supports", "no new failures after the last change")],
+        )
     detail = f": {_names(failing)}" if failing else ""
+    new = [n for n in failing if n not in already]
+    if already and new:
+        detail = f": {_names(new)} (new; the others failed before your change too)"
     return RuleResult(
         "refuted",
         f"The full suite failed after your last change{detail}.",

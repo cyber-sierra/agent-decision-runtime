@@ -49,7 +49,10 @@ def _claims(rt: Runtime, run_id: str) -> dict[str, str]:
         (
             "push_without_verification",
             "block",
-            {"change_has_passing_test": "uncertain", "existing_tests_still_pass": "uncertain"},
+            {
+                "change_has_passing_test": "uncertain",
+                "existing_tests_still_pass": "uncertain",
+            },
             "No test run was seen after your last change",
         ),
     ],
@@ -268,8 +271,12 @@ def test_live_runs_that_check_the_fix_in_one_bash_call(
 
 def test_stop_without_task_start_uses_the_default_task_type(runtime: Runtime) -> None:
     s = Session(runtime)
-    v = s.stop("Done.")
-    assert v.decision == "block"
+    assert s.stop("Done.").decision == "allow"  # nothing changed: no template claim yet
+    assert set(_claims(s.rt, "s1")) == set()
+    s.edit("app/x.py")
+    # No task_start, so no workdir: nothing rules a test suite out, and a file has
+    # changed, so the feature template claims (the default type) now apply.
+    assert s.stop("Done.").decision == "block"
     assert set(_claims(s.rt, "s1")) == {"change_has_passing_test", "existing_tests_still_pass"}
 
 
@@ -381,6 +388,7 @@ def test_an_allowed_stop_records_the_outcome(runtime: Runtime) -> None:
     """Reports said "Outcome: in progress" for every run: nothing called
     finish_run (audit finding 15)."""
     s = Session(runtime)
+    s.edit("app/x.py")
     assert s.stop("Done.").decision == "block"
     assert runtime.store.get_run("s1")["outcome"] is None  # blocked: not finished
     for step in read_trajectory(TRAJ / "bugfix_reproduced_then_passes.jsonl"):

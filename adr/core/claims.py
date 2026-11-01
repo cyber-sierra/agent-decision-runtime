@@ -54,3 +54,10 @@ class Claim(BaseModel):
     confidence: float | None = None
     resolved_by: VerifierInfo | None = None
     template_key: str
+    # For a claim that guards against a way the task can go wrong rather than stating
+    # a requirement: a short label, such as "boundary". It repeats across tasks where
+    # the claim's text doesn't, so the learning loop can see a failure mode recur.
+    failure_mode: str | None = None
+    # For a request that is a process: the step the claim belongs to, 1 first. A
+    # risky action in step n is held only to the claims of steps before n.
+    step: int | None = None

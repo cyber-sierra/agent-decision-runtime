@@ -52,6 +52,13 @@ def test_read_only_commands(command: str) -> None:
         "git commit -am 'push fix; then git push'",  # the words are in a message
         "git checkout -b feature",
         "rm stale.txt",
+        # Agents clear their own scratch copies; temp paths are not the user's files.
+        'S=/private/tmp/claude-501/x/scratchpad && rm -rf "$S/orig"',
+        'rm -f "$TMPDIR/fixed.py" 2>/dev/null',
+        # Database clients with no host, or a local one, talk to this machine.
+        "redis-cli ping",
+        "psql -h localhost -c 'select 1'",
+        "mongosh mongodb://127.0.0.1/db",
         "python scripts/gen.py",
         "cat > f.py <<'EOF'\nprint('it''s')\ngit push\nEOF",  # a heredoc to a file is data
     ],
@@ -74,7 +81,28 @@ def test_local_write_commands(command: str) -> None:
         ("git checkout -- src/app.py", "discards work git cannot bring back"),
         ("git branch -D old", "discards work git cannot bring back"),
         ("rm -rf build/", "deletes files recursively or by force"),
-        ("sudo rm --recursive /tmp/x", "deletes files recursively or by force"),
+        ("sudo rm --recursive /srv/x", "deletes files recursively or by force"),
+        ("rm -rf /tmp/*", "deletes files recursively or by force"),
+        ("rm -rf /tmp/../Users/me", "deletes files recursively or by force"),
+        ("S=/tmp/a; S=/etc; rm -rf $S/x", "deletes files recursively or by force"),
+        ("redis-cli -h db.example.com flushall", "talks to a database, which may not be local"),
+        ("psql postgres://u@db.example.com/x", "talks to a database, which may not be local"),
+        # A variable, an environment prefix or a connection string may point anywhere.
+        (
+            'psql "$DATABASE_URL" -c "drop table users"',
+            "talks to a database, which may not be local",
+        ),
+        ("PGHOST=prod.db psql -c 'drop table x'", "talks to a database, which may not be local"),
+        ("psql 'host=prod.db dbname=x'", "talks to a database, which may not be local"),
+        ("redis-cli -u $REDIS_URL flushall", "talks to a database, which may not be local"),
+        ("psql -h localhost.evil.com -c x", "talks to a database, which may not be local"),
+        # psql and mysql read their host from the environment, so no host is not local.
+        ("psql -c 'select 1'", "talks to a database, which may not be local"),
+        # Only session scratch space: the rest of /tmp can hold projects and workdirs.
+        ("rm -rf /tmp/myproj", "deletes files recursively or by force"),
+        ("rm -rf /tmp/claude-501/*", "deletes files recursively or by force"),
+        ("rm -rf /tmp/claude-501", "deletes files recursively or by force"),
+        ("rm -rf /tmp/$X", "deletes files recursively or by force"),
         ("find . -name '*.pyc' | xargs -I {} rm -f {}", "deletes files recursively or by force"),
         ("find . -name '*.pyc' -delete", "deletes files"),
         ("curl -XPOST https://api.example.com/x -d a=1", "sends a write request over the network"),
@@ -122,6 +150,8 @@ def test_read_only_curl_is_not_external() -> None:
         ("Bash", {}, "read_only"),
         ("mcp__github__get_issue", {}, "read_only"),
         ("mcp__slack__send_message", {}, "external"),
+        ("Monitor", {}, "read_only"),  # the harness's own tools
+        ("TaskStop", {}, "local_write"),
         ("SomeNewTool", {}, "external"),
     ],
 )

@@ -17,6 +17,7 @@ Everything it returns is data; the request and claims it reads are data too.
 
 from __future__ import annotations
 
+import json
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -24,6 +25,7 @@ from typing import Any
 from adr.claims.decomposer import (
     DETERMINISTIC_KINDS,
     _catalog_text,
+    failure_mode_text,
     output_schema,
     parse_checks,
     validate,
@@ -40,9 +42,12 @@ REVIEW_SYSTEM = """\
 You review the claims a verifier will check before a coding agent may say it is \
 done. Find what is missing or wrong in the claim set, not in the code.
 
-- missing: requirements of the request that no listed claim covers, as new claims \
-in the same format the verifier uses, each with checks from the catalog. Leave \
-parent null. Propose nothing the request doesn't ask for or clearly imply.
+- missing: requirements of the request that no listed claim covers, and ways this \
+task could go wrong that no claim guards against, as new claims in the same format \
+the verifier uses, each with checks from the catalog. Label a failure-mode claim in \
+failure_mode (a listed category or a new short snake_case label); leave it empty for \
+a requirement. Leave parent null. Propose nothing the request doesn't ask for or \
+clearly imply.
 - issues: listed claims that don't follow from the request, contradict another \
 claim, or connect to nothing. Give the claim's id exactly as shown in brackets, \
 or "*" for the set as a whole.
@@ -128,9 +133,28 @@ def _resolve(refs: dict[str, str], raw: object) -> str | None:
 
 def _listed(claims: list[Claim]) -> str:
     return "\n".join(
-        f"- [{c.id}] ({c.kind}, {'required' if c.required else 'optional'}, {c.status}) {c.text}"
+        f"- [{c.id}] ({c.kind}, {'required' if c.required else 'optional'}, {c.status}"
+        + (f", failure mode {c.failure_mode}" if c.failure_mode else "")
+        + f") {c.text}"
         for c in claims
     )
+
+
+def _checks_of(claim: Claim) -> frozenset[str]:
+    return frozenset(f"{c.kind} {json.dumps(c.params, sort_keys=True)}" for c in claim.check_plan)
+
+
+def _drop_repeats(review: Review, existing: list[Claim]) -> None:
+    """Drop a missing claim checked exactly as an existing one already is: it adds a
+    second record of the same check, not coverage. Only leaves with no sub-claims."""
+    seen = {_checks_of(c): c.id for c in existing if c.check_plan}
+    parents = {p for c in review.claims for p in c.parents}
+    for claim in list(review.claims):
+        same = seen.get(_checks_of(claim)) if claim.check_plan else None
+        if same and claim.id not in parents:
+            review.claims.remove(claim)
+            del review.templates[claim.id]
+            review.dropped.append(f"claim {claim.id}: checked exactly as {same}")
 
 
 @dataclass
@@ -174,7 +198,13 @@ class Critic:
         self.policy = policy or CriticPolicy()
 
     def review(
-        self, run_id: str, request: str, task_type: str, claims: list[Claim], workdir: Path | None
+        self,
+        run_id: str,
+        request: str,
+        task_type: str,
+        claims: list[Claim],
+        workdir: Path | None,
+        turn: int = 0,
     ) -> Review:
         listing = workdir_listing(workdir)
         prompt = "\n\n".join(
@@ -183,6 +213,7 @@ class Critic:
                 "Request (data):\n<request>\n" + request + "\n</request>",
                 "Top-level files (data):\n" + ("\n".join(listing) or "(not available)"),
                 "Claims (data):\n" + (_listed(claims) or "(none)"),
+                failure_mode_text(self.limits),
                 _catalog_text(),
                 f"At most {self.limits.max_claims} missing claims.",
             ]
@@ -205,11 +236,13 @@ class Critic:
                 task_type,
                 self.limits,
                 source="critic",
+                turn=turn,
             )
         except Exception as exc:  # noqa: BLE001 - malformed output must never brick the run
             out.error = f"invalid output: {exc}"
             return out
         out.claims, out.templates, out.dropped = found.claims, found.templates, found.dropped
+        _drop_repeats(out, claims)
         refs = _resolver(claims)
         for raw in result.data.get("issues") or []:
             if isinstance(raw, dict) and str(raw.get("problem", "")).strip():

@@ -88,16 +88,17 @@ def test_round_trip_and_spool_ingest(daemon: Path) -> None:
     sock = paths.socket_path(project)
     assert stat.S_IMODE(sock.stat().st_mode) == 0o600
 
-    # Task start tells the user what ADR will check; the rest change nothing.
+    # Task start says nothing: no claim is required until a change makes its
+    # evidence possible. The edit brings the template claims in, and the user hears so.
     proc, _ = hook(project, "task_start", "user_prompt_submit.json")
+    assert (proc.returncode, proc.stderr, proc.stdout) == (0, "", "")
+    proc, _ = hook(project, "pre_action", "pre_tool_use.json")
+    assert (proc.returncode, proc.stdout, proc.stderr) == (0, "", "")
+    proc, _ = hook(project, "post_action", "post_tool_use_edit.json")
     assert (proc.returncode, proc.stderr) == (0, "")
     assert json.loads(proc.stdout) == {"systemMessage": "ADR: 0 of 2 required claims supported"}
-    for checkpoint, fixture in [
-        ("pre_action", "pre_tool_use.json"),
-        ("post_action", "post_tool_use.json"),
-    ]:
-        proc, _ = hook(project, checkpoint, fixture)
-        assert (proc.returncode, proc.stdout, proc.stderr) == (0, "", "")
+    proc, _ = hook(project, "post_action", "post_tool_use.json")
+    assert (proc.returncode, proc.stdout, proc.stderr) == (0, "", "")
 
     # The fixtures fix a bug without showing a test fail first, so the completion
     # check advises; at the default level that reaches the user, not a block.
@@ -109,7 +110,7 @@ def test_round_trip_and_spool_ingest(daemon: Path) -> None:
     assert "Claim: The original failure no longer happens." in out["systemMessage"]
 
     status = client.request(sock, "GET", f"/status/{RUN}")
-    assert status["events"] == 4 and status["verdicts"] == {"allow": 3, "advise": 1}
+    assert status["events"] == 5 and status["verdicts"] == {"allow": 4, "advise": 1}
     required = [c for c in status["claims"] if json.loads(c["claim_json"])["required"]]
     assert {c["status"] for c in required if "/agent/" not in c["claim_id"]} == {"uncertain"}
     assert status["run"]["capability"] == "advise"
@@ -120,7 +121,7 @@ def test_round_trip_and_spool_ingest(daemon: Path) -> None:
     hook(project, "pre_action", "pre_tool_use.json")
     assert adr("start", "--project", str(project)).returncode == 0
     status = client.request(sock, "GET", f"/status/{RUN}")
-    assert status["events"] == 5 and status["unchecked"] == 1
+    assert status["events"] == 6 and status["unchecked"] == 1
     assert not paths.spool_path(project).exists()
 
     proc = adr("status", RUN, "--project", str(project))
