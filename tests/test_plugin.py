@@ -194,6 +194,7 @@ def test_level_change_reaches_a_running_session(project: Path, adr_bin: Path) ->
             return json.loads(out) if out else {}
 
         hook("task_start", "user_prompt_submit.json")
+        hook("post_action", "post_tool_use_edit.json")  # a change: the claims now apply
         advised = hook("pre_completion", "stop.json")
         assert list(advised) == ["systemMessage"]  # to the user; the stop goes ahead
 

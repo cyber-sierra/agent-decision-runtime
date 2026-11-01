@@ -14,6 +14,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 from adr.core.claims import ClaimKind
 from adr.core.events import SideEffectClass
 from adr.core.verdict import CheckSpec
+from adr.verify.applicability import Condition
 from adr.verify.catalog import validate_spec
 
 
@@ -39,6 +40,9 @@ class ClaimTemplate(_Model):
     # Words in the agent's final message that mean it is asserting this claim.
     agent_keywords: list[str] = Field(default_factory=list)
     do: str  # the one check the agent is asked to run when the claim has a gap
+    # The claim exists only while every condition holds, because its evidence can't
+    # exist otherwise (adr/verify/applicability.py). Empty: always.
+    applies_when: list[Condition] = Field(default_factory=list)
 
     @field_validator("checks")
     @classmethod

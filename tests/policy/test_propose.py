@@ -38,7 +38,7 @@ def test_a_valid_edit_becomes_a_versioned_candidate(tmp_path: Path) -> None:
 
     candidate = Policy.model_validate(yaml.safe_load(proposal.text))
     parent = load_policy().policy
-    assert (candidate.version, candidate.parent) == (f"11-c{proposal.fingerprint[:8]}", "11")
+    assert (candidate.version, candidate.parent) == (f"12-c{proposal.fingerprint[:8]}", "12")
     assert proposal.fingerprint == proposer.fingerprint(candidate) != proposer.fingerprint(parent)
     # Comments and layout survive: the diff is the edit plus the version lines.
     changed = [
@@ -133,6 +133,22 @@ def test_the_risk_gate_cannot_be_switched_off_without_removing_a_rule(
     # Adding a guard is still allowed.
     stricter = PUSH + "      - match: 'git send-email\\b'\n        why: sends email\n"
     proposer.validate(proposer.apply_edits(PARENT, [{"old": PUSH, "new": stricter}]), parent, set())
+
+
+def test_a_template_may_not_gain_applies_when_conditions() -> None:
+    parent = load_policy().policy
+    gated = (
+        "    - template: change_has_passing_test\n      applies_when: [test_suite, files_changed]\n"
+    )
+    bare = "    - template: change_has_passing_test\n      applies_when: [files_changed]\n"
+    more = gated.replace("[test_suite, files_changed]", "[git_history, test_suite, files_changed]")
+    # Fewer conditions mean the claim applies more often: fine. More turn it off.
+    proposer.validate(proposer.apply_edits(PARENT, [{"old": gated, "new": bare}]), parent, set())
+    message = re.escape("may not gain conditions: ['feature.change_has_passing_test']")
+    with pytest.raises(ValueError, match=message):
+        proposer.validate(
+            proposer.apply_edits(PARENT, [{"old": gated, "new": more}]), parent, set()
+        )
 
 
 def test_router_thresholds_may_not_be_lowered_or_removed() -> None:

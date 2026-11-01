@@ -211,6 +211,15 @@ def test_the_daemon_keeps_a_bounded_number_of_runs(
 
 
 def test_an_observed_stop_that_would_block_says_so(runtime: Runtime) -> None:
+    runtime.handle(  # a change nothing has tested: the template claims now apply
+        _event(
+            run_id="o1",
+            capability="observe",
+            checkpoint="post_action",
+            action={"tool": "Edit", "args": {"file_path": "a.py"}, "target_paths": ["a.py"]},
+            result={"exit_code": 0, "files_changed": ["a.py"]},
+        )
+    )
     runtime.handle(_event(run_id="o1", capability="observe"))
     run = runtime.store.get_run("o1")
     assert run is not None and run["outcome"] == "stopped (allow; would have been block)"

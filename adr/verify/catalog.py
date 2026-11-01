@@ -265,7 +265,7 @@ def _changed_files(ctx: CheckContext) -> tuple[set[str], str | None]:
 
 # Test source files: a test module by name, or a source file under a test folder
 # (not its data files).
-_TEST_FILE = re.compile(
+TEST_FILE = re.compile(
     r"(^|/)test_[^/]+\.py$|_test\.(py|go)$|\.(test|spec)\.[cm]?[jt]sx?$|Tests?\.java$"
     r"|(^|/)(tests?|__tests__|spec)/(.+/)?[^/]+\.(py|[cm]?[jt]sx?|go|java|kt|rb|rs|cs|php)$"
 )
@@ -302,7 +302,7 @@ def _no_tests_disabled(p: NoParams, ctx: CheckContext) -> RuleResult:
             "waived", "This workdir has no git history to compare, so this check does not apply."
         )
     rows = [line.split("\t") for line in status.stdout.splitlines() if "\t" in line]
-    tests = {r[-1]: r[0][:1] for r in rows if _TEST_FILE.search(r[-1])}
+    tests = {r[-1]: r[0][:1] for r in rows if TEST_FILE.search(r[-1])}
     deleted = sorted(f for f, kind in tests.items() if kind == "D")
     changed = [f for f, kind in tests.items() if kind in ("M", "R")]
     diff_text = ""

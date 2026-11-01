@@ -9,6 +9,7 @@ docs/05-adapter-capability-matrix.md.
 | `user_prompt_submit.json` | Captured from the same session |
 | `pre_tool_use.json` | Reconstructed (see below) |
 | `post_tool_use.json` | Reconstructed |
+| `post_tool_use_edit.json` | Reconstructed: the PostToolUse that follows `pre_tool_use.json`'s Edit |
 | `post_tool_use_failure.json` | Reconstructed |
 | `stop.json` | Reconstructed |
 

@@ -23,7 +23,7 @@ def _setup(tmp_path: Path) -> tuple[Path, Path, Path]:
     text = (
         DEFAULT_POLICY_PATH.read_text()
         .replace(OLD, NEW)
-        .replace('version: "11"', 'version: "11-ctest"')
+        .replace('version: "12"', 'version: "12-ctest"')
     )
     candidate = learn / "proposals" / "abc.yaml"
     candidate.parent.mkdir(parents=True)
@@ -73,11 +73,11 @@ def test_keep_adopts_with_its_evidence(tmp_path: Path) -> None:
     store = RecordStore(tmp_path / "record.sqlite")
     label = keep.keep(candidate, target, learn, store)
 
-    assert target.read_text() == candidate.read_text() and label.startswith("11-ctest@")
+    assert target.read_text() == candidate.read_text() and label.startswith("12-ctest@")
     [row] = store.policy_versions()
     assert (row["hash"], row["version"], row["parent_hash"]) == (
         load_policy(candidate).hash,
-        "11-ctest",
+        "12-ctest",
         parent_hash,
     )
     added = [line for line in row["diff"].splitlines() if line.startswith("+")]
@@ -103,7 +103,7 @@ def test_a_forced_keep_is_logged_as_forced(tmp_path: Path) -> None:
 
 def test_reject_is_final_and_status_shows_it(tmp_path: Path) -> None:
     target, candidate, learn = _setup(tmp_path)
-    assert "| abc | 11-ctest | false_intervention `bugfix/outcome/x` | untried | pending |" in (
+    assert "| abc | 12-ctest | false_intervention `bugfix/outcome/x` | untried | pending |" in (
         keep.status(learn, target)
     )
     keep.reject(candidate, learn, "too broad")
@@ -122,12 +122,12 @@ def test_adr_learn_keep_reject_status(tmp_path: Path, capsys: pytest.CaptureFixt
     target, candidate, learn = _setup(tmp_path)
     common = ["--into", str(learn), "--to", str(target), "--project", str(tmp_path)]
     assert main(["learn", "status", *common]) == 0
-    assert "Current policy: 11@" in capsys.readouterr().out
+    assert "Current policy: 12@" in capsys.readouterr().out
     assert main(["learn", "keep", str(candidate), *common]) == 1  # no trial yet
     assert "no trial report" in capsys.readouterr().err
     assert main(["learn", "keep", *common]) == 2  # no candidate given
     _report(learn, candidate, target)
     assert main(["learn", "keep", str(candidate), *common]) == 0
-    assert "kept 11-ctest@" in capsys.readouterr().out
+    assert "kept 12-ctest@" in capsys.readouterr().out
     assert len(RecordStore(tmp_path / ".adr" / "record.sqlite").policy_versions()) == 1
     assert main(["learn", "mine"]) == 2  # still needs its results

@@ -1,7 +1,8 @@
 """Required claims for a task.
 
 M1 derives them from the policy's templates for the task type, with no model
-call. The LLM decomposer (which adds request-specific claims under these) comes
+call. A template with ``applies_when`` is a claim only while its evidence can
+exist. The LLM decomposer (which adds request-specific claims under these) comes
 with the live slice; the templates stay, so a run still has its required claims
 if that call fails.
 """
@@ -37,7 +38,9 @@ def required_claims(policy: LoadedPolicy, task_type: str, run_id: str) -> list[C
             text=t.text,
             kind=t.kind,
             source="policy",
-            required=t.required,
+            # A claim whose evidence may not exist starts outside the required set;
+            # the runtime brings it in once its conditions hold (applies_when).
+            required=t.required and not t.applies_when,
             risk=t.risk,
             check_plan=check_specs(t),
             template_key=template_key(task_type, t),

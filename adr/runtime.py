@@ -46,6 +46,7 @@ from adr.policy.store import LoadedPolicy, load_policy
 from adr.record.artifacts import ArtifactStore
 from adr.record.store import RecordStore
 from adr.verify import router
+from adr.verify.applicability import Applicability, describe
 from adr.verify.catalog import CheckContext, model_only
 from adr.verify.decision_models import Decision, DecisionModel
 from adr.verify.deterministic.ledger import Ledger, action_text
@@ -297,6 +298,10 @@ class _RunContext:
     # agent's path; applied in order at the first event after each finishes.
     pending: list[concurrent.futures.Future[_Prepared]] = field(default_factory=list)
     base_commit: str | None = None  # the workdir's commit at task start
+    # Template claims with applies_when: whether each applies now (see
+    # _sync_applicability), and what has been seen so far.
+    applies: dict[str, bool] = field(default_factory=dict)
+    applicability: Applicability = field(default_factory=Applicability)
     # R8: how far the harness's transcript has been read, and turns recorded so far.
     transcript_offset: int = 0
     turns: int = 0
@@ -760,6 +765,34 @@ class Runtime:
         )
         return bool(result.objections)
 
+    def _sync_applicability(self, run: RunState, ctx: _RunContext, deep: bool = False) -> None:
+        """Keep template claims whose evidence can't exist out of the required set,
+        and bring them in once it can (policy ``applies_when``). Each change is
+        recorded as a check, so a report says why a claim was or wasn't required.
+        ``deep`` also reads the working tree with git: only the stop can afford it."""
+        for claim in list(ctx.graph):
+            template = ctx.templates.get(claim.id)
+            if template is None or not template.applies_when or not template.required:
+                continue
+            unmet = ctx.applicability.unmet(
+                list(template.applies_when), ctx.ledger, ctx.workdir, ctx.base_commit, deep
+            )
+            applies = not unmet
+            if ctx.applies.get(claim.id) == applies:
+                continue
+            ctx.applies[claim.id] = applies
+            for changed in ctx.graph.set_required(claim.id, applies):
+                self.store.record_claim(changed)
+            self.store.record_check(
+                run_id=run.run_id,
+                claim_id=claim.id,
+                tier="applicability",
+                method="rules",
+                result="applies: its evidence can exist (" + ", ".join(template.applies_when) + ")"
+                if applies
+                else "not applicable yet: " + "; ".join(describe(c) for c in unmet),
+            )
+
     def _settle_all(
         self,
         event: DecisionEvent,
@@ -804,8 +837,8 @@ class Runtime:
         )
         settlements = {}
         for claim in ctx.graph.leaves():
-            if not claim.check_plan:
-                continue
+            if not claim.check_plan or ctx.applies.get(claim.id) is False:
+                continue  # no evidence can exist yet: nothing to settle
             started = time.perf_counter()
             upgraded = ledger_only and claim.id in also_adr
             s = router.settle(
@@ -889,15 +922,20 @@ class Runtime:
             # nothing; the run's claims wait for a real request.
             if event.task is not None:
                 self._ensure_claims(event, ctx)
+                self._sync_applicability(run, ctx)
         elif event.checkpoint == "pre_action":
             return self._pre_action_check(event, run, ctx, level)
         elif event.checkpoint == "post_action":
             # Evidence is always recorded; re-settling claims is a check, which
             # stops once the budget is spent.
-            if ctx.ledger.add(event, raw_output) and risk.budget_allows("post_action", run):
+            added = ctx.ledger.add(event, raw_output)
+            if added:
+                self._sync_applicability(run, ctx)  # an edit or a test run can bring claims in
+            if added and risk.budget_allows("post_action", run):
                 self._settle_all(event, ctx, ledger_only=True)
         elif event.checkpoint == "pre_completion":
             self._ensure_claims(event, ctx)
+            self._sync_applicability(run, ctx, deep=True)
             return self._completion_check(event, run, ctx, level)
         return Verdict(decision="allow", record_id=new_id()), []
 
@@ -964,6 +1002,7 @@ class Runtime:
             return allow, ["budget_exhausted"] if assessment.reason == "budget_exhausted" else []
 
         self._ensure_claims(event, ctx)
+        self._sync_applicability(run, ctx)
         everything = [c for c in ctx.graph.required() if c.id in ctx.templates]
         held = _before_step(everything, action_text(event.action) if event.action else "")
         # ADR's own checks of the held claims (a file read, a git diff) are cheap, and

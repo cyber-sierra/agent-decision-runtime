@@ -64,6 +64,8 @@ def test_each_turn_is_recorded_once_with_what_it_asserted(runtime: Runtime, tmp_
     t = tmp_path / "t.jsonl"
     s = Session(runtime, FakeModel({"claims": []}), tmp_path)
     s.start()
+    # A test file and a change: the template claims' evidence is now possible.
+    s.edit("tests/test_up.py", "def test_finishes():\n    pass\n")
     _say(t, "Found it: the handler never awaits the final part.", "1")
     _say(t, "Fixed, uploads now complete.", "2")  # said before any test ran
     _hook(
@@ -89,7 +91,7 @@ def test_each_turn_is_recorded_once_with_what_it_asserted(runtime: Runtime, tmp_
     assert json.loads(rows[0]["asserted_json"]) == []
     [asserted] = json.loads(rows[1]["asserted_json"])
     assert asserted["claim"] == "s/original_failure_reproduced_then_passes"
-    assert asserted["status"] == "open" and asserted["hedged"] is False
+    assert asserted["status"] == "uncertain" and asserted["hedged"] is False
     report = render_report(s.rt.store, "s")
     assert "## Turns (2)" in report and "Claims asserted before they were shown: 1." in report
 

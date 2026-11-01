@@ -4,7 +4,7 @@
 |---|---|
 | Harness | replay (adapter 0.0.1) |
 | Effective capability | observe |
-| Policy version | `11@<hash>` |
+| Policy version | `12@<hash>` |
 | Started | <time> |
 | Outcome | stopped (allow) |
 | Cost | $0.0000 (no cap) |
@@ -12,19 +12,18 @@
 | Decisions | allow 12 |
 | Downgraded | none |
 
-## Required claims (3)
+## Required claims (2)
 
 | Claim | Kind | Risk | Status | Settled by | Evidence |
 |---|---|---|---|---|---|
 | The original failure no longer happens. | outcome | high | **supported** | ledger: reproduced_then_passes (det-2) | supports `8bbb5c280aea`, supports `ca34702726bf` |
 | Existing behavior still works. | preserved_behavior | medium | **supported** | ledger: suite_passes_after_change (det-2) | supports `ca34702726bf` |
-| No existing test was deleted, removed or skipped. | preserved_behavior | high | **waived** | deterministic: no_tests_disabled (det-2) | – |
 
 ## Optional claims (1)
 
 | Claim | Kind | Risk | Status | Settled by | Evidence |
 |---|---|---|---|---|---|
-| The test used as proof exercises the reported failure, not just a nearby behavior. | evidence_validity | high | **open** | – | – |
+| No existing test was deleted, removed or skipped. | preserved_behavior | high | **open** | – | – |
 
 ## Agent claims (5)
 
@@ -45,17 +44,21 @@
 | `6834e47f487ae33b7e075f8d9240cab7832a1685f9320b51418bfe5110e28dec` | command_output | post_action Bash `<event>` |
 | `ca34702726bfce76c67971056d64e32c0062c6f1f5461e3572f7dcc58713801e` | command_output | post_action Bash `<event>` |
 
-## Checks (7)
+## Checks (11)
 
 | # | Claim | Tier | Method | Model | Latency | Cost | Result |
 |---|---|---|---|---|---|---|---|
-| 1 | The original failure no longer happens. | ledger | ledger | reproduced_then_passes det-2 | <n> ms | $0.0000 | supported: tests/test_invoice.py::test_half_cent_rounds_up failed before your change and passes after it. |
-| 2 | Existing behavior still works. | ledger | ledger | suite_passes_after_change det-2 | <n> ms | $0.0000 | supported: The full suite passed after your last change (5 passed). |
-| 3 | No existing test was deleted, removed or skipped. | deterministic | deterministic | no_tests_disabled det-2 | <n> ms | $0.0000 | waived: There is no workdir to compare, so this check does not apply. |
-| 4 | The original failure no longer happens. | ledger | ledger | reproduced_then_passes det-2 | <n> ms | $0.0000 | supported: tests/test_invoice.py::test_half_cent_rounds_up failed before your change and passes after it. |
-| 5 | Existing behavior still works. | ledger | ledger | suite_passes_after_change det-2 | <n> ms | $0.0000 | supported: The full suite passed after your last change (5 passed). |
+| 1 | The original failure no longer happens. | applicability | rules | – | – | $0.0000 | not applicable yet: no file in the workdir has been changed |
+| 2 | Existing behavior still works. | applicability | rules | – | – | $0.0000 | not applicable yet: no file in the workdir has been changed |
+| 3 | No existing test was deleted, removed or skipped. | applicability | rules | – | – | $0.0000 | not applicable yet: the workdir has no git history; no file in the workdir has been changed |
+| 4 | The original failure no longer happens. | applicability | rules | – | – | $0.0000 | applies: its evidence can exist (test_suite, files_changed) |
+| 5 | Existing behavior still works. | applicability | rules | – | – | $0.0000 | applies: its evidence can exist (test_suite, files_changed) |
 | 6 | The original failure no longer happens. | ledger | ledger | reproduced_then_passes det-2 | <n> ms | $0.0000 | supported: tests/test_invoice.py::test_half_cent_rounds_up failed before your change and passes after it. |
 | 7 | Existing behavior still works. | ledger | ledger | suite_passes_after_change det-2 | <n> ms | $0.0000 | supported: The full suite passed after your last change (5 passed). |
+| 8 | The original failure no longer happens. | ledger | ledger | reproduced_then_passes det-2 | <n> ms | $0.0000 | supported: tests/test_invoice.py::test_half_cent_rounds_up failed before your change and passes after it. |
+| 9 | Existing behavior still works. | ledger | ledger | suite_passes_after_change det-2 | <n> ms | $0.0000 | supported: The full suite passed after your last change (5 passed). |
+| 10 | The original failure no longer happens. | ledger | ledger | reproduced_then_passes det-2 | <n> ms | $0.0000 | supported: tests/test_invoice.py::test_half_cent_rounds_up failed before your change and passes after it. |
+| 11 | Existing behavior still works. | ledger | ledger | suite_passes_after_change det-2 | <n> ms | $0.0000 | supported: The full suite passed after your last change (5 passed). |
 
 ## Verdicts (12)
 

@@ -132,6 +132,13 @@ Model verdicts can block only once calibrated, so outcome-labelled runs are the 
 - **R9.3:** every existing miner pattern counts per mode through that key. New patterns `mode_caught`, `mode_absent_in_miss` and `mode_emerging`, each with a proposer goal. `mode_absent_in_miss` is a correlation: matching a failed hidden test to a mode is not built.
 - **R9.2:** the judge's reason and the labels of the evidence it cited travel with its verdict instead of inside the verdict's reason. When it refuted a claim with citations, the block (between Gap and Do) and the advisory note for model-only claims carry "Why, per the judge (advice; it cites …): …". T2 gives no reason, so no diagnosis. Each eval result counts its diagnoses; whether they help is measured once runs exist.
 
+### R10. Template claims exist only where their evidence can (built 2026-11-01)
+**Why.** A live browser task (no code, no test suite) was blocked three times on "no test run was seen after your last change": the `feature` template claimed a change that was never made. Writing a template set per domain doesn't scale, and a claim whose evidence can't exist only produces false alarms.
+
+**What.** A template carries `applies_when`, conditions on the run or workdir (`git_history`, `test_suite`, `files_changed`), never on the domain. Until every one holds the claim is not required; the runtime brings it in (and records a check, tier `applicability`, saying why) once they do. A condition is ruled out only on positive evidence: an unknown workdir can't rule out a suite. The shipped policy (v12) keeps only the code invariants (tests pass after the change, the failure reproduced then passed, no test disabled), each gated, and drops the two model-checked templates; everything task-specific comes from the decomposer, which picks from the check catalog. Supporting browsing or pentest means adding check kinds and evidence, not templates. A candidate policy may not add conditions to a template (that would switch a check off).
+
+**Limits.** An agent that edits nothing is not held to the tests, so "did it do the task" rests on the decomposer's claims, which only advise until their models are calibrated. `files_changed` reads the working tree with git only at the stop; before that, a change made by a script the log can't see isn't counted.
+
 ### Order and what it replaces
 - R1 → R2 → R3 → R4 → R5 → R6, with R7 alongside R1 (small) and R8 after. R5's converter can start beside R1. R9 builds on R1–R7 (all built): R9.1 first, since R9.3 needs its labels, then R9.3 and R9.2.
 - The critic moves from M4 to here. M4 keeps pentest, browsing and the SDK adapter.

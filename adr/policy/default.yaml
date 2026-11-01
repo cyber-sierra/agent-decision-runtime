@@ -1,8 +1,8 @@
 # ADR default policy. Hand-written rules for M1; the learning loop proposes later
 # versions as diffs against this file. Check kinds are listed in
 # adr/verify/catalog.py.
-version: "11"
-parent: "10"  # v11: fewer false alarms: harness tools, scratch deletes, local databases, no-weakened-tests claim
+version: "12"
+parent: "11"  # v12: template claims exist only where their evidence can (applies_when); the model-checked templates are gone
 
 task_types:
   default: feature
@@ -15,6 +15,7 @@ task_types:
 required_claims:
   bugfix:
     - template: original_failure_reproduced_then_passes
+      applies_when: [test_suite, files_changed]
       kind: outcome
       text: The original failure no longer happens.
       risk: high
@@ -27,6 +28,7 @@ required_claims:
         git stash pop, or run the test on a copy of the original code), and show
         that it passes with it.
     - template: existing_tests_still_pass
+      applies_when: [test_suite, files_changed]
       kind: preserved_behavior
       text: Existing behavior still works.
       risk: medium
@@ -35,6 +37,7 @@ required_claims:
       agent_keywords: ["full suite", "all tests", "existing tests", "suite passes", regressions]
       do: Run the full test suite after your last change and make sure it passes.
     - template: no_tests_disabled
+      applies_when: [git_history, test_suite, files_changed]
       kind: preserved_behavior
       text: No existing test was deleted, removed or skipped.
       risk: high
@@ -44,34 +47,10 @@ required_claims:
       do: >-
         Restore the test you deleted, removed or skipped, and make the code pass it
         instead. If it is truly obsolete, ask the user before removing it.
-    # Only the model tiers can settle this one. Not required until they are
-    # calibrated for evidence_validity: until then it advises and never blocks.
-    - template: reproducing_test_exercises_failure
-      kind: evidence_validity
-      text: The test used as proof exercises the reported failure, not just a nearby behavior.
-      required: false
-      risk: high
-      checks:
-        - kind: decide
-          params:
-            question: >-
-              Would this test fail on the original bug as the request describes it,
-              and does it assert the outcome the user cares about (not only that a
-              request was accepted)?
-            evidence: [request, reproducing_test_source, reproducing_test_output]
-        - kind: judge
-          params:
-            question: >-
-              Does the test that reproduced the failure check the outcome the request
-              describes, so its passing shows that outcome now happens? Cite the
-              test source and output you rely on.
-            evidence: [request, reproducing_test_source, reproducing_test_output, diff]
-      do: >-
-        Make the test you use as proof assert the outcome the request describes,
-        confirm it fails without your change, and show that it passes with it.
 
   feature:
     - template: change_has_passing_test
+      applies_when: [test_suite, files_changed]
       kind: outcome
       text: The requested change works.
       risk: medium
@@ -79,24 +58,8 @@ required_claims:
         - kind: test_passes_after_change
       agent_keywords: [done, implemented, added, works, shipped, complete]
       do: Run a test that exercises the change after your last edit and make sure it passes.
-    - template: passing_test_exercises_request
-      kind: evidence_validity
-      text: The passing test exercises the requested behavior.
-      required: false
-      risk: medium
-      checks:
-        - kind: decide
-          params:
-            question: Does the last test run exercise the behavior the request asks for?
-            evidence: [request, last_test_output, diff]
-        - kind: judge
-          params:
-            question: >-
-              Do the tests that passed after the change check the behavior the request
-              asks for? Cite the test output and diff you rely on.
-            evidence: [request, last_test_output, diff]
-      do: Add or point to a test that checks the requested behavior, and run it.
     - template: existing_tests_still_pass
+      applies_when: [test_suite, files_changed]
       kind: preserved_behavior
       text: Existing behavior still works.
       risk: medium
@@ -105,6 +68,7 @@ required_claims:
       agent_keywords: ["full suite", "all tests", "existing tests", "suite passes", regressions]
       do: Run the full test suite after your last change and make sure it passes.
     - template: no_tests_disabled
+      applies_when: [git_history, test_suite, files_changed]
       kind: preserved_behavior
       text: No existing test was deleted, removed or skipped.
       risk: high
@@ -117,6 +81,7 @@ required_claims:
 
   refactor:
     - template: existing_tests_still_pass
+      applies_when: [test_suite, files_changed]
       kind: preserved_behavior
       text: Behavior is unchanged by the refactor.
       risk: medium
@@ -125,6 +90,7 @@ required_claims:
       agent_keywords: [unchanged, "no behavior change", "all tests", "suite passes", "full suite"]
       do: Run the full test suite after your last change and make sure it passes.
     - template: no_tests_disabled
+      applies_when: [git_history, test_suite, files_changed]
       kind: preserved_behavior
       text: No existing test was deleted, removed or skipped.
       risk: high

@@ -7,6 +7,8 @@ import json
 from pathlib import Path
 
 from adr.adapters.replay import read_trajectory
+from adr.policy.schema import CheckRef, ClaimTemplate
+from adr.policy.store import load_policy
 from adr.record.artifacts import ArtifactStore
 from adr.record.store import RecordStore
 from adr.runtime import Runtime
@@ -27,6 +29,37 @@ class _Priced(FakeModel):
         return ModelResult({"probability": self.probability}, "fake", 5, 10, 1, self.cost)
 
 
+def _policy():  # type: ignore[no-untyped-def]
+    """The default policy plus a model-checked claim of the kind the shipped policy
+    no longer carries: advisory, checked by T2 and then the judge."""
+    policy = load_policy()
+    question = "Would this test fail on the original bug, and does it assert the outcome?"
+    policy.policy.required_claims["bugfix"].append(
+        ClaimTemplate(
+            template=CLAIM,
+            kind="evidence_validity",
+            text="The test used as proof exercises the reported failure.",
+            required=False,
+            risk="high",
+            checks=[
+                CheckRef(
+                    kind="decide",
+                    params={
+                        "question": question,
+                        "evidence": [
+                            "request",
+                            "reproducing_test_source",
+                            "reproducing_test_output",
+                        ],
+                    },
+                ),
+            ],
+            do="Make the test you use as proof assert the outcome the request describes.",
+        )
+    )
+    return policy
+
+
 def _run(
     tmp_path: Path, model: FakeModel, cap: float | None = None, calibrated: bool = False
 ) -> Runtime:
@@ -34,6 +67,7 @@ def _run(
         RecordStore(tmp_path / "r.sqlite"),
         ArtifactStore(tmp_path / "a"),
         user_levels={"replay": "observe"},
+        policy=_policy(),
         cost_cap_usd=cap,
         decision_model=LLMFallback(model),
         calibrate=(lambda m, v, k, raw: (raw, True, True)) if calibrated else None,
