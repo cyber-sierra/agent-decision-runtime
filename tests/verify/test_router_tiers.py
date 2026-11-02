@@ -189,3 +189,33 @@ def test_a_malformed_reply_is_uncertain_not_a_crash() -> None:
     tiers = _tiers(judge=Judge(FakeModel(broken)))
     s = router.settle(_claim("judge"), _ctx(), tiers=tiers)
     assert s.status == "uncertain" and "T3 failed" in s.reason
+
+
+def test_a_claim_that_combines_all_needs_every_deterministic_check() -> None:
+    from adr.core.events import Action, ActionResult, DecisionEvent
+    from adr.verify.deterministic.ledger import Ledger as L
+
+    ledger = L()
+    event = DecisionEvent(
+        run_id="r", harness="replay", adapter_version="0", checkpoint="post_action",
+        capability="observe", deadline_ms=1000,
+        action=Action(tool="Bash", args={"command": "curl $B/orders/1"}),
+        result=ActionResult(exit_code=0, output_refs=["h"]),
+    )  # fmt: skip
+    ledger.add(event, None)
+    ctx = CheckContext(ledger, read_artifact={"h": "2 x Mug"}.get, store_artifact=lambda t: "s")
+
+    def contains(pattern: str) -> CheckSpec:
+        params = {"source": "orders", "pattern": pattern}
+        return CheckSpec(kind="tool_output_contains", params=params, description="")
+
+    def claim(combine: str, *patterns: str) -> Claim:
+        c = _claim()
+        return c.model_copy(
+            update={"combine": combine, "check_plan": [contains(p) for p in patterns]}
+        )
+
+    assert router.settle(claim("all", "Mug", "Mug"), ctx).status == "supported"
+    # The first check holds, the second doesn't: before, the first one settled it.
+    assert router.settle(claim("all", "Mug", "Lamp"), ctx).status == "refuted"
+    assert router.settle(claim("any", "Mug", "Lamp"), ctx).status == "supported"

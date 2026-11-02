@@ -23,7 +23,7 @@ from adr.verify.catalog import CATALOG, SLOTS, UnknownCheck, validate_spec
 from adr.verify.evidence import SELECTORS
 from adr.verify.gateway import ModelError, StructuredModel
 
-PROMPT_VERSION = "decompose-4"
+PROMPT_VERSION = "decompose-5"
 # The checks the decomposer may pick: every catalog kind, the model tiers included.
 # A required claim only uncalibrated models can check advises and never blocks
 # (the runtime's completion check), so a model check can't block on advice.
@@ -54,6 +54,10 @@ exactly these items, the request returned 200), use tool_output_contains with \
 the literal values from the request, not a model. source matches the tool name \
 and its arguments (a URL); do tells the agent to open or fetch that page and read \
 it, since the check can only read what the agent's own tool calls returned.
+- For "exactly these items and nothing else", add tool_output_items beside it: item is \
+a regex whose matches are the items on the page, expected the full list as the page \
+would show it (quantities included). You can't see the page, so write item for its \
+likeliest format and keep it loose; if it finds nothing the check stays uncertain.
 - Patterns over commands (source, and first and then in ran_before) must survive how \
 agents write them: a shell command often keeps the host in a variable (curl \
 $BASE/cart), so match the path alone, never the host. Make each pattern specific \

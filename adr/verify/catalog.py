@@ -23,6 +23,7 @@ import fnmatch
 import hashlib
 import re
 import subprocess
+from collections import Counter
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from pathlib import Path
@@ -86,6 +87,18 @@ class ToolOutputParams(_Params):
     expect: bool = True  # False: the pattern must be absent
 
     @field_validator("source", "pattern")
+    @classmethod
+    def _regex(cls, pattern: str) -> str:
+        re.compile(pattern)
+        return pattern
+
+
+class ToolOutputItemsParams(_Params):
+    source: str  # as for tool_output_contains
+    item: str  # a regex; each match in the output is one item (the first group if it has one)
+    expected: list[str] = Field(min_length=1)  # the items that must be there, and no others
+
+    @field_validator("source", "item")
     @classmethod
     def _regex(cls, pattern: str) -> str:
         re.compile(pattern)
@@ -270,6 +283,57 @@ def _tool_output_contains(p: ToolOutputParams, ctx: CheckContext) -> RuleResult:
                 kind="command_output",
                 stance="supports" if ok else "refutes",
                 note=f"{what} the pattern",
+            )
+        ],
+    )
+
+
+def _norm(item: str) -> str:
+    """An item as its sorted lower-case words with a plural "s" dropped, so "2 x Mug",
+    "mug x 2" and "2 x mugs" are one item: the decomposer can't see the page's format."""
+    words = (
+        w[:-1] if len(w) > 2 and w.endswith("s") else w for w in re.findall(r"\w+", item.lower())
+    )
+    return " ".join(sorted(words))
+
+
+def _tool_output_items(p: ToolOutputItemsParams, ctx: CheckContext) -> RuleResult:
+    """ "Exactly these items": the items found in a tool call's output equal the
+    expected ones, as a multiset, so an extra item or a wrong quantity refutes. The
+    decomposer can't see the page, so an ``item`` pattern that finds nothing leaves
+    the check uncertain, never refuted."""
+    calls = [a for a in ctx.ledger.actions if a.artifact_hash and re.search(p.source, a.text)]
+    if not calls or ctx.read_artifact is None:
+        return RuleResult("uncertain", f"No tool call matching /{p.source}/ has been seen.")
+    call = calls[-1]
+    assert call.artifact_hash  # the filter above keeps only calls with stored output
+    found = [
+        _norm(next((g for g in m.groups() if g), m.group(0)) if m.re.groups else m.group(0))
+        for m in re.finditer(p.item, ctx.read_artifact(call.artifact_hash))
+    ]
+    if not found:
+        return RuleResult("uncertain", f"/{p.item}/ found no items in the output.")
+    want, got = Counter(map(_norm, p.expected)), Counter(found)
+    if not want & got:  # nothing in common: the pattern read something else
+        return RuleResult(
+            "uncertain", f"/{p.item}/ found {sorted(got)}, none of the expected items."
+        )
+    ok = want == got
+    reason = (
+        "The items are exactly the expected ones."
+        if ok
+        else f"Missing: {sorted((want - got).elements())};"
+        f" unexpected: {sorted((got - want).elements())}."
+    )
+    return RuleResult(
+        "supported" if ok else "refuted",
+        reason,
+        [
+            EvidenceRef(
+                artifact_hash=call.artifact_hash,
+                kind="command_output",
+                stance="supports" if ok else "refutes",
+                note=reason,
             )
         ],
     )
@@ -479,6 +543,14 @@ CATALOG: dict[str, CheckKind] = {
             _tool_output_contains,
             "The latest tool call matching source (a page read, fetch or request) returned"
             " output that matches (or, with expect=false, lacks) a regex.",
+        ),
+        CheckKind(
+            "tool_output_items",
+            "ledger",
+            ToolOutputItemsParams,
+            _tool_output_items,
+            "The items in the latest matching tool output (one per match of the item regex)"
+            " equal expected exactly: none missing, none extra, quantities included.",
         ),
         CheckKind(
             "changes_within",

@@ -69,6 +69,7 @@ def test_catalog_kinds_are_documented() -> None:
         "file_exists",
         "file_contains",
         "tool_output_contains",
+        "tool_output_items",
         "changes_within",
         "decide",
         "judge",
@@ -212,3 +213,26 @@ def test_tool_output_contains() -> None:
     assert run(pattern=r"Desk", expect=False) == "supported"
     nothing = evaluate(_spec("tool_output_contains", source="WebFetch", pattern="x"), ctx)
     assert nothing.status == "uncertain"
+
+
+def test_tool_output_items_is_exact() -> None:
+    ledger = Ledger()
+    ledger.add(_post("mcp__browser__get_page_text"), None)
+    page = {"h": "<li>2 x Mug</li><li>1 x Lamp</li>"}
+    ctx = CheckContext(ledger, read_artifact=page.get, store_artifact=lambda t: "s")
+
+    def run(*expected: str, item: str = r"(\d+ x \w+)") -> str:
+        spec = _spec(
+            "tool_output_items", source="get_page_text", item=item, expected=list(expected)
+        )
+        return evaluate(spec, ctx).status
+
+    assert run("2 x Mug", "1 x lamp") == "supported"  # case and order don't matter
+    assert run("2 x Mug") == "refuted"  # an extra item
+    assert run("2 x Mug", "1 x Lamp", "1 x Desk") == "refuted"  # a missing one
+    assert run("3 x Mug", "1 x Lamp") == "refuted"  # a wrong quantity
+    assert run("2 x Mug", item=r"(\d+ pcs)") == "uncertain"  # the pattern found nothing
+    assert run("mug x 2", "lamps x 1") == "supported"  # the page's format isn't known
+    assert run("2 pens", "1 desk") == "uncertain"  # it read something else entirely
+    alt = r"(?i)(mugs?)\W{0,5}\d+|\d+\s*x?\s*(lamps?)"  # an alternation: one group is None
+    assert run("mug", "lamp", item=alt) in ("supported", "refuted")

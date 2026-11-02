@@ -179,6 +179,36 @@ def _run_model(
     return call, reason
 
 
+def _all_checks(claim: Claim, ctx: CheckContext, ledger_only: bool) -> Settlement | None:
+    """A claim whose checks must all hold (``combine: all``): one refuted check
+    refutes it, and it is supported only when every ledger and ADR check supports it.
+    Without this the first decisive check settled the claim and the rest, such as
+    "and nothing else", never ran. Model checks stay a fallback in settle(): they
+    advise until calibrated, so they don't hold a deterministic claim back. Returns
+    None when this doesn't decide the claim."""
+    kinds = [(s, CATALOG[s.kind]) for s in claim.check_plan if CATALOG[s.kind].runs != "model"]
+    if ledger_only:
+        kinds = [(s, k) for s, k in kinds if k.runs == "ledger"]
+    if len(kinds) < 2:
+        return None  # one check: nothing to combine
+    evidence: list[EvidenceRef] = []
+    reasons: list[str] = []
+    for spec, kind in kinds:
+        result = evaluate(spec, ctx)
+        verifier = VerifierInfo(
+            method="ledger" if kind.runs == "ledger" else "deterministic",
+            model=spec.kind,
+            version=DETERMINISTIC_VERSION,
+        )
+        if result.status == "refuted":
+            return Settlement("refuted", result.reason, result.evidence, verifier)
+        if result.status != "supported":
+            return None  # settle() reports the first uncertain check and what it needs
+        evidence += result.evidence
+        reasons.append(result.reason)
+    return Settlement("supported", " ".join(reasons), evidence, verifier)
+
+
 def settle(
     claim: Claim,
     ctx: CheckContext,
@@ -190,6 +220,8 @@ def settle(
     ``ledger_only`` skips checks ADR would run itself, for cheap re-settling after
     every tool result; the full plan, model tiers included, runs at pre-completion.
     """
+    if claim.combine == "all" and (conjunction := _all_checks(claim, ctx, ledger_only)):
+        return conjunction
     first_uncertain: tuple[str, VerifierInfo, float | None] | None = None
     required: list[CheckSpec] = []
     calls: list[ModelCall] = []
