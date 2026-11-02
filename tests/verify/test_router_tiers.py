@@ -219,3 +219,9 @@ def test_a_claim_that_combines_all_needs_every_deterministic_check() -> None:
     # The first check holds, the second doesn't: before, the first one settled it.
     assert router.settle(claim("all", "Mug", "Lamp"), ctx).status == "refuted"
     assert router.settle(claim("any", "Mug", "Lamp"), ctx).status == "supported"
+    # An uncertain check keeps the claim uncertain; a check that holds can't settle it.
+    unseen = CheckSpec(
+        kind="tool_output_contains", params={"source": "nothing", "pattern": "x"}, description=""
+    )
+    pending = claim("all", "Mug").model_copy(update={"check_plan": [contains("Mug"), unseen]})
+    assert router.settle(pending, ctx).status == "uncertain"

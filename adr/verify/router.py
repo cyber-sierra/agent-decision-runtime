@@ -222,6 +222,12 @@ def settle(
     """
     if claim.combine == "all" and (conjunction := _all_checks(claim, ctx, ledger_only)):
         return conjunction
+    # Two or more deterministic checks that must all hold: below, only a refutation
+    # settles the claim. A check that holds can't speak for the ones still uncertain.
+    conjunctive = (
+        claim.combine == "all"
+        and sum(CATALOG[s.kind].runs != "model" for s in claim.check_plan) >= 2
+    )
     first_uncertain: tuple[str, VerifierInfo, float | None] | None = None
     required: list[CheckSpec] = []
     calls: list[ModelCall] = []
@@ -261,7 +267,9 @@ def settle(
             version=DETERMINISTIC_VERSION,
         )
         # waived: the check's own rule says it doesn't apply here (no git history).
-        if result.status in ("supported", "refuted", "waived"):
+        if result.status == "refuted" or (
+            result.status in ("supported", "waived") and not conjunctive
+        ):
             return Settlement(
                 result.status, result.reason, result.evidence, verifier, model_calls=calls
             )

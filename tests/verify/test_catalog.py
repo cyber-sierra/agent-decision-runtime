@@ -174,7 +174,7 @@ def test_router_stops_at_the_first_settling_check(tmp_path: Path, ledger: Ledger
         _spec("test_passes_after_change", test="test_missing"),
         _spec("file_exists", path="x"),
         _spec("file_exists", path="never"),
-    )
+    ).model_copy(update={"combine": "any"})  # a fallback chain; combine=all needs every check
     s = router.settle(claim, _ctx(ledger, tmp_path))
     assert s.status == "supported" and s.verifier.model == "file_exists"
     assert s.verifier.method == "deterministic"
@@ -234,5 +234,12 @@ def test_tool_output_items_is_exact() -> None:
     assert run("2 x Mug", item=r"(\d+ pcs)") == "uncertain"  # the pattern found nothing
     assert run("mug x 2", "lamps x 1") == "supported"  # the page's format isn't known
     assert run("2 pens", "1 desk") == "uncertain"  # it read something else entirely
-    alt = r"(?i)(mugs?)\W{0,5}\d+|\d+\s*x?\s*(lamps?)"  # an alternation: one group is None
-    assert run("mug", "lamp", item=alt) in ("supported", "refuted")
+    named = r"(?i)(mugs?|lamps?)\W{0,5}\d+|\d+\s*x?\s*(mugs?|lamps?)"
+    assert run("mug x 2", "lamp x 1", item=named) == "uncertain"  # can't see extras
+    assert run("2 x mug", "1 x lamp", item=r"<li>[^<]*") == "supported"  # tags don't count
+    assert (
+        run("2 x mug", "1 x lamp", item=r"(?i)(?:\d+ x )?(?:mug|lamp|[a-z]+)(?=</li>)")
+        == "supported"
+    )
+    alt = r"<li>(\d+ x \w+)</li>|<b>(\w+)</b>"  # an alternation: one group is None
+    assert run("2 x mug", "1 x lamp", item=alt) == "supported"

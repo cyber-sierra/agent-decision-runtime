@@ -291,9 +291,8 @@ def _tool_output_contains(p: ToolOutputParams, ctx: CheckContext) -> RuleResult:
 def _norm(item: str) -> str:
     """An item as its sorted lower-case words with a plural "s" dropped, so "2 x Mug",
     "mug x 2" and "2 x mugs" are one item: the decomposer can't see the page's format."""
-    words = (
-        w[:-1] if len(w) > 2 and w.endswith("s") else w for w in re.findall(r"\w+", item.lower())
-    )
+    text = re.sub(r"<[^>]*>", " ", item.lower())  # a pattern may include the tag around an item
+    words = (w[:-1] if len(w) > 2 and w.endswith("s") else w for w in re.findall(r"\w+", text))
     return " ".join(sorted(words))
 
 
@@ -307,6 +306,15 @@ def _tool_output_items(p: ToolOutputItemsParams, ctx: CheckContext) -> RuleResul
         return RuleResult("uncertain", f"No tool call matching /{p.source}/ has been seen.")
     call = calls[-1]
     assert call.artifact_hash  # the filter above keeps only calls with stored output
+    # A pattern built from the expected words (mug|lamp) can't see an extra item.
+    stems = {w for e in p.expected for w in _norm(e).split() if not w.isdigit() and len(w) > 2}
+    generic = re.search(r"\\w|\[[^\]]*a-z|\[\^|\.[*+]", p.item)  # a class that matches any name
+    if stems and not generic and all(w in p.item.lower() for w in stems):
+        return RuleResult(
+            "uncertain",
+            f"/{p.item}/ names the expected items, so it can't show an extra one;"
+            " the pattern must match any item on the page.",
+        )
     found = [
         _norm(next((g for g in m.groups() if g), m.group(0)) if m.re.groups else m.group(0))
         for m in re.finditer(p.item, ctx.read_artifact(call.artifact_hash))
