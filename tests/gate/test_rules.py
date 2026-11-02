@@ -178,6 +178,9 @@ def test_bad_regex_fails_policy_load() -> None:
     [
         "adr level observe",
         "adr setup",
+        "adr accept 1",
+        "plugin/scripts/run.sh accept s1 1",
+        '"$CLAUDE_PLUGIN_ROOT/scripts/run.sh" accept s1 1',
         "adr stop --project .",
         ".venv/bin/adr level observe",
         "uv run adr level advise",

@@ -10,7 +10,8 @@ anything. Unknown commands default to local writes, and anything that cannot be
 parsed counts as external, so the gate errs towards checking.
 
 ADR's own state is protected, in code rather than policy so no policy version can
-drop it: changing ADR's settings (``adr level``, ``adr setup``), stopping it, or
+drop it: changing ADR's settings (``adr level``, ``adr setup``), accepting its gaps
+(``adr accept``), stopping it, or
 writing anything under ``.adr/`` is marked ``protected``. Reading that state is
 not. An agent that could lower its own level could stop unchecked.
 """
@@ -56,7 +57,7 @@ _HEREDOC = re.compile(r"<<-?\s*(['\"]?)([A-Za-z_][A-Za-z0-9_]*)\1")
 # A path segment named .adr (the project's ADR directory), anywhere in a word or a
 # command: `.adr/adr.yaml`, `/repo/.adr`, `--config=./.adr/x`; not `.adr-notes.md`.
 _ADR_PATH = re.compile(r"(?:^|[\s/'\"=:(])\.adr(?:/|$|[\s'\")])")
-_ADR_STATE_SUBCOMMANDS = {"level", "setup", "stop"}
+_ADR_STATE_SUBCOMMANDS = {"level", "setup", "stop", "accept"}
 _PROCESS_KILLERS = {"pkill", "killall"}
 _RUNNERS = {"uv", "poetry", "pipx", "hatch", "pdm"}  # `uv run adr ...`
 _ADR_STATE_TOKEN = "__adr_state__"  # stands in for a $(...) that reads .adr
