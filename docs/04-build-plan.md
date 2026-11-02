@@ -489,6 +489,74 @@ Each phase runs with `--max-budget-usd` per run and a per-run `cost_cap_usd`, an
 
 ---
 
+## M7: Evidence for every required claim (started 2026-11-02, branch `m7-evidence-coverage`)
+
+**Why.** `docs/07-architecture-and-gaps.html` says evidence-backed completion checking works for coding but is mostly advisory elsewhere, and that nothing checks during a run that every requirement has a claim. M7 closes both. The theme: every required claim gets evidence, or the agent or user is told plainly that it didn't.
+
+**Decisions.** Both reach the agent through the harness; only `ask` reaches the user.
+- **Block:** a deterministic check shows a gap the agent can fix alone (run the failing test, redo a step in order, re-enable a test). No ask.
+- **Ask:** the agent can't resolve it alone: an ambiguous or contradictory request (including a requirement a follow-up seems to withdraw), an external or irreversible action that needs consent, the same block repeated past a cap with no progress, or a claim only an uncalibrated model settled where the stakes are high. Keep asks rare; each interrupts the user.
+- **Advise:** everything else, including every verdict from an uncalibrated model. Record whether each advisory was followed.
+
+### 7.1 What the tool log keeps (first, short)
+- Read the adapter and artifact store. Confirm browser snapshots, page text and request/response bodies survive with their tool name.
+- *Finding (2026-11-02):* `_action_result` stores `tool_response` as a string, or as JSON text for structured responses (`adr/adapters/claude_code/adapter.py`), and the daemon moves it to the artifact store. The text is kept; structure is flattened to JSON text, so it is parseable but not typed.
+- *Also:* `Ledger.actions` records every tool call with its text (tool name and args) and its stored output hash, so a check can read any tool's output. Browser MCP tools are not in `_READ_TOOLS`, so they count as steps in `ran_before`; not yet an issue.
+- Done: no adapter change is needed for 7.3.
+
+### 7.2 Decision outcomes
+- *Already built (found 2026-11-02):* `adr/intervene/guardrails.py` turns a repeat block with no new evidence into `ask_human` (when the level allows), caps consecutive blocks per claim and blocks per run, and the gate already asks for irreversible actions (`adr/runtime.py`). So the stuck-loop ask exists; what is missing is the rest of the rule.
+- *Built 2026-11-02:* a follow-up that T2 says withdraws an earlier open claim still demotes it, and the stop now puts it to the user once (`ask_human`, delivered as a block below the ask level, with "ask the user whether they still want ..." as the feedback). Test: `test_an_earlier_claim_the_user_withdraws_stops_blocking`.
+- *Built 2026-11-02:* when a claim an advisory named later settles as supported, a check row `tier=advisory, method=followed` is recorded. No row means the advice was not followed (yet). Test: `test_a_claim_settled_after_advice_is_recorded_as_followed`.
+- *Left out:* asking for a high-stakes claim only an uncalibrated model settled. There is no definition of high stakes, and with no model calibrated it would fire on almost everything. Revisit after 7.5 shows how often the case occurs.
+- Done when: both tests pass. They do.
+
+### 7.3 Non-code checks over the tool log
+- Normalize browser, fetch and `curl` results into typed evidence (page text; request with status and body).
+- *Built 2026-11-02:* one general check kind, `tool_output_contains` (a regex over the latest matching call's output, `expect=false` for absence). It covers page text and status codes as text; typed `response_status` and `json_path_equals` stay out until a case needs them. The decomposer sees it automatically, since it picks from the whole catalog.
+- *Built 2026-11-02:* the decomposer prompt (`decompose-3`) tells the model to use `tool_output_contains` for claims about what a page or response showed, with literal values from the request, and to word `do` as "open or fetch that page and read it". That `do` is the feedback when no matching call exists. ADR never calls tools itself.
+- *Live runs, 2026-11-02* (local stdlib shop, the agent on curl, gate+d+t2, Sonnet 5.5 decomposer, Haiku 5.5 T2, about $0.1 each):
+  - **Run 1 (`decompose-3`) failed.** The decomposer picked `tool_output_contains` and `ran_before` sensibly, but wrote patterns with the host (`curl.*127.0.0.1:8765/cart`). The agent kept the host in a shell variable (`$B/cart`), so nothing matched. A `then` pattern `/order` also matched `GET /order/1`, so the order claim was refuted and the agent was blocked twice for a step it had done correctly. It ended by refusing to repeat a write the hook demanded.
+  - **Fix (`decompose-4`):** patterns match the path alone and must not match neighbouring paths (`/orders/\d+`, not `/order`).
+  - **Run 2 passed.** Four claims (login, cart, order placed, order page lists mug and lamp) settled `supported` from the ledger with no model call and no block; the stop was allowed with one advisory on the model-only claim.
+  - **Not solved:** "exactly these items and nothing else" is only checked as "mug present, lamp present"; absence of other items and the quantities rest on the model-only claim, which advises. The decomposer also wrote a loose status regex (`200|ok|...`). Three of five T2 relevance calls timed out, so those claims were unvetted. One run each; the same prompt may behave differently next time.
+- *"Exactly" tightened, 2026-11-02:*
+  - **New check `tool_output_items`:** the items found in a tool output (one per match of an `item` regex) must equal `expected` as a multiset: an extra item, a missing one or a wrong quantity refutes. Items are compared as sorted lower-case words with a plural "s" dropped, since the decomposer can't see the page's format. A pattern that finds nothing, or nothing in common with `expected`, leaves the check uncertain, never refuted. Prompt `decompose-5`.
+  - **Router bug found by the live run and fixed:** `settle()` returned at the first decisive check, so a claim with `combine: all` was settled by its first check and the rest, including "nothing else", never ran. Now, for two or more ledger and ADR checks, one refuted check refutes the claim and all must support it. Model checks stay a fallback and don't hold a deterministic claim back. Test: `test_a_claim_that_combines_all_needs_every_deterministic_check`. This changes how every decomposer claim with several checks settles; the 808 existing tests pass, and no live task other than the shop has been run since.
+  - **Live run 4:** the order-page claim carries `tool_output_items` (expected `mug x 2`, `lamp x 1`) and settled supported with it evaluated; four claims, no blocks. The refuting case (an extra item on the page) is covered by unit tests only, not a live run.
+- *Live negative test, 2026-11-02* (the shop adds a stale desk to the order, visible only on the order page; 7 runs, about $0.12 each). It found four more faults before the case worked:
+  - **The `item` regex named the expected items** (`mug|lamp`), so it could never see a desk. The check now refuses a pattern built from the expected words unless it has a class that matches any name (`\w`, `[a-z]`, `[^...]`, `.*`); prompt `decompose-6`. A heuristic.
+  - **Anchored patterns** (`^` on a one-line page) found nothing. Prompt `decompose-7` says not to anchor. The check stays uncertain then, never refuted.
+  - **Tags in the match** (`<li>1 x Desk`) broke the comparison. Items are now compared with tags stripped.
+  - **A soundness bug in my router change:** with one check uncertain, `settle()` fell back to first-decisive-wins, so `mug` present settled "exactly" as supported while the page listed a desk. For a `combine: all` claim with two or more deterministic checks, only a refutation settles it in the fallback now. Test added; one old test that used the default `combine` for a fallback chain now says `combine: any`.
+  - **Run 11 refuted the claim** on the unexpected `1 desk x` and the agent was blocked, then advised after the block cap.
+  - **Noise risk, not fixed:** the same pattern also matched the page heading (`1 order` from `<h1>Order 1</h1>`), so a clean page might be refuted too. Not run on a clean page with this prompt. A generic item pattern trades missed extras for false extras; the fix is probably to scope the pattern to list entries, which only the decomposer can do for a page it hasn't seen.
+- *Clean-page run (2026-11-02):* the same task without the trap, current prompt: five claims supported, no blocks, `$0.09`. Its item pattern didn't match the page heading, so the heading risk above is still untested for the other patterns the decomposer may write.
+- *Independent review of this branch (2026-11-02), fixed:*
+  - **Regex backtracking:** model-written `source`, `pattern` and `item` regexes ran unbounded, and `(a+)+$` stalled the check for seconds to minutes. Nested quantifiers are now rejected at validation (a heuristic that also drops a few harmless patterns).
+  - **Waived checks under `combine: all`:** `no_tests_disabled` returns waived without git history, which left such a claim uncertain forever. Waived is now neutral; a plan where every check is waived is waived.
+  - **The ledger-only pass** could mark a claim supported while its ADR checks hadn't run. In that pass a conjunctive claim can now be refuted but not supported.
+  - **Empty or unreadable output:** an `item` pattern that matches empty adds nothing; a pruned or non-UTF-8 stored output leaves the check uncertain instead of raising.
+- *Judge veto, decided 2026-11-02 and built:* for a `combine: all` claim whose deterministic checks all support it, the plan's model checks still run at the stop, and a calibrated T2 or T3 refutation overturns the claim. An uncalibrated tier advises as before. Test: `test_a_calibrated_judge_can_refute_a_claim_whose_checks_all_support_it`.
+- *Review finding left open:* `tool_output_items` refutes when the same quantity is written two ways ("2 x Mug" against two "Mug" rows); not fixed. A claim's model checks are not run in the ledger-only pass, only at the stop.
+- *Learning signal, built 2026-11-02:* the miner has a new pattern, `pattern_unmatched`: a required claim ended unsettled because its check's pattern found nothing to read, although the agent asserted the claim (an `<id>/agent/...` claim exists). It is keyed `<task type>/pattern_unmatched` and its rule is `decomposer.guidance`. The checks' wording is matched through `PATTERN_MISS_MARKERS` in `adr/verify/catalog.py`, and a test fails if a check's reason stops matching. On the real shop records it fires for run 1 (host in the pattern) and not for the fixed-prompt run. Not built: giving the proposer each example's regex beside the command the agent ran; and a way to try a guidance change, since the replay suite never runs the decomposer, so a candidate needs live runs in a decomposer arm.
+- Done when: the shop task's order-page claim settles without a model, "exactly" included, and an extra item refutes it. Both met, the second only on run 11 and with that noise risk.
+
+### 7.4 In-run coverage check
+- The decomposer lists requirements; T2 judges per requirement whether a claim covers it; an uncovered one becomes a required claim.
+- Run at task start in the background and again at the stop. Advise until calibrated.
+- Log the misses against hidden-test outcomes to decide when it may block.
+- Done when: it flags a requirement we deliberately leave uncovered.
+
+### 7.5 Cited evidence for model-only claims
+- At the stop, ask the agent to cite evidence for a claim only a model can settle, instead of silently advising. An interim measure until calibration.
+
+**Outside M7, but it unblocks the proof.** The published-trajectory converter (R5 source 2), so T2 and T3 can reach calibration; SWE-bench Pro failure-task selection; the eval harness fixes (`docker export | tar`, image-pull retries, long runs outside the session); multi-turn, multi-step and non-code tasks in the eval suite.
+
+**Risks.** T2 coverage verdicts may be noisy (advise-first limits the cost; we measure it). Literal-text checks miss fuzzy claims. None of it has run on real tasks yet.
+
+---
+
 ## M3, M4 and M6 roadmap
 
 The milestone diagram in the doc is embedded content I couldn't see, so these are inferred from the doc's text. Each item needs to be checked against that diagram.

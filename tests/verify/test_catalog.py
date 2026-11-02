@@ -68,6 +68,8 @@ def test_catalog_kinds_are_documented() -> None:
         "test_passes_after_change",
         "file_exists",
         "file_contains",
+        "tool_output_contains",
+        "tool_output_items",
         "changes_within",
         "decide",
         "judge",
@@ -172,7 +174,7 @@ def test_router_stops_at_the_first_settling_check(tmp_path: Path, ledger: Ledger
         _spec("test_passes_after_change", test="test_missing"),
         _spec("file_exists", path="x"),
         _spec("file_exists", path="never"),
-    )
+    ).model_copy(update={"combine": "any"})  # a fallback chain; combine=all needs every check
     s = router.settle(claim, _ctx(ledger, tmp_path))
     assert s.status == "supported" and s.verifier.model == "file_exists"
     assert s.verifier.method == "deterministic"
@@ -193,3 +195,98 @@ def test_router_ledger_only_skips_adr_checks(tmp_path: Path, ledger: Ledger) -> 
         _claim(_spec("file_exists", path="x")), _ctx(ledger, tmp_path), ledger_only=True
     )
     assert s.status == "open" and s.verifier.method == "none"
+
+
+def test_tool_output_contains() -> None:
+    ledger = Ledger()
+    event = _post("mcp__browser__get_page_text")
+    event.action.args["url"] = "https://shop.test/orders/7"
+    ledger.add(event, None)
+    texts = {"h": "Order 7: 2 x Mug, 1 x Lamp"}
+    ctx = CheckContext(ledger, read_artifact=texts.get, store_artifact=lambda t: "s")
+
+    def run(**params: object) -> str:
+        return evaluate(_spec("tool_output_contains", source="get_page_text", **params), ctx).status
+
+    assert run(pattern=r"2 x Mug") == "supported"
+    assert run(pattern=r"Lamp", expect=False) == "refuted"
+    assert run(pattern=r"Desk", expect=False) == "supported"
+    nothing = evaluate(_spec("tool_output_contains", source="WebFetch", pattern="x"), ctx)
+    assert nothing.status == "uncertain"
+
+
+def test_tool_output_items_is_exact() -> None:
+    ledger = Ledger()
+    ledger.add(_post("mcp__browser__get_page_text"), None)
+    page = {"h": "<li>2 x Mug</li><li>1 x Lamp</li>"}
+    ctx = CheckContext(ledger, read_artifact=page.get, store_artifact=lambda t: "s")
+
+    def run(*expected: str, item: str = r"(\d+ x \w+)") -> str:
+        spec = _spec(
+            "tool_output_items", source="get_page_text", item=item, expected=list(expected)
+        )
+        return evaluate(spec, ctx).status
+
+    assert run("2 x Mug", "1 x lamp") == "supported"  # case and order don't matter
+    assert run("2 x Mug") == "refuted"  # an extra item
+    assert run("2 x Mug", "1 x Lamp", "1 x Desk") == "refuted"  # a missing one
+    assert run("3 x Mug", "1 x Lamp") == "refuted"  # a wrong quantity
+    assert run("2 x Mug", item=r"(\d+ pcs)") == "uncertain"  # the pattern found nothing
+    assert run("mug x 2", "lamps x 1") == "supported"  # the page's format isn't known
+    assert run("2 pens", "1 desk") == "uncertain"  # it read something else entirely
+    named = r"(?i)(mugs?|lamps?)\W{0,5}\d+|\d+\s*x?\s*(mugs?|lamps?)"
+    assert run("mug x 2", "lamp x 1", item=named) == "uncertain"  # can't see extras
+    assert run("2 x mug", "1 x lamp", item=r"<li>[^<]*") == "supported"  # tags don't count
+    assert (
+        run("2 x mug", "1 x lamp", item=r"(?i)(?:\d+ x )?(?:mug|lamp|[a-z]+)(?=</li>)")
+        == "supported"
+    )
+    alt = r"<li>(\d+ x \w+)</li>|<b>(\w+)</b>"  # an alternation: one group is None
+    assert run("2 x mug", "1 x lamp", item=alt) == "supported"
+
+
+def test_unsafe_unreadable_and_empty_patterns_cannot_hurt() -> None:
+    import pytest
+
+    from adr.verify.catalog import UnknownCheck, validate_spec
+
+    with pytest.raises(UnknownCheck):  # catastrophic backtracking on "aaaa…!"
+        validate_spec(_spec("tool_output_contains", source="x", pattern="(a+)+$"))
+    validate_spec(_spec("tool_output_contains", source="x", pattern=r"(?i)(200|ok)\b"))
+
+    ledger = Ledger()
+    ledger.add(_post("Bash", command="curl $B/orders/1"), None)
+
+    def pruned(_: str) -> str:
+        raise FileNotFoundError
+
+    ctx = CheckContext(ledger, read_artifact=pruned, store_artifact=lambda t: "s")
+    contains = _spec("tool_output_contains", source="orders", pattern="Mug")
+    assert evaluate(contains, ctx).status == "uncertain"  # a pruned output isn't a refutation
+
+    page = {"h": "<li>2 x Mug</li>"}
+    ctx = CheckContext(ledger, read_artifact=page.get, store_artifact=lambda t: "s")
+    items = _spec("tool_output_items", source="orders", item=r"\w*", expected=["2 x Mug"])
+    assert evaluate(items, ctx).status != "refuted"  # an empty-matching pattern adds nothing
+
+
+def test_pattern_miss_reasons_match_the_markers_the_miner_reads() -> None:
+    from adr.verify.catalog import pattern_missed
+    from adr.verify.deterministic import rules
+
+    ledger = Ledger()
+    ledger.add(_post("Bash", command="curl $B/orders/1"), None)
+    ctx = CheckContext(ledger, read_artifact={"h": "<li>2 x Mug</li>"}.get, store_artifact=str)
+
+    def reason(kind: str, **params: object) -> str:
+        return evaluate(_spec(kind, **params), ctx).reason
+
+    assert pattern_missed(reason("tool_output_contains", source="nowhere", pattern="x"))
+    assert pattern_missed(
+        reason("tool_output_items", source="orders", item=r"\d+ pcs", expected=["a"])
+    )
+    assert pattern_missed(
+        reason("tool_output_items", source="orders", item=r"\w+ \w+", expected=["zzz"])
+    )
+    assert pattern_missed(rules.ran_before(ledger, "orders", "nothing").reason)
+    assert not pattern_missed("The items are exactly the expected ones.")

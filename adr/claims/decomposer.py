@@ -23,7 +23,7 @@ from adr.verify.catalog import CATALOG, SLOTS, UnknownCheck, validate_spec
 from adr.verify.evidence import SELECTORS
 from adr.verify.gateway import ModelError, StructuredModel
 
-PROMPT_VERSION = "decompose-2"
+PROMPT_VERSION = "decompose-7"
 # The checks the decomposer may pick: every catalog kind, the model tiers included.
 # A required claim only uncalibrated models can check advises and never blocks
 # (the runtime's completion check), so a model check can't block on advice.
@@ -49,6 +49,24 @@ the files the change touches. Use decide (a fast decision model) or judge (a \
 stronger model) only where no such check can settle the claim, such as whether a \
 test exercises the reported behaviour; ask one specific question and pick the \
 evidence it needs. Model checks advise until they are calibrated.
+- For a claim about what a page, response or tool showed (the order page lists \
+exactly these items, the request returned 200), use tool_output_contains with \
+the literal values from the request, not a model. source matches the tool name \
+and its arguments (a URL); do tells the agent to open or fetch that page and read \
+it, since the check can only read what the agent's own tool calls returned.
+- For "exactly these items and nothing else", add tool_output_items beside it: item is \
+a regex whose matches are the items on the page, expected the full list as the page \
+would show it (quantities included). item must match ANY item on the page, never \
+just the expected ones (no mug|lamp): a pattern built from the expected words can't \
+see an extra item, and the check refuses it. You can't see the page, so write item \
+for its likeliest generic format (a list entry, a row, "<n> x <name>") and keep it \
+loose, without ^ or $ anchors (a page may be one line); if it finds nothing the check \
+stays uncertain.
+- Patterns over commands (source, and first and then in ran_before) must survive how \
+agents write them: a shell command often keeps the host in a variable (curl \
+$BASE/cart), so match the path alone, never the host. Make each pattern specific \
+enough that a neighbouring path doesn't match it: /orders/\\d+ for an order page, \
+since /order also matches /orders/1.
 - Besides the claims the request states, add failure-mode claims: the specific ways \
 this task could go wrong (a boundary input, a broken neighbour, a proof test that \
 tests the wrong thing), each with a check that would show it didn't. Put a label in \

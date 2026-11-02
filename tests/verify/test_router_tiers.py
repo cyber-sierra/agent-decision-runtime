@@ -189,3 +189,103 @@ def test_a_malformed_reply_is_uncertain_not_a_crash() -> None:
     tiers = _tiers(judge=Judge(FakeModel(broken)))
     s = router.settle(_claim("judge"), _ctx(), tiers=tiers)
     assert s.status == "uncertain" and "T3 failed" in s.reason
+
+
+def test_a_claim_that_combines_all_needs_every_deterministic_check() -> None:
+    from adr.core.events import Action, ActionResult, DecisionEvent
+    from adr.verify.deterministic.ledger import Ledger as L
+
+    ledger = L()
+    event = DecisionEvent(
+        run_id="r", harness="replay", adapter_version="0", checkpoint="post_action",
+        capability="observe", deadline_ms=1000,
+        action=Action(tool="Bash", args={"command": "curl $B/orders/1"}),
+        result=ActionResult(exit_code=0, output_refs=["h"]),
+    )  # fmt: skip
+    ledger.add(event, None)
+    ctx = CheckContext(ledger, read_artifact={"h": "2 x Mug"}.get, store_artifact=lambda t: "s")
+
+    def contains(pattern: str) -> CheckSpec:
+        params = {"source": "orders", "pattern": pattern}
+        return CheckSpec(kind="tool_output_contains", params=params, description="")
+
+    def claim(combine: str, *patterns: str) -> Claim:
+        c = _claim()
+        return c.model_copy(
+            update={"combine": combine, "check_plan": [contains(p) for p in patterns]}
+        )
+
+    assert router.settle(claim("all", "Mug", "Mug"), ctx).status == "supported"
+    # The first check holds, the second doesn't: before, the first one settled it.
+    assert router.settle(claim("all", "Mug", "Lamp"), ctx).status == "refuted"
+    assert router.settle(claim("any", "Mug", "Lamp"), ctx).status == "supported"
+    # An uncertain check keeps the claim uncertain; a check that holds can't settle it.
+    unseen = CheckSpec(
+        kind="tool_output_contains", params={"source": "nothing", "pattern": "x"}, description=""
+    )
+    pending = claim("all", "Mug").model_copy(update={"check_plan": [contains("Mug"), unseen]})
+    assert router.settle(pending, ctx).status == "uncertain"
+
+
+def test_all_checks_ignore_a_waived_check_and_wait_for_the_adr_pass() -> None:
+    from adr.core.events import Action, ActionResult, DecisionEvent
+
+    ledger = Ledger()
+    event = DecisionEvent(
+        run_id="r", harness="replay", adapter_version="0", checkpoint="post_action",
+        capability="observe", deadline_ms=1000,
+        action=Action(tool="Bash", args={"command": "curl $B/orders/1"}),
+        result=ActionResult(exit_code=0, output_refs=["h"]),
+    )  # fmt: skip
+    ledger.add(event, None)
+    ctx = CheckContext(ledger, read_artifact={"h": "2 x Mug"}.get, store_artifact=lambda t: "s")
+    hold = CheckSpec(
+        kind="tool_output_contains", params={"source": "orders", "pattern": "Mug"}, description=""
+    )
+    waived = CheckSpec(kind="no_tests_disabled", params={}, description="")  # no git: waived
+    plan = _claim().model_copy(update={"combine": "all", "check_plan": [hold, hold, waived]})
+    # The full pass: the waived check is neutral, the rest hold.
+    assert router.settle(plan, ctx).status == "supported"
+    # The ledger-only pass can't support a claim whose ADR check hasn't run.
+    assert router.settle(plan, ctx, ledger_only=True).status != "supported"
+    only_waived = plan.model_copy(update={"check_plan": [waived, waived]})
+    assert router.settle(only_waived, ctx).status == "waived"
+
+
+def test_a_calibrated_judge_can_refute_a_claim_whose_checks_all_support_it() -> None:
+    import json
+
+    from adr.core.events import Action, ActionResult, DecisionEvent
+
+    ledger = Ledger()
+    event = DecisionEvent(
+        run_id="r", harness="replay", adapter_version="0", checkpoint="post_action",
+        capability="observe", deadline_ms=1000,
+        action=Action(tool="Bash", args={"command": "curl $B/orders/1"}),
+        result=ActionResult(exit_code=0, output_refs=["h"]),
+    )  # fmt: skip
+    ledger.add(event, None)
+    ctx = CheckContext(
+        ledger, request="r", read_artifact={"h": "2 x Mug"}.get, store_artifact=lambda t: "s"
+    )
+    hold = CheckSpec(
+        kind="tool_output_contains", params={"source": "orders", "pattern": "Mug"}, description=""
+    )
+    ask = CheckSpec(kind="judge", params=Q, description="")
+    claim = _claim().model_copy(update={"combine": "all", "check_plan": [hold, hold, ask]})
+
+    def refute(system: str, prompt: str, schema: object) -> dict[str, object]:
+        packet = json.loads(prompt.split("Evidence packet (JSON):\n", 1)[1])
+        cited = [i["hash"] for i in packet["items"]]
+        return {"choice": "refuted", "probability": 0.02, "reason": "No.", "evidence_hashes": cited}
+
+    def tiers(calibrated: bool) -> router.ModelTiers:
+        return _tiers(
+            judge=Judge(FakeModel(refute)),
+            thresholds={"evidence_validity": (0.95, 0.8)},
+            calibrate=lambda model, version, kind, raw: (raw, calibrated, calibrated),
+        )
+
+    assert router.settle(claim, ctx, tiers=tiers(True)).status == "refuted"
+    s = router.settle(claim, ctx, tiers=tiers(False))  # uncalibrated: advice only
+    assert s.status == "supported" and s.model_calls

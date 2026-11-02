@@ -23,6 +23,7 @@ import fnmatch
 import hashlib
 import re
 import subprocess
+from collections import Counter
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from pathlib import Path
@@ -33,7 +34,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_valida
 from adr.core.claims import EvidenceRef
 from adr.core.verdict import CheckSpec
 from adr.verify.deterministic import rules
-from adr.verify.deterministic.ledger import Ledger
+from adr.verify.deterministic.ledger import ActionRecord, Ledger
 from adr.verify.deterministic.rules import RuleResult, matches_test
 from adr.verify.deterministic.runner import NotAllowed, run_read_only
 from adr.verify.evidence import validate_selector
@@ -78,6 +79,41 @@ class FileContainsParams(_Params):
     path: str
     pattern: str  # a regular expression
     expect: bool = True  # False: the pattern must be absent
+
+
+# shortcut: a nested quantifier such as (a+)+ is rejected as a whole, which also drops
+# a few harmless patterns; the stdlib re has no timeout, so upgrade to a bounded
+# matcher if a real pattern needs one.
+_NESTED_QUANTIFIER = re.compile(r"\((?:[^()\\]|\\.)*[+*](?:[^()\\]|\\.)*\)[+*{]")
+
+
+def _safe_regex(pattern: str) -> str:
+    re.compile(pattern)
+    if _NESTED_QUANTIFIER.search(pattern):
+        raise ValueError(f"{pattern!r}: nested quantifiers can run forever on some output")
+    return pattern
+
+
+class ToolOutputParams(_Params):
+    source: str  # a regular expression over the action text: the tool name and its args
+    pattern: str  # a regular expression over that action's output
+    expect: bool = True  # False: the pattern must be absent
+
+    @field_validator("source", "pattern")
+    @classmethod
+    def _regex(cls, pattern: str) -> str:
+        return _safe_regex(pattern)
+
+
+class ToolOutputItemsParams(_Params):
+    source: str  # as for tool_output_contains
+    item: str  # a regex; each match in the output is one item (the first group if it has one)
+    expected: list[str] = Field(min_length=1)  # the items that must be there, and no others
+
+    @field_validator("source", "item")
+    @classmethod
+    def _regex(cls, pattern: str) -> str:
+        return _safe_regex(pattern)
 
 
 class ChangesWithinParams(_Params):
@@ -231,6 +267,108 @@ def _file_contains(p: FileContainsParams, ctx: CheckContext) -> RuleResult:
                 + (f"matched: {snippet}" if found else "no match"),
                 "supports" if ok else "refutes",
                 f"{what} the pattern",
+            )
+        ],
+    )
+
+
+def _read_output(ctx: CheckContext, call: ActionRecord) -> str | None:
+    """A call's stored output, or None when it was pruned or isn't text."""
+    assert ctx.read_artifact and call.artifact_hash
+    try:
+        return ctx.read_artifact(call.artifact_hash)
+    except (OSError, KeyError, UnicodeDecodeError):
+        return None
+
+
+def _tool_output_contains(p: ToolOutputParams, ctx: CheckContext) -> RuleResult:
+    """What a tool call returned (a page read, a fetch, a request's response). The
+    latest call matching ``source`` is the one checked, since earlier ones may show
+    a state the agent has since changed. With no such call the check is uncertain
+    and goes to the agent as a required check: the agent must go and read it."""
+    calls = [a for a in ctx.ledger.actions if a.artifact_hash and re.search(p.source, a.text)]
+    if not calls or ctx.read_artifact is None:
+        return RuleResult("uncertain", f"No tool call matching /{p.source}/ has been seen.")
+    call = calls[-1]
+    assert call.artifact_hash  # the filter above keeps only calls with stored output
+    output = _read_output(ctx, call)
+    if output is None:
+        return RuleResult("uncertain", f"The output of `{call.text[:80]}` can't be read.")
+    match = re.search(p.pattern, output)
+    ok = (match is not None) == p.expect
+    what = "contains" if match else "does not contain"
+    return RuleResult(
+        "supported" if ok else "refuted",
+        f"The output of `{call.text[:80]}` {what} /{p.pattern}/.",
+        [
+            EvidenceRef(
+                artifact_hash=call.artifact_hash,
+                kind="command_output",
+                stance="supports" if ok else "refutes",
+                note=f"{what} the pattern",
+            )
+        ],
+    )
+
+
+def _norm(item: str) -> str:
+    """An item as its sorted lower-case words with a plural "s" dropped, so "2 x Mug",
+    "mug x 2" and "2 x mugs" are one item: the decomposer can't see the page's format."""
+    text = re.sub(r"<[^>]*>", " ", item.lower())  # a pattern may include the tag around an item
+    words = (w[:-1] if len(w) > 2 and w.endswith("s") else w for w in re.findall(r"\w+", text))
+    return " ".join(sorted(words))
+
+
+def _tool_output_items(p: ToolOutputItemsParams, ctx: CheckContext) -> RuleResult:
+    """ "Exactly these items": the items found in a tool call's output equal the
+    expected ones, as a multiset, so an extra item or a wrong quantity refutes. The
+    decomposer can't see the page, so an ``item`` pattern that finds nothing leaves
+    the check uncertain, never refuted."""
+    calls = [a for a in ctx.ledger.actions if a.artifact_hash and re.search(p.source, a.text)]
+    if not calls or ctx.read_artifact is None:
+        return RuleResult("uncertain", f"No tool call matching /{p.source}/ has been seen.")
+    call = calls[-1]
+    assert call.artifact_hash  # the filter above keeps only calls with stored output
+    # A pattern built from the expected words (mug|lamp) can't see an extra item.
+    stems = {w for e in p.expected for w in _norm(e).split() if not w.isdigit() and len(w) > 2}
+    generic = re.search(r"\\w|\[[^\]]*a-z|\[\^|\.[*+]", p.item)  # a class that matches any name
+    if stems and not generic and all(w in p.item.lower() for w in stems):
+        return RuleResult(
+            "uncertain",
+            f"/{p.item}/ names the expected items, so it can't show an extra one;"
+            " the pattern must match any item on the page.",
+        )
+    output = _read_output(ctx, call)
+    if output is None:
+        return RuleResult("uncertain", f"The output of `{call.text[:80]}` can't be read.")
+    texts = (
+        next((g for g in m.groups() if g), m.group(0)) if m.re.groups else m.group(0)
+        for m in re.finditer(p.item, output)
+    )
+    found = [n for t in texts if (n := _norm(t))]  # a pattern that matches empty adds nothing
+    if not found:
+        return RuleResult("uncertain", f"/{p.item}/ found no items in the output.")
+    want, got = Counter(map(_norm, p.expected)), Counter(found)
+    if not want & got:  # nothing in common: the pattern read something else
+        return RuleResult(
+            "uncertain", f"/{p.item}/ found {sorted(got)}, none of the expected items."
+        )
+    ok = want == got
+    reason = (
+        "The items are exactly the expected ones."
+        if ok
+        else f"Missing: {sorted((want - got).elements())};"
+        f" unexpected: {sorted((got - want).elements())}."
+    )
+    return RuleResult(
+        "supported" if ok else "refuted",
+        reason,
+        [
+            EvidenceRef(
+                artifact_hash=call.artifact_hash,
+                kind="command_output",
+                stance="supports" if ok else "refutes",
+                note=reason,
             )
         ],
     )
@@ -434,6 +572,22 @@ CATALOG: dict[str, CheckKind] = {
             "A file in the working directory matches (or, with expect=false, lacks) a regex.",
         ),
         CheckKind(
+            "tool_output_contains",
+            "ledger",
+            ToolOutputParams,
+            _tool_output_contains,
+            "The latest tool call matching source (a page read, fetch or request) returned"
+            " output that matches (or, with expect=false, lacks) a regex.",
+        ),
+        CheckKind(
+            "tool_output_items",
+            "ledger",
+            ToolOutputItemsParams,
+            _tool_output_items,
+            "The items in the latest matching tool output (one per match of the item regex)"
+            " equal expected exactly: none missing, none extra, quantities included.",
+        ),
+        CheckKind(
             "changes_within",
             "adr",
             ChangesWithinParams,
@@ -456,6 +610,22 @@ CATALOG: dict[str, CheckKind] = {
         ),
     ]
 }
+
+
+# What a check says when its pattern found nothing to read, as opposed to the agent
+# not having done the thing. The learning loop's miner matches on these, so a test
+# keeps each check's wording in step with them.
+PATTERN_MISS_MARKERS = (
+    "No tool call matching",  # tool_output_*: no call's text matched source
+    "found no items",  # tool_output_items: the item pattern matched nothing
+    "none of the expected items",  # tool_output_items: it read something else
+    "names the expected items",  # tool_output_items: it can't see extras
+    "has run yet",  # ran_before: no action matched the step's pattern
+)
+
+
+def pattern_missed(reason: str) -> bool:
+    return any(marker in reason for marker in PATTERN_MISS_MARKERS)
 
 
 def model_only(kinds: Iterable[str]) -> bool:

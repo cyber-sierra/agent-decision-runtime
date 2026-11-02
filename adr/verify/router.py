@@ -179,6 +179,75 @@ def _run_model(
     return call, reason
 
 
+def _all_checks(claim: Claim, ctx: CheckContext, ledger_only: bool) -> Settlement | None:
+    """A claim whose checks must all hold (``combine: all``): one refuted check
+    refutes it, and it is supported only when every ledger and ADR check supports it.
+    Without this the first decisive check settled the claim and the rest, such as
+    "and nothing else", never ran. Model checks stay a fallback in settle(): they
+    advise until calibrated, so they don't hold a deterministic claim back. Returns
+    None when this doesn't decide the claim."""
+    kinds = [(s, CATALOG[s.kind]) for s in claim.check_plan if CATALOG[s.kind].runs != "model"]
+    # In the ledger-only pass the ADR checks don't run, so it can refute but not support.
+    skipped = ledger_only and any(k.runs != "ledger" for _, k in kinds)
+    if ledger_only:
+        kinds = [(s, k) for s, k in kinds if k.runs == "ledger"]
+    if len(kinds) < 2 and not (skipped and kinds):
+        return None  # one check: nothing to combine
+    evidence: list[EvidenceRef] = []
+    reasons: list[str] = []
+    verifier = VerifierInfo(method="none")
+    for spec, kind in kinds:
+        result = evaluate(spec, ctx)
+        info = VerifierInfo(
+            method="ledger" if kind.runs == "ledger" else "deterministic",
+            model=spec.kind,
+            version=DETERMINISTIC_VERSION,
+        )
+        if result.status == "refuted":
+            return Settlement("refuted", result.reason, result.evidence, info)
+        if result.status == "waived":
+            continue  # the check says it doesn't apply here: it neither holds nor blocks
+        if result.status != "supported":
+            return None  # settle() reports the first uncertain check and what it needs
+        verifier = info
+        evidence += result.evidence
+        reasons.append(result.reason)
+    if skipped:
+        return None
+    if not reasons:  # every check said it doesn't apply
+        return Settlement("waived", "No check applies here.", [], verifier)
+    return Settlement("supported", " ".join(reasons), evidence, verifier)
+
+
+def _model_veto(claim: Claim, ctx: CheckContext, tiers: ModelTiers, held: Settlement) -> Settlement:
+    """Deterministic checks all support a ``combine: all`` claim, but a model check in
+    its plan can still refute it: only a calibrated tier returns a refutation, so an
+    uncalibrated one advises and never overturns what the checks showed."""
+    calls: list[ModelCall] = []
+    for spec in (s for s in claim.check_plan if CATALOG[s.kind].runs == "model"):
+        call, reason = _run_model(claim, spec, ctx, tiers)
+        if call is None:
+            continue
+        calls.append(call)
+        if call.status == "refuted":
+            ref = EvidenceRef(
+                artifact_hash=call.packet_hash,
+                kind="evidence_packet",
+                stance="refutes",
+                note=f"{call.tier} verdict",
+            )
+            return Settlement(
+                "refuted",
+                reason,
+                [ref],
+                call.verifier,
+                confidence=call.calibrated,
+                model_calls=calls,
+            )
+    held.model_calls = calls
+    return held
+
+
 def settle(
     claim: Claim,
     ctx: CheckContext,
@@ -190,6 +259,16 @@ def settle(
     ``ledger_only`` skips checks ADR would run itself, for cheap re-settling after
     every tool result; the full plan, model tiers included, runs at pre-completion.
     """
+    if claim.combine == "all" and (conjunction := _all_checks(claim, ctx, ledger_only)):
+        if conjunction.status == "supported" and tiers is not None and not ledger_only:
+            return _model_veto(claim, ctx, tiers, conjunction)
+        return conjunction
+    # Two or more deterministic checks that must all hold: below, only a refutation
+    # settles the claim. A check that holds can't speak for the ones still uncertain.
+    conjunctive = (
+        claim.combine == "all"
+        and sum(CATALOG[s.kind].runs != "model" for s in claim.check_plan) >= 2
+    )
     first_uncertain: tuple[str, VerifierInfo, float | None] | None = None
     required: list[CheckSpec] = []
     calls: list[ModelCall] = []
@@ -229,7 +308,9 @@ def settle(
             version=DETERMINISTIC_VERSION,
         )
         # waived: the check's own rule says it doesn't apply here (no git history).
-        if result.status in ("supported", "refuted", "waived"):
+        if result.status == "refuted" or (
+            result.status in ("supported", "waived") and not conjunctive
+        ):
             return Settlement(
                 result.status, result.reason, result.evidence, verifier, model_calls=calls
             )

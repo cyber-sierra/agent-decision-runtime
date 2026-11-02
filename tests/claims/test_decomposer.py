@@ -274,3 +274,10 @@ def test_the_prompt_lists_the_policys_failure_modes() -> None:
     prompt = build_prompt("Fix pagination.", "bugfix", [], [], limits)
     assert "Failure-mode categories (labels):" in prompt and "- boundary:" in prompt
     assert "failure_mode" in output_schema()["properties"]["claims"]["items"]["required"]
+
+
+def test_prompt_offers_tool_output_checks() -> None:
+    from adr.claims.decomposer import SYSTEM, _catalog_text
+
+    assert "tool_output_contains(" in _catalog_text()
+    assert "tool_output_contains" in SYSTEM

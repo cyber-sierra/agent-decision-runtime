@@ -305,6 +305,11 @@ class _RunContext:
     # R8: how far the harness's transcript has been read, and turns recorded so far.
     transcript_offset: int = 0
     turns: int = 0
+    # Claims an advisory named that haven't been settled since; a claim that later
+    # settles as supported is recorded as followed (tier "advisory").
+    advised: set[str] = field(default_factory=set)
+    # Earlier claims a follow-up request withdrew, per T2: asked about once at a stop.
+    withdrawn: list[Claim] = field(default_factory=list)
 
 
 class Runtime:
@@ -687,6 +692,8 @@ class Runtime:
         if answer.choice == "refuted":
             for changed in ctx.graph.demote(claim.id):
                 self.store.record_claim(changed)
+            if tier == "still_wanted":
+                ctx.withdrawn.append(claim)
 
     def _critic_challenge(self, event: DecisionEvent, run: RunState, ctx: _RunContext) -> bool:
         """The critic's one challenge, when ADR would let the agent stop: each
@@ -1093,6 +1100,19 @@ class Runtime:
         supported = len(required) - len(unsatisfied)
 
         if not gaps:
+            if ctx.withdrawn:
+                # T2 is uncalibrated, so a wrong "no" would silently drop a real
+                # requirement: put it to the user once, at the stop.
+                withdrawn, ctx.withdrawn = ctx.withdrawn, []
+                return Verdict(
+                    decision="ask_human",
+                    feedback="Before finishing, ask the user whether they still want: "
+                    + "; ".join(c.text for c in withdrawn)
+                    + ". Their later request may have withdrawn it, so ADR stopped"
+                    " requiring it.",
+                    record_id=new_id(),
+                    claim_ids=[c.id for c in withdrawn],
+                ), []
             if self.critic is not None and not ctx.challenged and run.paid_calls_allowed:
                 ctx.challenged = True  # one round: objections are never challenged again
                 if self._critic_challenge(event, run, ctx):
@@ -1250,6 +1270,7 @@ class Runtime:
         level = effective_level(event.capability, run.capability)
         proposed, hits = self._decide(event, run, raw_output, level)
         verdict = downgrade(proposed, level)
+        self._track_advisories(run, self._contexts[run.run_id], verdict)
         status_line = self._user_status(event, self._contexts[run.run_id], run.capability)
         if status_line is not None:
             verdict = verdict.model_copy(update={"user_status": status_line})
@@ -1268,6 +1289,23 @@ class Runtime:
         return verdict
 
     __call__ = handle
+
+    def _track_advisories(self, run: RunState, ctx: _RunContext, verdict: Verdict) -> None:
+        """Record when a claim an earlier advisory named is now supported. No row means
+        the advice was not (yet) followed."""
+        for claim_id in sorted(ctx.advised):
+            if ctx.graph.get(claim_id).status in ("supported", "waived"):
+                ctx.advised.discard(claim_id)
+                self.store.record_check(
+                    run_id=run.run_id,
+                    claim_id=claim_id,
+                    tier="advisory",
+                    method="followed",
+                    result="supported after advice",
+                )
+        if verdict.decision == "advise":
+            known = {c.id for c in ctx.graph}
+            ctx.advised.update(c for c in verdict.claim_ids if c in known)
 
     def status(self, run_id: str) -> dict[str, Any] | None:
         run = self.store.get_run(run_id)
