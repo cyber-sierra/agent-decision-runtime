@@ -513,7 +513,7 @@ Each phase runs with `--max-budget-usd` per run and a per-run `cost_cap_usd`, an
 ### 7.3 Non-code checks over the tool log
 - Normalize browser, fetch and `curl` results into typed evidence (page text; request with status and body).
 - *Built 2026-11-02:* one general check kind, `tool_output_contains` (a regex over the latest matching call's output, `expect=false` for absence). It covers page text and status codes as text; typed `response_status` and `json_path_equals` stay out until a case needs them. The decomposer sees it automatically, since it picks from the whole catalog.
-- When no action read the page or response, the feedback says to read it, and the check runs on that output. ADR never calls tools itself.
+- *Built 2026-11-02:* the decomposer prompt (`decompose-3`) tells the model to use `tool_output_contains` for claims about what a page or response showed, with literal values from the request, and to word `do` as "open or fetch that page and read it". That `do` is the feedback when no matching call exists. ADR never calls tools itself.
 - Done when: the browser shop task's order-page claim settles without a model. Fuzzy claims stay with models.
 
 ### 7.4 In-run coverage check

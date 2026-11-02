@@ -23,7 +23,7 @@ from adr.verify.catalog import CATALOG, SLOTS, UnknownCheck, validate_spec
 from adr.verify.evidence import SELECTORS
 from adr.verify.gateway import ModelError, StructuredModel
 
-PROMPT_VERSION = "decompose-2"
+PROMPT_VERSION = "decompose-3"
 # The checks the decomposer may pick: every catalog kind, the model tiers included.
 # A required claim only uncalibrated models can check advises and never blocks
 # (the runtime's completion check), so a model check can't block on advice.
@@ -49,6 +49,11 @@ the files the change touches. Use decide (a fast decision model) or judge (a \
 stronger model) only where no such check can settle the claim, such as whether a \
 test exercises the reported behaviour; ask one specific question and pick the \
 evidence it needs. Model checks advise until they are calibrated.
+- For a claim about what a page, response or tool showed (the order page lists \
+exactly these items, the request returned 200), use tool_output_contains with \
+the literal values from the request, not a model. source matches the tool name \
+and its arguments (a URL); do tells the agent to open or fetch that page and read \
+it, since the check can only read what the agent's own tool calls returned.
 - Besides the claims the request states, add failure-mode claims: the specific ways \
 this task could go wrong (a boundary input, a broken neighbour, a proof test that \
 tests the wrong thing), each with a check that would show it didn't. Put a label in \
