@@ -506,9 +506,10 @@ Each phase runs with `--max-budget-usd` per run and a per-run `cost_cap_usd`, an
 
 ### 7.2 Decision outcomes
 - *Already built (found 2026-11-02):* `adr/intervene/guardrails.py` turns a repeat block with no new evidence into `ask_human` (when the level allows), caps consecutive blocks per claim and blocks per run, and the gate already asks for irreversible actions (`adr/runtime.py`). So the stuck-loop ask exists; what is missing is the rest of the rule.
-- Add: ask for an ambiguous or withdrawn requirement, and for a high-stakes claim only an uncalibrated model settled.
-- Record, per advisory, whether the agent acted on it.
-- Done when: tests cover each case.
+- *Built 2026-11-02:* a follow-up that T2 says withdraws an earlier open claim still demotes it, and the stop now puts it to the user once (`ask_human`, delivered as a block below the ask level, with "ask the user whether they still want ..." as the feedback). Test: `test_an_earlier_claim_the_user_withdraws_stops_blocking`.
+- *Built 2026-11-02:* when a claim an advisory named later settles as supported, a check row `tier=advisory, method=followed` is recorded. No row means the advice was not followed (yet). Test: `test_a_claim_settled_after_advice_is_recorded_as_followed`.
+- *Left out:* asking for a high-stakes claim only an uncalibrated model settled. There is no definition of high stakes, and with no model calibrated it would fire on almost everything. Revisit after 7.5 shows how often the case occurs.
+- Done when: both tests pass. They do.
 
 ### 7.3 Non-code checks over the tool log
 - Normalize browser, fetch and `curl` results into typed evidence (page text; request with status and body).

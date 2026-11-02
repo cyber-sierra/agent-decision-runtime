@@ -107,6 +107,10 @@ def test_an_earlier_claim_the_user_withdraws_stops_blocking(
     [asked] = _checks(s.rt, "still_wanted")
     assert asked["claim_id"] == "s/d/retry" and asked["result"].startswith("refuted")
     s.prove_template_claims()
+    # T2 is uncalibrated, so the withdrawal is put to the user once, then not again.
+    asked_user = s.stop()
+    assert asked_user.downgraded_from == "ask_human" and "still want" in (asked_user.feedback or "")
+    assert asked_user.claim_ids == ["s/d/retry"]
     assert s.stop().decision == "allow"
 
 

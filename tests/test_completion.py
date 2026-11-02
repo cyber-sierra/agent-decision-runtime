@@ -394,3 +394,25 @@ def test_an_allowed_stop_records_the_outcome(runtime: Runtime) -> None:
     for step in read_trajectory(TRAJ / "bugfix_reproduced_then_passes.jsonl"):
         s.send(step)
     assert runtime.store.get_run("s1")["outcome"] == "stopped (allow)"
+
+
+def test_a_claim_settled_after_advice_is_recorded_as_followed(runtime: Runtime) -> None:
+    s = Session(runtime)
+    for step in list(read_trajectory(TRAJ / "bugfix_reproduced_then_passes.jsonl"))[:5]:
+        s.send(step)
+    s.bash(
+        "pytest tests/test_dates.py::test_parse_z_suffix -q",
+        "tests/test_dates.py::test_parse_z_suffix PASSED\n1 passed in 0.1s\n",
+        0,
+    )
+    msg = "Fixed parse_date; test_parse_z_suffix now passes. I could not run the full suite."
+    assert s.stop(msg).decision == "advise"
+
+    def rows() -> list[dict[str, Any]]:
+        return [c for c in s.rt.store.checks_for_run("s1") if c["tier"] == "advisory"]
+
+    assert rows() == []  # advised, not yet followed
+    s.bash("pytest -q", "tests/test_dates.py::test_parse_z_suffix PASSED\n9 passed in 1.0s", 0)
+    assert s.stop("Fixed; the full suite passes.").decision == "allow"
+    [row] = rows()
+    assert row["method"] == "followed" and row["claim_id"].endswith("existing_tests_still_pass")
