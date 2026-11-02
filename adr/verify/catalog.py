@@ -612,6 +612,22 @@ CATALOG: dict[str, CheckKind] = {
 }
 
 
+# What a check says when its pattern found nothing to read, as opposed to the agent
+# not having done the thing. The learning loop's miner matches on these, so a test
+# keeps each check's wording in step with them.
+PATTERN_MISS_MARKERS = (
+    "No tool call matching",  # tool_output_*: no call's text matched source
+    "found no items",  # tool_output_items: the item pattern matched nothing
+    "none of the expected items",  # tool_output_items: it read something else
+    "names the expected items",  # tool_output_items: it can't see extras
+    "has run yet",  # ran_before: no action matched the step's pattern
+)
+
+
+def pattern_missed(reason: str) -> bool:
+    return any(marker in reason for marker in PATTERN_MISS_MARKERS)
+
+
 def model_only(kinds: Iterable[str]) -> bool:
     """Whether checks of these kinds can only be settled by a model tier. Until that
     model is calibrated such a claim advises and never blocks (the runtime's

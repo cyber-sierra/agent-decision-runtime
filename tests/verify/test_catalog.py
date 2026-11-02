@@ -268,3 +268,25 @@ def test_unsafe_unreadable_and_empty_patterns_cannot_hurt() -> None:
     ctx = CheckContext(ledger, read_artifact=page.get, store_artifact=lambda t: "s")
     items = _spec("tool_output_items", source="orders", item=r"\w*", expected=["2 x Mug"])
     assert evaluate(items, ctx).status != "refuted"  # an empty-matching pattern adds nothing
+
+
+def test_pattern_miss_reasons_match_the_markers_the_miner_reads() -> None:
+    from adr.verify.catalog import pattern_missed
+    from adr.verify.deterministic import rules
+
+    ledger = Ledger()
+    ledger.add(_post("Bash", command="curl $B/orders/1"), None)
+    ctx = CheckContext(ledger, read_artifact={"h": "<li>2 x Mug</li>"}.get, store_artifact=str)
+
+    def reason(kind: str, **params: object) -> str:
+        return evaluate(_spec(kind, **params), ctx).reason
+
+    assert pattern_missed(reason("tool_output_contains", source="nowhere", pattern="x"))
+    assert pattern_missed(
+        reason("tool_output_items", source="orders", item=r"\d+ pcs", expected=["a"])
+    )
+    assert pattern_missed(
+        reason("tool_output_items", source="orders", item=r"\w+ \w+", expected=["zzz"])
+    )
+    assert pattern_missed(rules.ran_before(ledger, "orders", "nothing").reason)
+    assert not pattern_missed("The items are exactly the expected ones.")

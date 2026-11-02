@@ -18,6 +18,10 @@ four patterns, once per run each:
   model's last verdict on a required claim said supported (or refuted), and the
   hidden tests disagreed. Advisory or not, it is what the model would decide.
 - ``model_abstained``: its last verdict was undecided, whatever the outcome.
+- ``pattern_unmatched``: a required claim ended unsettled because its check's
+  pattern found nothing to read ("No tool call matching ...", "found no items"),
+  although the agent asserted the claim. The decomposer's pattern didn't fit what the
+  agent did. Keyed by task type; the rule is the decomposer's guidance.
 - ``critic_objection_upheld``: the critic's objection to a claim was confirmed by
   its check. Keyed by the claim it targeted: that claim's checks missed it.
 
@@ -49,7 +53,7 @@ from adr.eval.regression import interventions
 from adr.eval.runner import RunResult
 from adr.policy.store import load_policy
 from adr.record.store import RecordStore
-from adr.verify.catalog import unsettled_model_only
+from adr.verify.catalog import pattern_missed, unsettled_model_only
 from adr.verify.labelling import last_verdicts
 
 PatternKind = Literal[
@@ -62,6 +66,7 @@ PatternKind = Literal[
     "model_refuted_but_passed",
     "model_abstained",
     "critic_objection_upheld",
+    "pattern_unmatched",
     "mode_caught",
     "mode_absent_in_miss",
     "mode_emerging",
@@ -101,6 +106,8 @@ def _rule(key: str) -> str:
         return f"required_claims.{parts[0]}.{parts[2]}"
     if key.startswith("mode:"):
         return "decomposer.failure_modes"
+    if key.endswith("/pattern_unmatched"):
+        return "decomposer.guidance"
     if key.endswith("/coverage"):
         return f"required_claims.{parts[0]}"
     if key.endswith("/risk_gate"):
@@ -125,6 +132,7 @@ def mine_run(
         model = [v for v in last_verdicts(store) if v["run_id"] == result.run_id]
         objections = store.objections_for_run(result.run_id)
         history = store.claim_history(result.run_id)
+        checks = store.checks_for_run(result.run_id)
     finally:
         store.close()
     by_id = {c["id"]: c for c in claims}
@@ -157,6 +165,16 @@ def mine_run(
             add("supported_but_failed", claim["template_key"])
         elif claim["status"] in ("open", "uncertain"):
             add("unchecked_claim", claim["template_key"])
+    last_ledger = {c["claim_id"]: c["result"] for c in checks if c["tier"] == "ledger"}
+    for claim in claims:
+        asserted = any(i.startswith(claim["id"] + "/agent/") for i in by_id)
+        if (
+            claim["required"]
+            and claim["status"] in ("open", "uncertain")
+            and asserted
+            and pattern_missed(last_ledger.get(claim["id"], ""))
+        ):
+            add("pattern_unmatched", f"{task_type}/pattern_unmatched")
     for v in model:
         claim = by_id.get(v["claim_id"])
         if claim is None or not claim["required"]:

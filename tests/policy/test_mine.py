@@ -284,3 +284,43 @@ def test_existing_patterns_count_per_failure_mode(tmp_path: Path) -> None:
     assert (
         found[("false_intervention", "bugfix/state/mode:scope_creep")] == "decomposer.failure_modes"
     )
+
+
+def test_a_pattern_that_found_nothing_is_mined_only_when_the_agent_asserted_the_claim(
+    tmp_path: Path,
+) -> None:
+    def run(run_id: str, asserted: bool) -> RunResult:
+        result = _run(tmp_path, run_id, True, {}, [])
+        store = RecordStore(Path(result.run_dir) / ".adr" / "record.sqlite")
+        try:
+            claim = Claim(
+                id=f"{run_id}/d/c1",
+                run_id=run_id,
+                text="Cart got 2 mugs",
+                kind="outcome",
+                source="request",
+                required=True,
+                risk="high",
+                template_key="browse/outcome/decomposed:c1",
+            )
+            for c in [claim, claim.model_copy(update={"status": "uncertain"})]:
+                store.record_claim(c)
+            if asserted:
+                said = claim.model_copy(
+                    update={"id": f"{run_id}/d/c1/agent/a1/0", "required": False, "text": "Done."}
+                )
+                store.record_claim(said)
+            store.record_check(
+                run_id=run_id,
+                claim_id=claim.id,
+                tier="ledger",
+                method="ledger",
+                result="uncertain: No tool call matching /curl.*:8765/cart/ has been seen.",
+            )
+        finally:
+            store.close()
+        return result
+
+    key = ("pattern_unmatched", "browse/pattern_unmatched")
+    assert mine_run(run("a", True))[key] == "decomposer.guidance"
+    assert key not in mine_run(run("b", False))  # the agent never did it: not the pattern's fault
