@@ -82,7 +82,7 @@ def test_scripts_are_executable() -> None:
 def test_commands_call_real_subcommands() -> None:
     subcommands = _subcommands()
     names = sorted(p.stem for p in (PLUGIN / "commands").glob("*.md"))
-    assert names == ["level", "report", "setup", "status", "why"]
+    assert names == ["accept", "level", "report", "setup", "status", "why"]
     for path in (PLUGIN / "commands").glob("*.md"):
         for sub in re.findall(r"scripts/run\.sh\"? (\w+)", path.read_text()):
             # `report` comes from a parallel change; run.sh stubs it when missing.

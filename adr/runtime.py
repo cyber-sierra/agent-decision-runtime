@@ -15,6 +15,7 @@ from __future__ import annotations
 import concurrent.futures
 import functools
 import json
+import logging
 import os
 import re
 import subprocess
@@ -40,10 +41,11 @@ from adr.critic.critic import Critic, Review
 from adr.gate import risk
 from adr.gate.rules import Classification, classify
 from adr.intervene import guardrails
-from adr.intervene.compose import compose, summarize
+from adr.intervene.compose import ask_the_user, compose, summarize
 from adr.policy.schema import ClaimTemplate
 from adr.policy.store import LoadedPolicy, load_policy
 from adr.record.artifacts import ArtifactStore
+from adr.record.report import report_ref, summary_items, write_report
 from adr.record.store import RecordStore
 from adr.verify import router
 from adr.verify.applicability import Applicability, describe
@@ -1106,10 +1108,13 @@ class Runtime:
                 withdrawn, ctx.withdrawn = ctx.withdrawn, []
                 return Verdict(
                     decision="ask_human",
-                    feedback="Before finishing, ask the user whether they still want: "
+                    feedback="Before finishing, ask the user exactly one question and wait for"
+                    ' the answer: "Do you still want: '
                     + "; ".join(c.text for c in withdrawn)
-                    + ". Their later request may have withdrawn it, so ADR stopped"
-                    " requiring it.",
+                    + '?" Their later request may have withdrawn it, so ADR stopped requiring'
+                    " it. Offer these options, in this order:\n"
+                    "1. Yes, I still want it.\n"
+                    "2. No, drop it.",
                     record_id=new_id(),
                     claim_ids=[c.id for c in withdrawn],
                 ), []
@@ -1123,7 +1128,12 @@ class Runtime:
                     for c in model_only
                     if (d := _diagnosis(settlements.get(_leaf_gap(ctx.graph, c).id)))
                 }
-                note = summarize(supported, len(required), acknowledged, model_only, diagnoses)
+                note = summarize(
+                    supported,
+                    len(required),
+                    report_ref(run.run_id),
+                    [(c.text, diagnoses[c.id]) for c in model_only if c.id in diagnoses],
+                )
                 return Verdict(
                     decision="advise",
                     feedback=note,
@@ -1156,6 +1166,8 @@ class Runtime:
             level,
             self.policy.policy.guardrails,
         )
+        if outcome.decision == "ask_human":
+            feedback = ask_the_user(feedback, gap, self._summary_number(run, ctx, gap))
         verdict = Verdict(
             decision=outcome.decision,
             feedback=feedback if outcome.decision != "allow" else None,
@@ -1164,6 +1176,28 @@ class Runtime:
             record_id=new_id(),
         )
         return verdict, outcome.hits
+
+    def _summary_number(self, run: RunState, ctx: _RunContext, gap: Claim) -> int | None:
+        """The number the report's Summary gives the required claim this gap belongs
+        to, which `/adr:accept` takes."""
+        belongs, pending = set(), [gap.id]
+        while pending:
+            claim = ctx.graph.get(pending.pop())
+            if claim.id not in belongs:
+                belongs.add(claim.id)
+                pending += claim.parents
+        for item in summary_items(self.store, run.run_id):
+            if item["claim"]["id"] in belongs:
+                return int(item["n"])
+        return None
+
+    def _write_report(self, run_id: str) -> None:
+        """Keep the run's report file current. Never raises: a report that can't be
+        written must not cost the agent its verdict."""
+        try:
+            write_report(self.store, run_id, self.artifacts.root.parent / "reports")
+        except Exception:
+            logging.getLogger("adr").exception("could not write the report for %s", run_id)
 
     def _record_turns(self, event: DecisionEvent, ctx: _RunContext) -> None:
         """R8: record what the agent said since the last hook, read from the harness's
@@ -1235,7 +1269,7 @@ class Runtime:
         if not required:
             return None
         supported = sum(c.status in ("supported", "waived") for c in required)
-        line = summarize(supported, len(required), [])
+        line = summarize(supported, len(required), report_ref(event.run_id))
         if line == ctx.last_user_status and event.checkpoint != "pre_completion":
             return None
         ctx.last_user_status = line
@@ -1275,7 +1309,8 @@ class Runtime:
         if status_line is not None:
             verdict = verdict.model_copy(update={"user_status": status_line})
         self.store.record_verdict(event, verdict, hits)
-        if event.checkpoint == "pre_completion" and verdict.decision != "block":
+        finished = event.checkpoint == "pre_completion" and verdict.decision != "block"
+        if finished:
             # The agent stopped. A session that carries on updates this at its next stop.
             outcome = f"stopped ({verdict.decision}"
             if verdict.downgraded_from:
@@ -1286,6 +1321,8 @@ class Runtime:
                 outcome += "; some model cost unpriced"
             outcome += ")"
             self.store.finish_run(run.run_id, outcome, run.cost_spent_usd)
+        if finished or status_line is not None:  # the status line points at the file
+            self._write_report(run.run_id)
         return verdict
 
     __call__ = handle

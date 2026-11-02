@@ -153,6 +153,15 @@ MIGRATIONS: tuple[str, ...] = (
     );
     CREATE INDEX turns_run ON turns (run_id);
     """,
+    # A person accepting a claim that is still unsupported (`adr accept`).
+    """
+    CREATE TABLE acceptances (
+        run_id TEXT NOT NULL,
+        claim_id TEXT NOT NULL,
+        accepted_at TEXT NOT NULL,
+        PRIMARY KEY (run_id, claim_id)
+    );
+    """,
 )
 
 
@@ -421,6 +430,18 @@ class RecordStore:
             " ON c.claim_id = l.claim_id AND c.seq = l.seq ORDER BY l.first",
             (run_id,),
         )
+
+    def record_acceptance(self, run_id: str, claim_id: str) -> None:
+        with self._lock:
+            self._conn.execute(
+                "INSERT OR IGNORE INTO acceptances (run_id, claim_id, accepted_at)"
+                " VALUES (?, ?, ?)",
+                (run_id, claim_id, _now()),
+            )
+
+    def acceptances_for_run(self, run_id: str) -> set[str]:
+        rows = self._all("SELECT claim_id FROM acceptances WHERE run_id = ?", (run_id,))
+        return {r["claim_id"] for r in rows}
 
     def record_objection(
         self, run_id: str, claim_id: str, objection: dict[str, Any], resolution: str | None = None

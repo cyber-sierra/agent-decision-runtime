@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
 from typing import Any
 
@@ -11,6 +12,7 @@ import pytest
 from adr.adapters.replay import read_trajectory, replay
 from adr.core.events import DEFAULT_DEADLINE_MS, DecisionEvent
 from adr.core.verdict import Verdict
+from adr.record.report import render_summary, summary_items
 from adr.runtime import Runtime
 
 TRAJ = Path(__file__).parent / "fixtures" / "trajectories"
@@ -187,6 +189,30 @@ def test_gate_never_traps_the_agent(runtime: Runtime) -> None:
     assert _claims(s.rt, "s1")["original_failure_reproduced_then_passes"] == "uncertain"
 
 
+def test_a_loop_at_ask_human_asks_one_question_and_names_the_accept_number(
+    runtime: Runtime, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setitem(CAPS, "pre_completion", "ask_human")
+    s = Session(runtime)
+    s.rt.configure(user_levels={"claude_code": "ask_human"})
+    s.send(
+        {
+            "checkpoint": "task_start",
+            "task": {"request": "Fix the crash in parse_date", "workdir": "/r"},
+        }
+    )
+    s.edit("lib/dates.py")
+    assert s.stop("Fixed.").decision == "block"
+    asked = s.stop("Fixed, really.")
+    assert asked.decision == "ask_human" and asked.feedback is not None
+    assert asked.feedback.count("Ask the user exactly one question") == 1
+    n = int(re.search(r"/adr:accept (\d+)", asked.feedback).group(1))  # type: ignore[union-attr]
+    numbered = {i["n"]: i["claim"]["id"] for i in summary_items(s.rt.store, "s1")}
+    assert numbered[n] == asked.claim_ids[0]
+    # Every stop leaves the report the status line points at.
+    assert (runtime.artifacts.root.parent / "reports" / "s1.md").exists()
+
+
 def test_new_evidence_that_still_fails_gets_two_blocks_then_advice(runtime: Runtime) -> None:
     s = Session(runtime)
     s.send(
@@ -217,10 +243,9 @@ def test_acknowledged_uncertainty_is_reported_not_blocked(runtime: Runtime) -> N
     )
     v = s.stop("Fixed parse_date; test_parse_z_suffix now passes. I could not run the full suite.")
     assert v.decision == "advise"
-    assert v.feedback == (
-        "ADR: 1 of 2 required claims supported; left unverified by the "
-        "agent: Existing behavior still works."
-    )
+    assert v.feedback == "ADR: 1 of 2 required claims supported. Details: .adr/reports/s1.md"
+    # Which claim is unverified is in the report's Summary, not the status line.
+    assert "Existing behavior still works." in render_summary(runtime.store, "s1")
 
 
 def test_admitting_uncertainty_does_not_excuse_a_refuted_claim(runtime: Runtime) -> None:

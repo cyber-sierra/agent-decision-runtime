@@ -1,6 +1,6 @@
 # User-facing output: report file, severity, accepted trade-offs, ask-a-human
 
-Status: draft, 2026-11-02. Not built. Takes four ideas from the Elephant-Goldfish Model (EGM, github.com/google/elephant-goldfish-model) for how ADR talks to the person, and leaves the checking logic alone.
+Status: built 2026-11-02, branch `user-output-spec`; deviations are listed under "As built". Takes four ideas from the Elephant-Goldfish Model (EGM, github.com/google/elephant-goldfish-model) for how ADR talks to the person, and leaves the checking logic alone.
 
 ## Why
 
@@ -85,6 +85,17 @@ Applied to the status line, Summary and ask-a-human instruction; not to agent fe
 - The severity table could hide a real problem under Nit: low-risk claims that matter to the request. Mitigation is the check in section 2, run before this ships.
 - `/adr:accept` adds a step for the person. If the agent forgets to tell them to run it, an accept is lost and the claim stays listed under its guardrail cap. Watch for this in the first real runs.
 - Pruning to 50 reports means a report older than that must be regenerated; it reflects the record as it is then, not as it was.
+
+## As built
+
+Differences from the sections above, found while building:
+
+- **The report is also written whenever the status line changes**, not only at a Stop, because the line points at the file and a path to a file that doesn't exist yet would mislead. A write failure is logged and never costs the agent its verdict.
+- **Diagnoses stay in the Stop note.** The evidence-backed reason a judge gave for a claim (R9.2) exists nowhere else, so the Stop advice still carries it after the count and path. Everything else about unverified claims moved to the Summary.
+- **Model-only claims** appear as Nit with the reason in the line: "Only an uncalibrated model check can settle it, so ADR only advises".
+- **The one-question template for a loop is not reachable in Claude Code today.** Its Stop checkpoint is Gate, and a loop only goes to a person at ask_human (`docs/05-adapter-capability-matrix.md`). It is built and tested with the capability forced; it will matter for a harness that can ask at Stop. The case that does reach a person at Stop is the withdrawn requirement, so that question now has the same shape: one question, options "Yes, I still want it" and "No, drop it".
+- **`adr report --summary`** is the flag `/adr:report` uses to write the file and print the path and Summary only.
+- **The severity rules have not been checked against recorded runs.** The check in section 2 is still to do.
 
 ## Left out
 

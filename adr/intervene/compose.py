@@ -36,18 +36,36 @@ def compose(
 def summarize(
     supported: int,
     total: int,
-    uncertain: list[Claim],
-    model_only: list[Claim] | None = None,
-    diagnoses: dict[str, str] | None = None,
+    report: str | None = None,
+    reasons: list[tuple[str, str]] | None = None,
 ) -> str:
-    """The one-line status for the user, e.g. "ADR: 2 of 2 required claims supported"."""
+    """The status line for the user, e.g. "ADR: 2 of 4 required claims supported.
+    Details: .adr/reports/<run>.md". Which claims are unsupported is in the report;
+    ``reasons`` are evidence-backed diagnoses (claim text, why), which exist nowhere
+    else."""
     line = f"ADR: {supported} of {total} required claims supported"
-    if uncertain:
-        line += "; left unverified by the agent: " + "; ".join(c.text for c in uncertain)
-    if model_only:
-        line += "; not settled, and only uncalibrated model checks can settle them (advice): "
-        line += "; ".join(
-            c.text + (f" ({diagnoses[c.id]})" if diagnoses and c.id in diagnoses else "")
-            for c in model_only
-        )
+    if report and supported < total:
+        line += f". Details: {report}"
+    for text, why in reasons or []:
+        line += f". {text}: {why}"
     return line
+
+
+def ask_the_user(feedback: str, claim: Claim, n: int | None) -> str:
+    """Tell the agent to put one question to the user, with fixed options, the first
+    the default. ADR can't see the answer; option 1 is recorded when the user runs
+    `/adr:accept`."""
+    accept = (
+        f"/adr:accept {n}"
+        if n
+        else "/adr:accept <n>, n being the claim's number in the report's Summary"
+    )
+    return (
+        f"{feedback}\n"
+        "Ask the user exactly one question and wait for the answer: "
+        f'"{claim.text} is not supported. How should this go?"'
+        " Offer these options, in this order:\n"
+        f"1. Proceed: accept it as a trade-off. If they choose this, tell them to run {accept}.\n"
+        "2. I will fix it first.\n"
+        "3. Pause."
+    )

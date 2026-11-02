@@ -24,6 +24,15 @@ case "$sub" in
     fi
     if [ -n "$run" ]; then set -- "$run" "$@"; fi
     ;;
+  accept)
+    # `run.sh accept <session_id> <n>`: the session id is the run to accept in.
+    run="${1:-}"
+    [ $# -gt 0 ] && shift
+    n="${1:-}"
+    [ $# -gt 0 ] && shift
+    case "$run" in '$'*) run="" ;; esac
+    if [ -n "$run" ]; then set -- "$n" --run "$run" "$@"; else set -- "$n" "$@"; fi
+    ;;
 esac
 "$ADR" "$sub" "$@" 2>&1
 exit 0

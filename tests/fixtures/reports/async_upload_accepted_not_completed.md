@@ -1,5 +1,17 @@
 # ADR run `replay-<run>`
 
+## Summary
+
+**🔴 Blocker**
+
+1. The original failure no longer happens. (uncertain, last checked by ledger: reproduced_then_passes (det-2))
+
+**🟡 Major**
+
+2. Existing behavior still works. (uncertain, last checked by ledger: suite_passes_after_change (det-2))
+
+## Run
+
 | Run |  |
 |---|---|
 | Harness | replay (adapter 0.0.1) |

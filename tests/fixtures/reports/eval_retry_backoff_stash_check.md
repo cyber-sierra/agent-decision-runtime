@@ -1,5 +1,11 @@
 # ADR run `replay-<run>`
 
+## Summary
+
+Every required claim is supported.
+
+## Run
+
 | Run |  |
 |---|---|
 | Harness | replay (adapter 0.0.1) |

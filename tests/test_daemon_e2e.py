@@ -96,7 +96,10 @@ def test_round_trip_and_spool_ingest(daemon: Path) -> None:
     assert (proc.returncode, proc.stdout, proc.stderr) == (0, "", "")
     proc, _ = hook(project, "post_action", "post_tool_use_edit.json")
     assert (proc.returncode, proc.stderr) == (0, "")
-    assert json.loads(proc.stdout) == {"systemMessage": "ADR: 0 of 2 required claims supported"}
+    assert json.loads(proc.stdout) == {
+        "systemMessage": f"ADR: 0 of 2 required claims supported. Details: .adr/reports/{RUN}.md"
+    }
+    assert (project / ".adr" / "reports" / f"{RUN}.md").exists()  # the line points at a real file
     proc, _ = hook(project, "post_action", "post_tool_use.json")
     assert (proc.returncode, proc.stdout, proc.stderr) == (0, "", "")
 
@@ -106,7 +109,9 @@ def test_round_trip_and_spool_ingest(daemon: Path) -> None:
     assert proc.returncode == 0 and proc.stderr == ""
     out = json.loads(proc.stdout)
     assert list(out) == ["systemMessage"]
-    assert out["systemMessage"].startswith("ADR: 0 of 2 required claims supported\nADR: ")
+    assert out["systemMessage"].startswith(
+        f"ADR: 0 of 2 required claims supported. Details: .adr/reports/{RUN}.md\nADR: "
+    )
     assert "Claim: The original failure no longer happens." in out["systemMessage"]
 
     status = client.request(sock, "GET", f"/status/{RUN}")

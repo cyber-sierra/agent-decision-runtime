@@ -1,5 +1,14 @@
 # ADR run `replay-<run>`
 
+## Summary
+
+**🟡 Major**
+
+1. The requested change works. (uncertain, last checked by ledger: test_passes_after_change (det-2))
+2. Existing behavior still works. (uncertain, last checked by ledger: suite_passes_after_change (det-2))
+
+## Run
+
 | Run |  |
 |---|---|
 | Harness | replay (adapter 0.0.1) |
