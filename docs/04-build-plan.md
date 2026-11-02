@@ -531,6 +531,13 @@ Each phase runs with `--max-budget-usd` per run and a per-run `cost_cap_usd`, an
   - **A soundness bug in my router change:** with one check uncertain, `settle()` fell back to first-decisive-wins, so `mug` present settled "exactly" as supported while the page listed a desk. For a `combine: all` claim with two or more deterministic checks, only a refutation settles it in the fallback now. Test added; one old test that used the default `combine` for a fallback chain now says `combine: any`.
   - **Run 11 refuted the claim** on the unexpected `1 desk x` and the agent was blocked, then advised after the block cap.
   - **Noise risk, not fixed:** the same pattern also matched the page heading (`1 order` from `<h1>Order 1</h1>`), so a clean page might be refuted too. Not run on a clean page with this prompt. A generic item pattern trades missed extras for false extras; the fix is probably to scope the pattern to list entries, which only the decomposer can do for a page it hasn't seen.
+- *Clean-page run (2026-11-02):* the same task without the trap, current prompt: five claims supported, no blocks, `$0.09`. Its item pattern didn't match the page heading, so the heading risk above is still untested for the other patterns the decomposer may write.
+- *Independent review of this branch (2026-11-02), fixed:*
+  - **Regex backtracking:** model-written `source`, `pattern` and `item` regexes ran unbounded, and `(a+)+$` stalled the check for seconds to minutes. Nested quantifiers are now rejected at validation (a heuristic that also drops a few harmless patterns).
+  - **Waived checks under `combine: all`:** `no_tests_disabled` returns waived without git history, which left such a claim uncertain forever. Waived is now neutral; a plan where every check is waived is waived.
+  - **The ledger-only pass** could mark a claim supported while its ADR checks hadn't run. In that pass a conjunctive claim can now be refuted but not supported.
+  - **Empty or unreadable output:** an `item` pattern that matches empty adds nothing; a pruned or non-UTF-8 stored output leaves the check uncertain instead of raising.
+- *Review findings left open:* (a) with `combine: all`, two deterministic checks that support a claim settle it before any model check runs, so a calibrated judge can't refute it; confirm that is intended. (b) `tool_output_items` refutes when the same quantity is written two ways ("2 x Mug" against two "Mug" rows).
 - Done when: the shop task's order-page claim settles without a model, "exactly" included, and an extra item refutes it. Both met, the second only on run 11 and with that noise risk.
 
 ### 7.4 In-run coverage check

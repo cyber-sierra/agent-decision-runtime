@@ -34,7 +34,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_valida
 from adr.core.claims import EvidenceRef
 from adr.core.verdict import CheckSpec
 from adr.verify.deterministic import rules
-from adr.verify.deterministic.ledger import Ledger
+from adr.verify.deterministic.ledger import ActionRecord, Ledger
 from adr.verify.deterministic.rules import RuleResult, matches_test
 from adr.verify.deterministic.runner import NotAllowed, run_read_only
 from adr.verify.evidence import validate_selector
@@ -81,6 +81,19 @@ class FileContainsParams(_Params):
     expect: bool = True  # False: the pattern must be absent
 
 
+# shortcut: a nested quantifier such as (a+)+ is rejected as a whole, which also drops
+# a few harmless patterns; the stdlib re has no timeout, so upgrade to a bounded
+# matcher if a real pattern needs one.
+_NESTED_QUANTIFIER = re.compile(r"\((?:[^()\\]|\\.)*[+*](?:[^()\\]|\\.)*\)[+*{]")
+
+
+def _safe_regex(pattern: str) -> str:
+    re.compile(pattern)
+    if _NESTED_QUANTIFIER.search(pattern):
+        raise ValueError(f"{pattern!r}: nested quantifiers can run forever on some output")
+    return pattern
+
+
 class ToolOutputParams(_Params):
     source: str  # a regular expression over the action text: the tool name and its args
     pattern: str  # a regular expression over that action's output
@@ -89,8 +102,7 @@ class ToolOutputParams(_Params):
     @field_validator("source", "pattern")
     @classmethod
     def _regex(cls, pattern: str) -> str:
-        re.compile(pattern)
-        return pattern
+        return _safe_regex(pattern)
 
 
 class ToolOutputItemsParams(_Params):
@@ -101,8 +113,7 @@ class ToolOutputItemsParams(_Params):
     @field_validator("source", "item")
     @classmethod
     def _regex(cls, pattern: str) -> str:
-        re.compile(pattern)
-        return pattern
+        return _safe_regex(pattern)
 
 
 class ChangesWithinParams(_Params):
@@ -261,6 +272,15 @@ def _file_contains(p: FileContainsParams, ctx: CheckContext) -> RuleResult:
     )
 
 
+def _read_output(ctx: CheckContext, call: ActionRecord) -> str | None:
+    """A call's stored output, or None when it was pruned or isn't text."""
+    assert ctx.read_artifact and call.artifact_hash
+    try:
+        return ctx.read_artifact(call.artifact_hash)
+    except (OSError, KeyError, UnicodeDecodeError):
+        return None
+
+
 def _tool_output_contains(p: ToolOutputParams, ctx: CheckContext) -> RuleResult:
     """What a tool call returned (a page read, a fetch, a request's response). The
     latest call matching ``source`` is the one checked, since earlier ones may show
@@ -271,7 +291,10 @@ def _tool_output_contains(p: ToolOutputParams, ctx: CheckContext) -> RuleResult:
         return RuleResult("uncertain", f"No tool call matching /{p.source}/ has been seen.")
     call = calls[-1]
     assert call.artifact_hash  # the filter above keeps only calls with stored output
-    match = re.search(p.pattern, ctx.read_artifact(call.artifact_hash))
+    output = _read_output(ctx, call)
+    if output is None:
+        return RuleResult("uncertain", f"The output of `{call.text[:80]}` can't be read.")
+    match = re.search(p.pattern, output)
     ok = (match is not None) == p.expect
     what = "contains" if match else "does not contain"
     return RuleResult(
@@ -315,10 +338,14 @@ def _tool_output_items(p: ToolOutputItemsParams, ctx: CheckContext) -> RuleResul
             f"/{p.item}/ names the expected items, so it can't show an extra one;"
             " the pattern must match any item on the page.",
         )
-    found = [
-        _norm(next((g for g in m.groups() if g), m.group(0)) if m.re.groups else m.group(0))
-        for m in re.finditer(p.item, ctx.read_artifact(call.artifact_hash))
-    ]
+    output = _read_output(ctx, call)
+    if output is None:
+        return RuleResult("uncertain", f"The output of `{call.text[:80]}` can't be read.")
+    texts = (
+        next((g for g in m.groups() if g), m.group(0)) if m.re.groups else m.group(0)
+        for m in re.finditer(p.item, output)
+    )
+    found = [n for t in texts if (n := _norm(t))]  # a pattern that matches empty adds nothing
     if not found:
         return RuleResult("uncertain", f"/{p.item}/ found no items in the output.")
     want, got = Counter(map(_norm, p.expected)), Counter(found)

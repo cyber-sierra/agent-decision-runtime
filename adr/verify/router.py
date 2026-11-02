@@ -187,25 +187,35 @@ def _all_checks(claim: Claim, ctx: CheckContext, ledger_only: bool) -> Settlemen
     advise until calibrated, so they don't hold a deterministic claim back. Returns
     None when this doesn't decide the claim."""
     kinds = [(s, CATALOG[s.kind]) for s in claim.check_plan if CATALOG[s.kind].runs != "model"]
+    # In the ledger-only pass the ADR checks don't run, so it can refute but not support.
+    skipped = ledger_only and any(k.runs != "ledger" for _, k in kinds)
     if ledger_only:
         kinds = [(s, k) for s, k in kinds if k.runs == "ledger"]
-    if len(kinds) < 2:
+    if len(kinds) < 2 and not (skipped and kinds):
         return None  # one check: nothing to combine
     evidence: list[EvidenceRef] = []
     reasons: list[str] = []
+    verifier = VerifierInfo(method="none")
     for spec, kind in kinds:
         result = evaluate(spec, ctx)
-        verifier = VerifierInfo(
+        info = VerifierInfo(
             method="ledger" if kind.runs == "ledger" else "deterministic",
             model=spec.kind,
             version=DETERMINISTIC_VERSION,
         )
         if result.status == "refuted":
-            return Settlement("refuted", result.reason, result.evidence, verifier)
+            return Settlement("refuted", result.reason, result.evidence, info)
+        if result.status == "waived":
+            continue  # the check says it doesn't apply here: it neither holds nor blocks
         if result.status != "supported":
             return None  # settle() reports the first uncertain check and what it needs
+        verifier = info
         evidence += result.evidence
         reasons.append(result.reason)
+    if skipped:
+        return None
+    if not reasons:  # every check said it doesn't apply
+        return Settlement("waived", "No check applies here.", [], verifier)
     return Settlement("supported", " ".join(reasons), evidence, verifier)
 
 

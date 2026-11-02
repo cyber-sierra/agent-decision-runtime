@@ -243,3 +243,28 @@ def test_tool_output_items_is_exact() -> None:
     )
     alt = r"<li>(\d+ x \w+)</li>|<b>(\w+)</b>"  # an alternation: one group is None
     assert run("2 x mug", "1 x lamp", item=alt) == "supported"
+
+
+def test_unsafe_unreadable_and_empty_patterns_cannot_hurt() -> None:
+    import pytest
+
+    from adr.verify.catalog import UnknownCheck, validate_spec
+
+    with pytest.raises(UnknownCheck):  # catastrophic backtracking on "aaaa…!"
+        validate_spec(_spec("tool_output_contains", source="x", pattern="(a+)+$"))
+    validate_spec(_spec("tool_output_contains", source="x", pattern=r"(?i)(200|ok)\b"))
+
+    ledger = Ledger()
+    ledger.add(_post("Bash", command="curl $B/orders/1"), None)
+
+    def pruned(_: str) -> str:
+        raise FileNotFoundError
+
+    ctx = CheckContext(ledger, read_artifact=pruned, store_artifact=lambda t: "s")
+    contains = _spec("tool_output_contains", source="orders", pattern="Mug")
+    assert evaluate(contains, ctx).status == "uncertain"  # a pruned output isn't a refutation
+
+    page = {"h": "<li>2 x Mug</li>"}
+    ctx = CheckContext(ledger, read_artifact=page.get, store_artifact=lambda t: "s")
+    items = _spec("tool_output_items", source="orders", item=r"\w*", expected=["2 x Mug"])
+    assert evaluate(items, ctx).status != "refuted"  # an empty-matching pattern adds nothing

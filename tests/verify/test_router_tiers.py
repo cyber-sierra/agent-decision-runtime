@@ -225,3 +225,28 @@ def test_a_claim_that_combines_all_needs_every_deterministic_check() -> None:
     )
     pending = claim("all", "Mug").model_copy(update={"check_plan": [contains("Mug"), unseen]})
     assert router.settle(pending, ctx).status == "uncertain"
+
+
+def test_all_checks_ignore_a_waived_check_and_wait_for_the_adr_pass() -> None:
+    from adr.core.events import Action, ActionResult, DecisionEvent
+
+    ledger = Ledger()
+    event = DecisionEvent(
+        run_id="r", harness="replay", adapter_version="0", checkpoint="post_action",
+        capability="observe", deadline_ms=1000,
+        action=Action(tool="Bash", args={"command": "curl $B/orders/1"}),
+        result=ActionResult(exit_code=0, output_refs=["h"]),
+    )  # fmt: skip
+    ledger.add(event, None)
+    ctx = CheckContext(ledger, read_artifact={"h": "2 x Mug"}.get, store_artifact=lambda t: "s")
+    hold = CheckSpec(
+        kind="tool_output_contains", params={"source": "orders", "pattern": "Mug"}, description=""
+    )
+    waived = CheckSpec(kind="no_tests_disabled", params={}, description="")  # no git: waived
+    plan = _claim().model_copy(update={"combine": "all", "check_plan": [hold, hold, waived]})
+    # The full pass: the waived check is neutral, the rest hold.
+    assert router.settle(plan, ctx).status == "supported"
+    # The ledger-only pass can't support a claim whose ADR check hasn't run.
+    assert router.settle(plan, ctx, ledger_only=True).status != "supported"
+    only_waived = plan.model_copy(update={"check_plan": [waived, waived]})
+    assert router.settle(only_waived, ctx).status == "waived"
