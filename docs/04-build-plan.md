@@ -489,6 +489,46 @@ Each phase runs with `--max-budget-usd` per run and a per-run `cost_cap_usd`, an
 
 ---
 
+## M7: Evidence for every required claim (started 2026-11-02, branch `m7-evidence-coverage`)
+
+**Why.** `docs/07-architecture-and-gaps.html` says evidence-backed completion checking works for coding but is mostly advisory elsewhere, and that nothing checks during a run that every requirement has a claim. M7 closes both. The theme: every required claim gets evidence, or the agent or user is told plainly that it didn't.
+
+**Decisions.** Both reach the agent through the harness; only `ask` reaches the user.
+- **Block:** a deterministic check shows a gap the agent can fix alone (run the failing test, redo a step in order, re-enable a test). No ask.
+- **Ask:** the agent can't resolve it alone: an ambiguous or contradictory request (including a requirement a follow-up seems to withdraw), an external or irreversible action that needs consent, the same block repeated past a cap with no progress, or a claim only an uncalibrated model settled where the stakes are high. Keep asks rare; each interrupts the user.
+- **Advise:** everything else, including every verdict from an uncalibrated model. Record whether each advisory was followed.
+
+### 7.1 What the tool log keeps (first, short)
+- Read the adapter and artifact store. Confirm browser snapshots, page text and request/response bodies survive with their tool name.
+- *Finding (2026-11-02):* `_action_result` stores `tool_response` as a string, or as JSON text for structured responses (`adr/adapters/claude_code/adapter.py`), and the daemon moves it to the artifact store. The text is kept; structure is flattened to JSON text, so it is parseable but not typed.
+- Done when: the finding is written down with the tool names that matter (browser MCP tools, `WebFetch`, `curl` through Bash).
+
+### 7.2 Decision outcomes
+- Encode the block, ask and advise rule in the policy file and `adr/intervene/`. Add the repeat cap that turns a stuck block into an ask.
+- Record, per advisory, whether the agent acted on it.
+- Done when: tests cover each case, including the cap.
+
+### 7.3 Non-code checks over the tool log
+- Normalize browser, fetch and `curl` results into typed evidence (page text; request with status and body).
+- Add check kinds `page_text_contains`, `response_status` and `json_path_equals`. The decomposer fills the expected values from the request.
+- When no action read the page or response, the feedback says to read it, and the check runs on that output. ADR never calls tools itself.
+- Done when: the browser shop task's order-page claim settles without a model. Fuzzy claims stay with models.
+
+### 7.4 In-run coverage check
+- The decomposer lists requirements; T2 judges per requirement whether a claim covers it; an uncovered one becomes a required claim.
+- Run at task start in the background and again at the stop. Advise until calibrated.
+- Log the misses against hidden-test outcomes to decide when it may block.
+- Done when: it flags a requirement we deliberately leave uncovered.
+
+### 7.5 Cited evidence for model-only claims
+- At the stop, ask the agent to cite evidence for a claim only a model can settle, instead of silently advising. An interim measure until calibration.
+
+**Outside M7, but it unblocks the proof.** The published-trajectory converter (R5 source 2), so T2 and T3 can reach calibration; SWE-bench Pro failure-task selection; the eval harness fixes (`docker export | tar`, image-pull retries, long runs outside the session); multi-turn, multi-step and non-code tasks in the eval suite.
+
+**Risks.** T2 coverage verdicts may be noisy (advise-first limits the cost; we measure it). Literal-text checks miss fuzzy claims. None of it has run on real tasks yet.
+
+---
+
 ## M3, M4 and M6 roadmap
 
 The milestone diagram in the doc is embedded content I couldn't see, so these are inferred from the doc's text. Each item needs to be checked against that diagram.
