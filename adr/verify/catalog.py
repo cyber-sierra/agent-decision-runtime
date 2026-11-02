@@ -80,6 +80,18 @@ class FileContainsParams(_Params):
     expect: bool = True  # False: the pattern must be absent
 
 
+class ToolOutputParams(_Params):
+    source: str  # a regular expression over the action text: the tool name and its args
+    pattern: str  # a regular expression over that action's output
+    expect: bool = True  # False: the pattern must be absent
+
+    @field_validator("source", "pattern")
+    @classmethod
+    def _regex(cls, pattern: str) -> str:
+        re.compile(pattern)
+        return pattern
+
+
 class ChangesWithinParams(_Params):
     globs: list[str] = Field(min_length=1)  # relative to the workdir
 
@@ -231,6 +243,33 @@ def _file_contains(p: FileContainsParams, ctx: CheckContext) -> RuleResult:
                 + (f"matched: {snippet}" if found else "no match"),
                 "supports" if ok else "refutes",
                 f"{what} the pattern",
+            )
+        ],
+    )
+
+
+def _tool_output_contains(p: ToolOutputParams, ctx: CheckContext) -> RuleResult:
+    """What a tool call returned (a page read, a fetch, a request's response). The
+    latest call matching ``source`` is the one checked, since earlier ones may show
+    a state the agent has since changed. With no such call the check is uncertain
+    and goes to the agent as a required check: the agent must go and read it."""
+    calls = [a for a in ctx.ledger.actions if a.artifact_hash and re.search(p.source, a.text)]
+    if not calls or ctx.read_artifact is None:
+        return RuleResult("uncertain", f"No tool call matching /{p.source}/ has been seen.")
+    call = calls[-1]
+    assert call.artifact_hash  # the filter above keeps only calls with stored output
+    match = re.search(p.pattern, ctx.read_artifact(call.artifact_hash))
+    ok = (match is not None) == p.expect
+    what = "contains" if match else "does not contain"
+    return RuleResult(
+        "supported" if ok else "refuted",
+        f"The output of `{call.text[:80]}` {what} /{p.pattern}/.",
+        [
+            EvidenceRef(
+                artifact_hash=call.artifact_hash,
+                kind="command_output",
+                stance="supports" if ok else "refutes",
+                note=f"{what} the pattern",
             )
         ],
     )
@@ -432,6 +471,14 @@ CATALOG: dict[str, CheckKind] = {
             FileContainsParams,
             _file_contains,
             "A file in the working directory matches (or, with expect=false, lacks) a regex.",
+        ),
+        CheckKind(
+            "tool_output_contains",
+            "ledger",
+            ToolOutputParams,
+            _tool_output_contains,
+            "The latest tool call matching source (a page read, fetch or request) returned"
+            " output that matches (or, with expect=false, lacks) a regex.",
         ),
         CheckKind(
             "changes_within",

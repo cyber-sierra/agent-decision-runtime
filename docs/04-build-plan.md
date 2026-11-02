@@ -501,16 +501,18 @@ Each phase runs with `--max-budget-usd` per run and a per-run `cost_cap_usd`, an
 ### 7.1 What the tool log keeps (first, short)
 - Read the adapter and artifact store. Confirm browser snapshots, page text and request/response bodies survive with their tool name.
 - *Finding (2026-11-02):* `_action_result` stores `tool_response` as a string, or as JSON text for structured responses (`adr/adapters/claude_code/adapter.py`), and the daemon moves it to the artifact store. The text is kept; structure is flattened to JSON text, so it is parseable but not typed.
-- Done when: the finding is written down with the tool names that matter (browser MCP tools, `WebFetch`, `curl` through Bash).
+- *Also:* `Ledger.actions` records every tool call with its text (tool name and args) and its stored output hash, so a check can read any tool's output. Browser MCP tools are not in `_READ_TOOLS`, so they count as steps in `ran_before`; not yet an issue.
+- Done: no adapter change is needed for 7.3.
 
 ### 7.2 Decision outcomes
-- Encode the block, ask and advise rule in the policy file and `adr/intervene/`. Add the repeat cap that turns a stuck block into an ask.
+- *Already built (found 2026-11-02):* `adr/intervene/guardrails.py` turns a repeat block with no new evidence into `ask_human` (when the level allows), caps consecutive blocks per claim and blocks per run, and the gate already asks for irreversible actions (`adr/runtime.py`). So the stuck-loop ask exists; what is missing is the rest of the rule.
+- Add: ask for an ambiguous or withdrawn requirement, and for a high-stakes claim only an uncalibrated model settled.
 - Record, per advisory, whether the agent acted on it.
-- Done when: tests cover each case, including the cap.
+- Done when: tests cover each case.
 
 ### 7.3 Non-code checks over the tool log
 - Normalize browser, fetch and `curl` results into typed evidence (page text; request with status and body).
-- Add check kinds `page_text_contains`, `response_status` and `json_path_equals`. The decomposer fills the expected values from the request.
+- *Built 2026-11-02:* one general check kind, `tool_output_contains` (a regex over the latest matching call's output, `expect=false` for absence). It covers page text and status codes as text; typed `response_status` and `json_path_equals` stay out until a case needs them. The decomposer sees it automatically, since it picks from the whole catalog.
 - When no action read the page or response, the feedback says to read it, and the check runs on that output. ADR never calls tools itself.
 - Done when: the browser shop task's order-page claim settles without a model. Fuzzy claims stay with models.
 

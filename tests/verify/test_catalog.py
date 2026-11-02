@@ -68,6 +68,7 @@ def test_catalog_kinds_are_documented() -> None:
         "test_passes_after_change",
         "file_exists",
         "file_contains",
+        "tool_output_contains",
         "changes_within",
         "decide",
         "judge",
@@ -193,3 +194,21 @@ def test_router_ledger_only_skips_adr_checks(tmp_path: Path, ledger: Ledger) -> 
         _claim(_spec("file_exists", path="x")), _ctx(ledger, tmp_path), ledger_only=True
     )
     assert s.status == "open" and s.verifier.method == "none"
+
+
+def test_tool_output_contains() -> None:
+    ledger = Ledger()
+    event = _post("mcp__browser__get_page_text")
+    event.action.args["url"] = "https://shop.test/orders/7"
+    ledger.add(event, None)
+    texts = {"h": "Order 7: 2 x Mug, 1 x Lamp"}
+    ctx = CheckContext(ledger, read_artifact=texts.get, store_artifact=lambda t: "s")
+
+    def run(**params: object) -> str:
+        return evaluate(_spec("tool_output_contains", source="get_page_text", **params), ctx).status
+
+    assert run(pattern=r"2 x Mug") == "supported"
+    assert run(pattern=r"Lamp", expect=False) == "refuted"
+    assert run(pattern=r"Desk", expect=False) == "supported"
+    nothing = evaluate(_spec("tool_output_contains", source="WebFetch", pattern="x"), ctx)
+    assert nothing.status == "uncertain"
