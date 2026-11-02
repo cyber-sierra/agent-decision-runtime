@@ -95,6 +95,7 @@ Differences from the sections above, found while building:
 - **Model-only claims** appear as Nit with the reason in the line: "Only an uncalibrated model check can settle it, so ADR only advises".
 - **The one-question template for a loop is not reachable in Claude Code today.** Its Stop checkpoint is Gate, and a loop only goes to a person at ask_human (`docs/05-adapter-capability-matrix.md`). It is built and tested with the capability forced; it will matter for a harness that can ask at Stop. The case that does reach a person at Stop is the withdrawn requirement, so that question now has the same shape: one question, options "Yes, I still want it" and "No, drop it".
 - **`adr report --summary`** is the flag `/adr:report` uses to write the file and print the path and Summary only.
+- **An accepted claim stops blocking at the Stop check, and only there.** It counts as acknowledged: the stop gets advice (count and report path), never a block, even if the claim was refuted. The pre-action risk gate still holds risky actions to it, because accepting "finish without this" is not accepting "push without this". `adr accept` is a protected command, so the agent can't run it for itself.
 - **The severity rules have not been checked against recorded runs.** The check in section 2 is still to do.
 
 ## Left out

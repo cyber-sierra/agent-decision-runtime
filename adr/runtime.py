@@ -1090,11 +1090,13 @@ class Runtime:
             if claim.status in ("supported", "waived"):
                 guardrails.clear(run, claim.id)
         # Admitting uncertainty excuses a claim nobody checked, not one the
-        # evidence already refutes.
+        # evidence already refutes. A person's `adr accept` excuses it either way.
+        accepted = self.store.acceptances_for_run(run.run_id)
         acknowledged = [
             c
             for c in unsatisfied
-            if c.status != "refuted" and rec.matches[c.id].acknowledged_uncertain
+            if c.id in accepted
+            or (c.status != "refuted" and rec.matches[c.id].acknowledged_uncertain)
         ]
         gaps = [c for c in unsatisfied if c not in acknowledged]
         model_only = [c for c in gaps if _advisory_only(ctx.graph, c, settlements)]

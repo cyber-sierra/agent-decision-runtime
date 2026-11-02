@@ -213,6 +213,33 @@ def test_a_loop_at_ask_human_asks_one_question_and_names_the_accept_number(
     assert (runtime.artifacts.root.parent / "reports" / "s1.md").exists()
 
 
+def test_a_claim_the_person_accepted_stops_blocking_the_stop(runtime: Runtime) -> None:
+    s = Session(runtime)
+    s.send(
+        {
+            "checkpoint": "task_start",
+            "task": {"request": "Fix the crash in parse_date", "workdir": "/r"},
+        }
+    )
+    s.edit("lib/dates.py")
+    first = s.stop("Fixed.")
+    assert first.decision == "block"
+    claim_id = first.claim_ids[0]
+    # The block names a leaf; `adr accept` takes the required claim it belongs to.
+    numbered = summary_items(s.rt.store, "s1")
+    item = next(i for i in numbered if i["claim"]["id"] == claim_id)
+    s.rt.store.record_acceptance("s1", item["claim"]["id"])
+
+    # The other required claim still blocks: acceptance is per claim.
+    other = s.stop("Fixed.")
+    assert other.decision == "block" and other.claim_ids != [claim_id]
+    for i in numbered:
+        s.rt.store.record_acceptance("s1", i["claim"]["id"])
+    done = s.stop("Fixed.")
+    assert done.decision == "advise"
+    assert done.feedback == "ADR: 0 of 2 required claims supported. Details: .adr/reports/s1.md"
+
+
 def test_new_evidence_that_still_fails_gets_two_blocks_then_advice(runtime: Runtime) -> None:
     s = Session(runtime)
     s.send(
