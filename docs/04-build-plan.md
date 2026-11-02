@@ -537,7 +537,8 @@ Each phase runs with `--max-budget-usd` per run and a per-run `cost_cap_usd`, an
   - **Waived checks under `combine: all`:** `no_tests_disabled` returns waived without git history, which left such a claim uncertain forever. Waived is now neutral; a plan where every check is waived is waived.
   - **The ledger-only pass** could mark a claim supported while its ADR checks hadn't run. In that pass a conjunctive claim can now be refuted but not supported.
   - **Empty or unreadable output:** an `item` pattern that matches empty adds nothing; a pruned or non-UTF-8 stored output leaves the check uncertain instead of raising.
-- *Review findings left open:* (a) with `combine: all`, two deterministic checks that support a claim settle it before any model check runs, so a calibrated judge can't refute it; confirm that is intended. (b) `tool_output_items` refutes when the same quantity is written two ways ("2 x Mug" against two "Mug" rows).
+- *Judge veto, decided 2026-11-02 and built:* for a `combine: all` claim whose deterministic checks all support it, the plan's model checks still run at the stop, and a calibrated T2 or T3 refutation overturns the claim. An uncalibrated tier advises as before. Test: `test_a_calibrated_judge_can_refute_a_claim_whose_checks_all_support_it`.
+- *Review finding left open:* `tool_output_items` refutes when the same quantity is written two ways ("2 x Mug" against two "Mug" rows); not fixed. A claim's model checks are not run in the ledger-only pass, only at the stop.
 - Done when: the shop task's order-page claim settles without a model, "exactly" included, and an extra item refutes it. Both met, the second only on run 11 and with that noise risk.
 
 ### 7.4 In-run coverage check

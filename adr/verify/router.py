@@ -219,6 +219,35 @@ def _all_checks(claim: Claim, ctx: CheckContext, ledger_only: bool) -> Settlemen
     return Settlement("supported", " ".join(reasons), evidence, verifier)
 
 
+def _model_veto(claim: Claim, ctx: CheckContext, tiers: ModelTiers, held: Settlement) -> Settlement:
+    """Deterministic checks all support a ``combine: all`` claim, but a model check in
+    its plan can still refute it: only a calibrated tier returns a refutation, so an
+    uncalibrated one advises and never overturns what the checks showed."""
+    calls: list[ModelCall] = []
+    for spec in (s for s in claim.check_plan if CATALOG[s.kind].runs == "model"):
+        call, reason = _run_model(claim, spec, ctx, tiers)
+        if call is None:
+            continue
+        calls.append(call)
+        if call.status == "refuted":
+            ref = EvidenceRef(
+                artifact_hash=call.packet_hash,
+                kind="evidence_packet",
+                stance="refutes",
+                note=f"{call.tier} verdict",
+            )
+            return Settlement(
+                "refuted",
+                reason,
+                [ref],
+                call.verifier,
+                confidence=call.calibrated,
+                model_calls=calls,
+            )
+    held.model_calls = calls
+    return held
+
+
 def settle(
     claim: Claim,
     ctx: CheckContext,
@@ -231,6 +260,8 @@ def settle(
     every tool result; the full plan, model tiers included, runs at pre-completion.
     """
     if claim.combine == "all" and (conjunction := _all_checks(claim, ctx, ledger_only)):
+        if conjunction.status == "supported" and tiers is not None and not ledger_only:
+            return _model_veto(claim, ctx, tiers, conjunction)
         return conjunction
     # Two or more deterministic checks that must all hold: below, only a refutation
     # settles the claim. A check that holds can't speak for the ones still uncertain.

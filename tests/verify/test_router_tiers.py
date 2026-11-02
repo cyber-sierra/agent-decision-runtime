@@ -250,3 +250,42 @@ def test_all_checks_ignore_a_waived_check_and_wait_for_the_adr_pass() -> None:
     assert router.settle(plan, ctx, ledger_only=True).status != "supported"
     only_waived = plan.model_copy(update={"check_plan": [waived, waived]})
     assert router.settle(only_waived, ctx).status == "waived"
+
+
+def test_a_calibrated_judge_can_refute_a_claim_whose_checks_all_support_it() -> None:
+    import json
+
+    from adr.core.events import Action, ActionResult, DecisionEvent
+
+    ledger = Ledger()
+    event = DecisionEvent(
+        run_id="r", harness="replay", adapter_version="0", checkpoint="post_action",
+        capability="observe", deadline_ms=1000,
+        action=Action(tool="Bash", args={"command": "curl $B/orders/1"}),
+        result=ActionResult(exit_code=0, output_refs=["h"]),
+    )  # fmt: skip
+    ledger.add(event, None)
+    ctx = CheckContext(
+        ledger, request="r", read_artifact={"h": "2 x Mug"}.get, store_artifact=lambda t: "s"
+    )
+    hold = CheckSpec(
+        kind="tool_output_contains", params={"source": "orders", "pattern": "Mug"}, description=""
+    )
+    ask = CheckSpec(kind="judge", params=Q, description="")
+    claim = _claim().model_copy(update={"combine": "all", "check_plan": [hold, hold, ask]})
+
+    def refute(system: str, prompt: str, schema: object) -> dict[str, object]:
+        packet = json.loads(prompt.split("Evidence packet (JSON):\n", 1)[1])
+        cited = [i["hash"] for i in packet["items"]]
+        return {"choice": "refuted", "probability": 0.02, "reason": "No.", "evidence_hashes": cited}
+
+    def tiers(calibrated: bool) -> router.ModelTiers:
+        return _tiers(
+            judge=Judge(FakeModel(refute)),
+            thresholds={"evidence_validity": (0.95, 0.8)},
+            calibrate=lambda model, version, kind, raw: (raw, calibrated, calibrated),
+        )
+
+    assert router.settle(claim, ctx, tiers=tiers(True)).status == "refuted"
+    s = router.settle(claim, ctx, tiers=tiers(False))  # uncalibrated: advice only
+    assert s.status == "supported" and s.model_calls
