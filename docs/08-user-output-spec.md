@@ -10,7 +10,7 @@ EGM's approach: reports go to files and chat gets a path; findings are ranked Bl
 
 ## Non-goals
 
-- No change to claims, checks, tiers, calibration or the decision record's schema.
+- No change to claims, checks, tiers or calibration, and none to the decision record's existing tables (one addition for acceptances, section 4).
 - No new severity field on `Claim`. Severity is derived when the report is rendered.
 - No change to fail-open behaviour. EGM stops when it can't run; ADR keeps going.
 - No docs site, icons or drift command (see "Left out").
@@ -19,9 +19,10 @@ EGM's approach: reports go to files and chat gets a path; findings are ranked Bl
 
 `adr report -o FILE` already writes a file (`cmd_report` in `adr/cli.py`). What changes:
 
-- ADR writes `.adr/reports/<run_id>.md` itself when a run finishes, and rewrites it at each Stop. (`.adr/` is already gitignored; a person who wants the report in a PR copies it out.) Open question: the hook that marks a run finished, to be confirmed in `adr/runtime.py`.
+- ADR writes `.adr/reports/<run_id>.md` itself at every Stop that isn't a block, right after `finish_run` in `adr/runtime.py` (a session that carries on updates the run at its next Stop, so the file is rewritten then). `.adr/` is already gitignored; a person who wants the report in a PR copies it out.
+- After each write ADR keeps the 50 newest report files and deletes the rest. The decision record still holds every run, so `adr report <run_id>` regenerates any deleted report. *(Decided 2026-11-02.)*
 - `/adr:report` (`plugin/commands/report.md`) runs `adr report -o` and shows only the path and the new `## Summary` section below. It no longer prints the whole report. `adr report` with no `-o` still prints everything to stdout, for shell use and tests.
-- The per-hook status line shrinks to the count plus, when anything is unsupported, the path: `ADR: 2 of 4 required claims supported. Details: .adr/reports/<run_id>.md`. The unverified-claim text moves out of the line and into the report. The agent-facing feedback (Claim / Gap / Do) is unchanged.
+- The per-hook status line shrinks to the count plus the path, whenever the count is below the total: `ADR: 2 of 4 required claims supported. Details: .adr/reports/<run_id>.md`. When every claim is supported the line has no path. The unverified-claim text moves out of the line and into the report. *(Decided 2026-11-02.)* The agent-facing feedback (Claim / Gap / Do) is unchanged.
 
 ## 2. A `## Summary` section, ranked
 
@@ -35,7 +36,7 @@ New first section of the report, before the run table. One bullet per required c
 
 Each bullet: claim text, status, who settled or last checked it (`resolved_by`), and the evidence hashes already shown in the claims table. The existing tables stay below as the trace from claim to evidence to check to verdict, which is the traceability EGM adds as a separate matrix.
 
-The rules are a first guess. The check that they are right: on the recorded M1 and M7 runs, every claim that blocked a run the hidden tests then failed should land in Blocker or Major. Adjust the table if not.
+Confirmed 2026-11-02: an uncertain, medium-risk claim whose blocking a guardrail cap ended (for example "The order lists exactly 2 mugs and 1 lamp") is 🟡 Major, not Blocker. Summary bullets are numbered, so `/adr:accept` (section 4) can name one. The rules are still a first guess. The check that they are right: on the recorded M1 and M7 runs, every claim that blocked a run the hidden tests then failed should land in Blocker or Major. Adjust the table if not.
 
 ## 3. Accepted trade-offs
 
@@ -46,7 +47,7 @@ When a guardrail ends a claim's blocking (`max_consecutive_blocks_per_claim`, `m
 Where ADR can ask, the question has one decision, a default first option, and an explicit way out. Two paths exist, and they differ:
 
 - **Pre-action in Claude Code:** `permissionDecision: "ask"` shows `permissionDecisionReason` in Claude Code's own permission dialog. ADR controls the text, not the buttons. Reason format: one sentence stating the action and the unsupported claim, then the claim's gap. No options are listed, since the dialog's are allow or deny.
-- **At the stop (`ask_human` returned by `_completion_check`, for example the withdrawn-requirement case):** ADR returns a block whose feedback tells the agent to ask the user. The agent writes the question, so ADR templates the instruction: ask exactly one question, name the unsupported claim, and offer these options with the first as the default: (1) `Proceed: accept it as a trade-off`, (2) `I will fix it first`, (3) `Pause`. An answer of (1) is recorded as an accepted trade-off.
+- **At the stop (`ask_human` returned by `_completion_check`, for example the withdrawn-requirement case):** ADR returns a block whose feedback tells the agent to ask the user. The agent writes the question, so ADR templates the instruction: ask exactly one question, name the unsupported claim, and offer these options with the first as the default: (1) `Proceed: accept it as a trade-off`, (2) `I will fix it first`, (3) `Pause`. ADR can't see the answer, and does not infer it from the agent's next turn. Instead the instruction tells the agent to say, on (1), that the person should run `/adr:accept <n>`, where `<n>` is the claim's number in the report's Summary. `/adr:accept <n>` (new plugin command, backed by `adr accept <n>`) records the acceptance, and the claim then shows under Accepted trade-offs with "accepted by you" in place of the guardrail name. Decided 2026-11-02. The record needs one new kind of row for acceptances, so the non-goal "no change to the decision record's schema" becomes "one added table or row type, no change to existing ones"; the shape is to be set against `adr/record/store.py`.
 - **Codex has no ask** (`docs/05-adapter-capability-matrix.md`); it keeps the existing downgrade to advise. No change.
 
 ## 5. Wording rules for text the person reads
@@ -65,21 +66,25 @@ Applied to the status line, Summary and ask-a-human instruction; not to agent fe
 | Summary and trade-offs | `adr/record/report.py` (new function, reads only through `RecordStore`) |
 | Status line | `adr/intervene/compose.py` (`summarize`), `adr/runtime.py` (`_user_status`) |
 | `/adr:report` | `plugin/commands/report.md` |
+| `/adr:accept` | new `plugin/commands/accept.md`, `adr/cli.py` (`adr accept`), `adr/record/store.py` (acceptance row) |
+| Report pruning | `adr/record/artifacts.py` or wherever the report is written |
 | Ask-a-human wording | `adr/runtime.py` (`ask_human` verdict feedback), `adr/adapters/claude_code/adapter.py` (`_render`) |
 
 ## Tests
 
 - Report: a fixture run with one refuted high-risk claim, one uncertain low-risk claim, one capped claim and one supported claim; assert the Summary groups them 🔴 / 🟢 / 🟡 and omits the supported one. Replay an older record; the Summary still renders.
 - Status line: output is one sentence and contains the path only when something is unsupported. Existing tests that pin the old wording change with it.
-- Ask-a-human: the stop-time feedback names one claim and lists the three options, default first.
+- Ask-a-human: the stop-time feedback names one claim and lists the three options, default first, and mentions `/adr:accept <n>` for option 1.
+- `adr accept <n>`: records the acceptance for Summary item `n`; an unknown `n` fails with a message; the claim then shows as accepted by the person in the next report.
+- Pruning: after the 51st report is written, the oldest file is gone and the 50 newest remain.
 - `adr report` with no `-o` output still starts with the run header's content (callers that parse it keep working).
 
 ## Risks and open questions
 
 - The status line change breaks anything that reads its text. Search `tests/` and `docs/` for the old wording before changing it.
-- A report file per run grows `.adr/`. Decide whether `adr` prunes old reports or leaves it to the person.
 - The severity table could hide a real problem under Nit: low-risk claims that matter to the request. Mitigation is the check in section 2, run before this ships.
-- The accepted-trade-off option (1) in section 4 depends on the agent relaying the answer. ADR can't observe it directly, so it records the trade-off only when the next turn's text shows the user chose it. Unverified: how reliably that matches.
+- `/adr:accept` adds a step for the person. If the agent forgets to tell them to run it, an accept is lost and the claim stays listed under its guardrail cap. Watch for this in the first real runs.
+- Pruning to 50 reports means a report older than that must be regenerated; it reflects the record as it is then, not as it was.
 
 ## Left out
 
