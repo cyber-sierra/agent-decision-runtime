@@ -23,7 +23,7 @@ from adr.verify.catalog import CATALOG, SLOTS, UnknownCheck, validate_spec
 from adr.verify.evidence import SELECTORS
 from adr.verify.gateway import ModelError, StructuredModel
 
-PROMPT_VERSION = "decompose-3"
+PROMPT_VERSION = "decompose-4"
 # The checks the decomposer may pick: every catalog kind, the model tiers included.
 # A required claim only uncalibrated models can check advises and never blocks
 # (the runtime's completion check), so a model check can't block on advice.
@@ -54,6 +54,11 @@ exactly these items, the request returned 200), use tool_output_contains with \
 the literal values from the request, not a model. source matches the tool name \
 and its arguments (a URL); do tells the agent to open or fetch that page and read \
 it, since the check can only read what the agent's own tool calls returned.
+- Patterns over commands (source, and first and then in ran_before) must survive how \
+agents write them: a shell command often keeps the host in a variable (curl \
+$BASE/cart), so match the path alone, never the host. Make each pattern specific \
+enough that a neighbouring path doesn't match it: /orders/\\d+ for an order page, \
+since /order also matches /orders/1.
 - Besides the claims the request states, add failure-mode claims: the specific ways \
 this task could go wrong (a boundary input, a broken neighbour, a proof test that \
 tests the wrong thing), each with a check that would show it didn't. Put a label in \

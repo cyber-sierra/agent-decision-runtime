@@ -515,7 +515,12 @@ Each phase runs with `--max-budget-usd` per run and a per-run `cost_cap_usd`, an
 - Normalize browser, fetch and `curl` results into typed evidence (page text; request with status and body).
 - *Built 2026-11-02:* one general check kind, `tool_output_contains` (a regex over the latest matching call's output, `expect=false` for absence). It covers page text and status codes as text; typed `response_status` and `json_path_equals` stay out until a case needs them. The decomposer sees it automatically, since it picks from the whole catalog.
 - *Built 2026-11-02:* the decomposer prompt (`decompose-3`) tells the model to use `tool_output_contains` for claims about what a page or response showed, with literal values from the request, and to word `do` as "open or fetch that page and read it". That `do` is the feedback when no matching call exists. ADR never calls tools itself.
-- Done when: the browser shop task's order-page claim settles without a model. Fuzzy claims stay with models.
+- *Live runs, 2026-11-02* (local stdlib shop, the agent on curl, gate+d+t2, Sonnet 5.5 decomposer, Haiku 5.5 T2, about $0.1 each):
+  - **Run 1 (`decompose-3`) failed.** The decomposer picked `tool_output_contains` and `ran_before` sensibly, but wrote patterns with the host (`curl.*127.0.0.1:8765/cart`). The agent kept the host in a shell variable (`$B/cart`), so nothing matched. A `then` pattern `/order` also matched `GET /order/1`, so the order claim was refuted and the agent was blocked twice for a step it had done correctly. It ended by refusing to repeat a write the hook demanded.
+  - **Fix (`decompose-4`):** patterns match the path alone and must not match neighbouring paths (`/orders/\d+`, not `/order`).
+  - **Run 2 passed.** Four claims (login, cart, order placed, order page lists mug and lamp) settled `supported` from the ledger with no model call and no block; the stop was allowed with one advisory on the model-only claim.
+  - **Not solved:** "exactly these items and nothing else" is only checked as "mug present, lamp present"; absence of other items and the quantities rest on the model-only claim, which advises. The decomposer also wrote a loose status regex (`200|ok|...`). Three of five T2 relevance calls timed out, so those claims were unvetted. One run each; the same prompt may behave differently next time.
+- Done when: the shop task's order-page claim settles without a model. Met on run 2, for presence only.
 
 ### 7.4 In-run coverage check
 - The decomposer lists requirements; T2 judges per requirement whether a claim covers it; an uncovered one becomes a required claim.
