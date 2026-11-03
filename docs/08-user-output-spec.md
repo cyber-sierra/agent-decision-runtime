@@ -58,6 +58,35 @@ Applied to the status line, Summary and ask-a-human instruction; not to agent fe
 - The problem first, then what is fine.
 - One idea per sentence. No semicolon-chained lists.
 
+## 6. Honoring an explicit "don't run tests" (proposed, not built)
+
+**Seen live, 2026-11-03.** A session was told "Do not run tests or any commands, and stop as soon as you have edited it." ADR blocked the stop twice until the agent ran the suite, and the agent followed ADR over the user. The run had no decision model, so ADR never asked whether the test claims belonged to a task that forbade tests. (The model path exists: T2's "does this claim belong?" check demotes a claim to advisory. Whether it would have handled this prompt is untested.)
+
+**Rule.** The user's own words beat ADR's template claims, and nothing else does. An instruction counts only if it comes from a user prompt (task start or a follow-up), never from the agent's text or a file the agent read.
+
+**How.**
+- The policy gets a short list of phrases for "don't verify", checked against each user prompt without a model: "don't / do not run (any) tests", "skip the tests", "no need to run tests", and similar. A hit records the quoted sentence.
+- On a hit, required claims whose evidence has to come from a test run (those whose applicability needs `test_suite` evidence) are waived, with the quote kept on the claim. Other claims are unchanged: `no_tests_disabled` reads git history, so it still applies.
+- A later user prompt that asks for tests ("now run the tests") lifts the waiver for claims not yet settled.
+- A partial instruction ("skip the slow integration tests") does not match. ADR does not guess; the claim keeps blocking, and `/adr:accept` is the way out.
+- The pre-action risk gate is untouched: not running tests does not excuse a push.
+
+**What the person sees.**
+- The report gets `## Waived at your request`, listing each waived claim and the sentence that waived it, so nothing goes unverified silently. Waived claims stay out of the Summary's unsupported items.
+- The status line gains a suffix when any are waived: `ADR: 3 of 3 required claims supported (1 waived at your request)`.
+
+**Where.** `adr/policy/default.yaml` and `adr/policy/schema.py` (phrases), the task-start and follow-up handling in `adr/runtime.py` (match, waive, record), `adr/record/report.py` (section), `adr/intervene/compose.py` (suffix).
+
+**Tests.**
+- A prompt with "don't run tests" waives the test-dependent claims and leaves `no_tests_disabled`; the same words in an agent message or a tool output waive nothing.
+- A later "run the tests" prompt restores blocking for unsettled claims.
+- "Skip the integration tests" waives nothing.
+- A waived run's report lists the quote, and the status line carries the suffix.
+
+**Open.**
+- The phrase list is English-only and will miss paraphrases. A decision model could widen it, at the cost of a model call and a risk of waiving by mistake, which is why the deterministic list comes first.
+- "Do not run any commands" is broader than "tests" and is not matched for now. That means the exact prompt from the live run, which says both, matches on its "tests" half only.
+
 ## Where the work is
 
 | Change | Files |
