@@ -143,3 +143,27 @@ def test_a_decision_labeller_drives_the_stop_the_same_way(runtime: Runtime, tmp_
     kinds = [(r["kind"], r["method"]) for r in s.rt.store.sentences_for_run("s")]
     assert kinds == [("plans", "model:fake:decisions"), ("asserts", "model:fake:decisions")]
     assert "| Statement matching | model: fake:decisions |" in render_report(s.rt.store, "s")
+
+
+def test_the_final_message_is_labelled_once_when_it_is_also_the_last_turn(
+    runtime: Runtime, tmp_path: Path
+) -> None:
+    """Seen live, 2026-11-03: the stop's message is the transcript's last turn, so every
+    sentence of it was labelled twice, about 40% of the calls."""
+    t = tmp_path / "t.jsonl"
+    s, labels = _session(runtime, tmp_path, {"sentences": [_item(1, "asserts", [OUTCOME])]})
+    _say(t, "Fixed it.", "1")
+    v = s.send(
+        {"checkpoint": "pre_completion", "agent_message": "Fixed it.", "transcript_path": str(t)}
+    )
+    assert len(labels.calls) == 1
+    assert labels.calls[0]["prompt"].count("Fixed it.") == 1  # one numbered sentence
+    assert v.feedback is not None and 'You said "Fixed it."' in v.feedback  # still reconciled
+    rows = s.rt.store.sentences_for_run("s")
+    assert [(r["source"], r["kind"]) for r in rows] == [("turn", "asserts")]
+    # A final message that is not a turn is still labelled as its own sentences (the same
+    # store and run id, so it is the newest row).
+    s2, _ = _session(runtime, tmp_path / "b", {"sentences": [_item(1, "plans")]})
+    s2.stop("I'll run the tests.")
+    newest = s2.rt.store.sentences_for_run("s")[-1]
+    assert (newest["source"], newest["kind"]) == ("final", "plans")

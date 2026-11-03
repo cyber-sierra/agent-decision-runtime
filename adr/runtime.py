@@ -290,6 +290,9 @@ class _Labelling:
     future: concurrent.futures.Future[Labels] | None
     sentences: list[tuple[str, int | None, str]]  # (source, turn number, text)
     skipped: str | None = None  # why there is no call
+    # The final message is also the last turn in the transcript: it is labelled once, as
+    # that turn, and the stop reads its labels from there.
+    final_turn: int | None = None
 
 
 @dataclass
@@ -1282,9 +1285,14 @@ class Runtime:
         the last one and the final message. None without a reconciler or sentences."""
         if self.labeller is None:
             return None
+        message = (event.agent_message or "").strip()
+        same = [seq for seq, text, _ in ctx.unlabelled if message and text.strip() == message]
+        final_turn = same[-1] if same else None
         sentences: list[tuple[str, int | None, str]] = [
             ("turn", seq, s) for seq, text, _ in ctx.unlabelled for s in split_sentences(text)
-        ] + [("final", None, s) for s in split_sentences(event.agent_message or "")]
+        ]
+        if final_turn is None:
+            sentences += [("final", None, s) for s in split_sentences(message)]
         if not sentences:
             return None
         if not run.paid_calls_allowed:
@@ -1303,7 +1311,7 @@ class Runtime:
             except Exception as exc:  # noqa: BLE001 - a bug here must not cost the stop its verdict
                 return Labels(model=labeller.model.name, error=f"{type(exc).__name__}: {exc}")
 
-        return _Labelling(self._claim_workers.submit(call), sentences)
+        return _Labelling(self._claim_workers.submit(call), sentences, final_turn=final_turn)
 
     def _reconcile(
         self,
@@ -1334,7 +1342,13 @@ class Runtime:
                     labelling.sentences, labels.sentences, strict=True
                 )
             ]
-            rec = reconcile_labelled([i for s, _, i in by_source if s == "final"], pairs, phrases)
+            final = [
+                i
+                for s, q, i in by_source
+                if (s == "final" and labelling.final_turn is None)
+                or (s == "turn" and q == labelling.final_turn)
+            ]
+            rec = reconcile_labelled(final, pairs, phrases)
             method = f"model:{labels.model}"
             for i, (src, seq, item) in enumerate(by_source):
                 self.store.record_sentence(
