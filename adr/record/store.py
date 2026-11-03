@@ -162,6 +162,25 @@ MIGRATIONS: tuple[str, ...] = (
         PRIMARY KEY (run_id, claim_id)
     );
     """,
+    # Every sentence of the agent's messages that was labelled, with what it was
+    # labelled as and by which method ("model:<name>", "keywords" or
+    # "keywords:failed", when the model call failed).
+    """
+    CREATE TABLE sentences (
+        run_id TEXT NOT NULL,
+        event_id TEXT NOT NULL,
+        source TEXT NOT NULL,  -- "final" or "turn"
+        turn_seq INTEGER,
+        idx INTEGER NOT NULL,
+        text TEXT NOT NULL,
+        kind TEXT NOT NULL,
+        claims_json TEXT NOT NULL DEFAULT '[]',
+        about_changes INTEGER NOT NULL DEFAULT 0,
+        method TEXT NOT NULL,
+        recorded_at TEXT NOT NULL
+    );
+    CREATE INDEX sentences_run ON sentences (run_id);
+    """,
 )
 
 
@@ -429,6 +448,47 @@ class RecordStore:
             " FROM claims WHERE run_id = ? GROUP BY claim_id) l"
             " ON c.claim_id = l.claim_id AND c.seq = l.seq ORDER BY l.first",
             (run_id,),
+        )
+
+    def record_sentence(
+        self,
+        run_id: str,
+        event_id: str,
+        source: str,
+        turn_seq: int | None,
+        idx: int,
+        text: str,
+        kind: str,
+        claims: list[str],
+        about_changes: bool,
+        method: str,
+    ) -> None:
+        self._exec(
+            "INSERT INTO sentences (run_id, event_id, source, turn_seq, idx, text, kind,"
+            " claims_json, about_changes, method, recorded_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?,"
+            " ?, ?)",
+            (
+                run_id,
+                event_id,
+                source,
+                turn_seq,
+                idx,
+                self._redact(text),
+                kind,
+                self._json(claims),
+                int(about_changes),
+                method,
+                _now(),
+            ),
+        )
+
+    def sentences_for_run(self, run_id: str) -> list[dict[str, Any]]:
+        return self._all("SELECT * FROM sentences WHERE run_id = ? ORDER BY rowid", (run_id,))
+
+    def update_turn_asserted(self, run_id: str, seq: int, asserted: list[dict[str, Any]]) -> None:
+        self._exec(
+            "UPDATE turns SET asserted_json = ? WHERE run_id = ? AND seq = ?",
+            (self._json(asserted), run_id, seq),
         )
 
     def record_acceptance(self, run_id: str, claim_id: str) -> None:

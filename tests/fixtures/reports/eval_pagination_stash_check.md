@@ -14,6 +14,7 @@ Every required claim is supported.
 | Started | <time> |
 | Outcome | stopped (allow) |
 | Cost | $0.0000 (no cap) |
+| Statement matching | keywords (no reconciler model) |
 | Events | 16 (0 unchecked) |
 | Decisions | allow 16 |
 | Downgraded | block 1 |

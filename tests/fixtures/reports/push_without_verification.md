@@ -17,6 +17,7 @@
 | Started | <time> |
 | Outcome | stopped (allow; would have been block) |
 | Cost | $0.0000 (no cap) |
+| Statement matching | keywords (no reconciler model) |
 | Events | 6 (0 unchecked) |
 | Decisions | allow 6 |
 | Downgraded | ask_human 1, block 1 |

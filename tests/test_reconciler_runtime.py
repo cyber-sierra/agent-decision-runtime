@@ -1,0 +1,129 @@
+"""Section 7 of docs/08-user-output-spec.md: a model labels what the agent says."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+from adr.claims.label import Labeller
+from adr.record.report import render_report
+from adr.runtime import Runtime
+from adr.verify.gateway import FakeModel, ModelError
+from tests.test_decomposer_runtime import Session
+from tests.test_turns import _hook, _say
+
+OUTCOME = "s/original_failure_reproduced_then_passes"
+PRESERVED = "s/existing_tests_still_pass"
+
+
+def _session(runtime: Runtime, tmp_path: Path, *responses: object) -> tuple[Session, FakeModel]:
+    s = Session(runtime, FakeModel({"claims": []}), tmp_path)
+    labels = FakeModel(*responses)  # type: ignore[arg-type]
+    s.rt.labeller = Labeller(labels)
+    s.start()
+    # A test file and a change: the template claims' evidence is now possible.
+    s.edit("tests/test_up.py", "def test_finishes():\n    pass\n")
+    return s, labels
+
+
+def _item(n: int, kind: str, claims: list[str] | None = None, changes: bool = False) -> dict:  # type: ignore[type-arg]
+    return {"n": n, "kind": kind, "claims": claims or [], "about_changes": changes}
+
+
+def _agent_claims(s: Session) -> list[str]:
+    rows = s.rt.store.latest_claims("s")
+    return [json.loads(r["claim_json"])["text"] for r in rows if "/agent/" in r["claim_id"]]
+
+
+def test_a_plan_is_not_an_assertion_and_every_sentence_is_stored(
+    runtime: Runtime, tmp_path: Path
+) -> None:
+    s, labels = _session(
+        runtime,
+        tmp_path,
+        {
+            "sentences": [
+                _item(1, "plans"),  # "existing tests" would match the keyword list
+                _item(2, "asserts", [OUTCOME]),
+                _item(3, "other", [], True),
+            ]
+        },
+    )
+    v = s.stop("I'll run the existing tests next. Fixed it. I didn't change any code.")
+    assert v.decision == "block" and v.feedback is not None
+    assert 'You said "Fixed it."' in v.feedback
+    assert _agent_claims(s) == ["Fixed it."]  # the plan was not recorded as an assertion
+    rows = s.rt.store.sentences_for_run("s")
+    assert [(r["kind"], r["about_changes"], r["method"]) for r in rows] == [
+        ("plans", 0, "model:fake"),
+        ("asserts", 0, "model:fake"),
+        ("other", 1, "model:fake"),  # the statement about changes is in the record
+    ]
+    assert "| Statement matching | model: fake |" in render_report(s.rt.store, "s")
+    assert len(labels.calls) == 1  # one batched call for the stop
+
+
+def test_a_failed_call_falls_back_to_keywords_and_says_so(runtime: Runtime, tmp_path: Path) -> None:
+    s, _ = _session(runtime, tmp_path, ModelError("down"))
+    v = s.stop("Fixed it. The full suite passes.")
+    assert v.decision == "block"  # the stop is still checked
+    assert {r["method"] for r in s.rt.store.sentences_for_run("s")} == {"keywords:failed"}
+    check = next(c for c in s.rt.store.checks_for_run("s") if c["tier"] == "reconciler")
+    assert "down" in check["result"] and "keywords used" in check["result"]
+    assert "keywords (model call failed)" in render_report(s.rt.store, "s")
+
+
+def test_no_reconciler_means_keywords_and_no_call(runtime: Runtime, tmp_path: Path) -> None:
+    s = Session(runtime, FakeModel({"claims": []}), tmp_path)
+    s.start()
+    s.edit("tests/test_up.py", "def test_finishes():\n    pass\n")
+    s.stop("Fixed it.")
+    assert {r["method"] for r in s.rt.store.sentences_for_run("s")} == {"keywords"}
+    assert "keywords (no reconciler model)" in render_report(s.rt.store, "s")
+
+
+def test_nothing_said_means_no_call(runtime: Runtime, tmp_path: Path) -> None:
+    s, labels = _session(runtime, tmp_path)
+    s.send({"checkpoint": "pre_completion"})
+    assert labels.calls == []
+
+
+def test_the_model_sees_the_request_and_a_redacted_digest_not_raw_output(
+    runtime: Runtime, tmp_path: Path
+) -> None:
+    s, labels = _session(runtime, tmp_path, {"sentences": [_item(1, "other")]})
+    s.bash("curl -H 'Authorization: Bearer abcdef1234567890' http://x", "SECRET-OUTPUT-LINE", 0)
+    s.stop("Done.")
+    prompt = labels.calls[0]["prompt"]
+    assert "Files changed:" in prompt and "test_up.py" in prompt
+    assert "abcdef1234567890" not in prompt  # redacted like everything recorded
+    assert "SECRET-OUTPUT-LINE" not in prompt  # raw tool output is untrusted: not sent
+
+
+def test_turns_are_labelled_at_the_stop_in_the_same_call(runtime: Runtime, tmp_path: Path) -> None:
+    t = tmp_path / "t.jsonl"
+    s, labels = _session(
+        runtime,
+        tmp_path,
+        {"sentences": [_item(1, "plans"), _item(2, "asserts", [OUTCOME]), _item(3, "other")]},
+    )
+    _say(t, "I'll start by reading any existing tests.", "1")
+    _say(t, "Fixed, uploads now complete.", "2")
+    _hook(
+        s,
+        t,
+        {
+            "checkpoint": "post_action",
+            "action": {"tool": "Bash", "args": {"command": "ls"}},
+            "result": {"exit_code": 0},
+        },
+    )
+    assert labels.calls == []  # nothing is labelled mid-run
+    s.send({"checkpoint": "pre_completion", "agent_message": "Done.", "transcript_path": str(t)})
+    assert len(labels.calls) == 1
+    rows = s.rt.store.turns_for_run("s")
+    assert json.loads(rows[0]["asserted_json"]) == []  # the plan asserts nothing
+    [asserted] = json.loads(rows[1]["asserted_json"])
+    assert asserted["claim"] == OUTCOME and asserted["hedged"] is False
+    assert asserted["status"] == "uncertain"  # as it stood when the turn was written
+    assert "Claims asserted before they were shown: 1." in render_report(s.rt.store, "s")

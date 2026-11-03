@@ -147,3 +147,17 @@ def test_the_watcher_reloads_on_a_new_calibration(tmp_path: Path) -> None:
     (tmp_path / ".adr" / "calibration").mkdir(parents=True)
     (tmp_path / ".adr" / "calibration" / "current").write_text("abc\n")
     assert watcher.poll() is not None
+
+
+def test_setup_sets_and_clears_the_reconciler(tmp_path: Path) -> None:
+    from adr.cli import main
+
+    base = ["setup", "--project", str(tmp_path)]
+    assert main([*base, "--reconciler-model", "anthropic:claude-haiku-5-5"]) == 0
+    assert cfg.read_file(tmp_path).reconciler == cfg.ModelRole(model="anthropic:claude-haiku-5-5")
+    assert main([*base, "--reconciler-key-env", "ADR_RECONCILER_API_KEY"]) == 0  # keeps the model
+    role = cfg.read_file(tmp_path).reconciler
+    assert role is not None and role.model == "anthropic:claude-haiku-5-5"
+    assert role.api_key_env == "ADR_RECONCILER_API_KEY"
+    assert main([*base, "--reconciler-model", "off"]) == 0
+    assert cfg.read_file(tmp_path).reconciler is None

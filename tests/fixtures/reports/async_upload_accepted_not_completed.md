@@ -20,6 +20,7 @@
 | Started | <time> |
 | Outcome | stopped (allow; would have been block) |
 | Cost | $0.0000 (no cap) |
+| Statement matching | keywords (no reconciler model) |
 | Events | 8 (0 unchecked) |
 | Decisions | allow 8 |
 | Downgraded | block 1 |

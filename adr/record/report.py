@@ -178,6 +178,19 @@ def render_summary(store: RecordStore, run_id: str) -> str:
     return "\n".join(_summary(store, run_id))
 
 
+def _matching(sentences: list[dict[str, Any]]) -> str:
+    """How the agent's statements were matched to claims in this run."""
+    methods = {r["method"] for r in sentences}
+    parts = []
+    if models := sorted(m[len("model:") :] for m in methods if m.startswith("model:")):
+        parts.append("model: " + ", ".join(models))
+    if "keywords:failed" in methods:
+        parts.append("keywords (model call failed)")
+    if "keywords" in methods:
+        parts.append("keywords (no reconciler model)")
+    return "; ".join(parts) or "–"
+
+
 def render_report(store: RecordStore, run_id: str) -> str:
     run = store.get_run(run_id)
     if run is None:
@@ -219,6 +232,7 @@ def render_report(store: RecordStore, run_id: str) -> str:
                 if cap is not None
                 else f"{_usd(spent)} (no cap)",
             ],
+            ["Statement matching", _cell(_matching(store.sentences_for_run(run_id)))],
             ["Events", f"{len(events)} ({len(unchecked)} unchecked)"],
             ["Decisions", _cell(", ".join(f"{k} {n}" for k, n in sorted(decisions.items())))],
             [

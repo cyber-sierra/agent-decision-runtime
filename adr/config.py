@@ -28,7 +28,7 @@ from adr.verify.gateway import PROVIDERS
 
 LEVELS: tuple[Capability, ...] = get_args(Capability)
 DEFAULT_DECOMPOSER_EFFORT = "low"
-MODEL_ROLES = ("decomposer", "judge", "critic")
+MODEL_ROLES = ("decomposer", "judge", "critic", "reconciler")
 # A key variable must look like one, so a committed adr.yaml can't send, say,
 # GITHUB_TOKEN or AWS_SECRET_ACCESS_KEY to a model endpoint.
 _KEY_ENV = re.compile(r"ADR_[A-Z0-9_]+|[A-Z0-9_]*API_KEY")
@@ -118,6 +118,8 @@ class Config(BaseModel):
     decomposer: ModelRole | None = None
     judge: ModelRole | None = None  # T3
     critic: ModelRole | None = None  # adversarial review of the claims (adr/critic/)
+    # Labels what the agent says (adr/claims/label.py); off: keywords match it to claims.
+    reconciler: ModelRole | None = None
     decision: DecisionRole | None = None  # T2
     cost_cap_usd: float | None = Field(default=None, ge=0)
 

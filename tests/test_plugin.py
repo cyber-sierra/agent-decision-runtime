@@ -220,8 +220,18 @@ def test_the_first_session_asks_for_setup(project: Path, adr_bin: Path) -> None:
     try:
         first = json.loads(_run("session-start.sh", adr_bin=bin_))["systemMessage"]
         assert first.startswith("ADR on (level: advise), deterministic checks only")
-        assert "/adr:setup" in first and "critic" in first
+        assert "/adr:setup" in first and "critic" in first and "keywords" in first
+        # A config without a reconciler still says statements are matched by keywords.
         _run("run.sh", "setup", "--level", "advise", adr_bin=bin_, cwd=project)
+        middle = json.loads(_run("session-start.sh", adr_bin=bin_))["systemMessage"]
+        assert (
+            middle.startswith("ADR on (level: advise).")
+            and "matched to claims by keywords" in middle
+        )
+        _run(
+            "run.sh", "setup", "--reconciler-model", "anthropic:claude-haiku-5-5",
+            adr_bin=bin_, cwd=project,
+        )  # fmt: skip
         later = json.loads(_run("session-start.sh", adr_bin=bin_))["systemMessage"]
         assert later.startswith("ADR on (level: advise).") and "/adr:setup" not in later
     finally:

@@ -391,7 +391,7 @@ def cmd_setup(args: argparse.Namespace) -> int:
     update: dict[str, Any] = {}
     if args.level is not None:
         update["intervention"] = {**current.intervention, args.harness: args.level}
-    for role in ("decomposer", "judge", "critic"):
+    for role in ("decomposer", "judge", "critic", "reconciler"):
         spec = getattr(args, f"{role}_model")
         base_url, key_env = getattr(args, f"{role}_base_url"), getattr(args, f"{role}_key_env")
         if spec is not None and spec.lower() in ("", "off", "none"):
@@ -683,7 +683,7 @@ def _test_models(project: Path, config: Any) -> int:
         "additionalProperties": False,
     }
     failed = 0
-    for role in ("decomposer", "judge", "critic", "decision"):
+    for role in ("decomposer", "judge", "critic", "reconciler", "decision"):
         spec = getattr(config, role)
         if spec is None:
             continue
@@ -1202,9 +1202,10 @@ def build_parser() -> argparse.ArgumentParser:
         ("decomposer", "turns each request into claims"),
         ("judge", "the T3 judge"),
         ("critic", "the critic, which challenges the claims"),
+        ("reconciler", "the reconciler, which labels what the agent says"),
     ):
         p.add_argument(f"--{role}-model", help=f"{what}: anthropic:<id> or openai:<id>, or off")
-    for role in ("decomposer", "judge", "critic"):
+    for role in ("decomposer", "judge", "critic", "reconciler"):
         p.add_argument(f"--{role}-base-url", help=f"an OpenAI-compatible API for the {role}")
         p.add_argument(f"--{role}-key-env", help=f"the env var holding the {role}'s API key")
     p.add_argument("--effort", default="low", help="effort for the models set here (default: low)")
