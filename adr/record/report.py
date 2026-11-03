@@ -119,9 +119,10 @@ def summary_items(store: RecordStore, run_id: str) -> list[dict[str, Any]]:
             severity = "blocker"
         elif unsettled_model_only(claim):
             severity = "nit"
-        elif claim["risk"] == "high":
-            severity = "blocker"
-        elif cap or claim["id"] in accepted or claim["risk"] == "medium":
+        elif claim["risk"] != "low" or cap or claim["id"] in accepted:
+            # Not refuted: ADR couldn't verify it, which is not the same as evidence against.
+            # Recorded runs opened with a Blocker in 32 of 58 passing runs when unverified
+            # high-risk claims counted as one.
             severity = "major"
         else:
             severity = "nit"

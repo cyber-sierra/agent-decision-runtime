@@ -2,12 +2,9 @@
 
 ## Summary
 
-**🔴 Blocker**
-
-1. The original failure no longer happens. (uncertain, last checked by ledger: reproduced_then_passes (det-2))
-
 **🟡 Major**
 
+1. The original failure no longer happens. (uncertain, last checked by ledger: reproduced_then_passes (det-2))
 2. Existing behavior still works. (uncertain, last checked by ledger: suite_passes_after_change (det-2))
 
 ## Run
