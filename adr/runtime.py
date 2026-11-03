@@ -30,8 +30,8 @@ from adr.adapters.registry import get_adapter
 from adr.claims.decompose import required_claims
 from adr.claims.decomposer import PROMPT_VERSION, Decomposer, Decomposition
 from adr.claims.graph import ClaimGraph
+from adr.claims.label import MAX_LABELLED_SENTENCES, DecisionLabeller, Labelled, Labeller, Labels
 from adr.claims.label import PROMPT_VERSION as LABEL_PROMPT_VERSION
-from adr.claims.label import DecisionLabeller, Labelled, Labeller, Labels
 from adr.claims.reconcile import Reconciliation, reconcile, reconcile_labelled, split_sentences
 from adr.core.capability import downgrade, effective_level
 from adr.core.claims import Claim, VerifierInfo
@@ -293,6 +293,7 @@ class _Labelling:
     # The final message is also the last turn in the transcript: it is labelled once, as
     # that turn, and the stop reads its labels from there.
     final_turn: int | None = None
+    dropped: int = 0  # older sentences left unlabelled over the cap
 
 
 @dataclass
@@ -1288,11 +1289,7 @@ class Runtime:
         message = (event.agent_message or "").strip()
         same = [seq for seq, text, _ in ctx.unlabelled if message and text.strip() == message]
         final_turn = same[-1] if same else None
-        sentences: list[tuple[str, int | None, str]] = [
-            ("turn", seq, s) for seq, text, _ in ctx.unlabelled for s in split_sentences(text)
-        ]
-        if final_turn is None:
-            sentences += [("final", None, s) for s in split_sentences(message)]
+        sentences, dropped = self._pick_sentences(ctx, message, final_turn)
         if not sentences:
             return None
         if not run.paid_calls_allowed:
@@ -1311,7 +1308,42 @@ class Runtime:
             except Exception as exc:  # noqa: BLE001 - a bug here must not cost the stop its verdict
                 return Labels(model=labeller.model.name, error=f"{type(exc).__name__}: {exc}")
 
-        return _Labelling(self._claim_workers.submit(call), sentences, final_turn=final_turn)
+        return _Labelling(
+            self._claim_workers.submit(call), sentences, final_turn=final_turn, dropped=dropped
+        )
+
+    @staticmethod
+    def _pick_sentences(
+        ctx: _RunContext, message: str, final_turn: int | None
+    ) -> tuple[list[tuple[str, int | None, str]], int]:
+        """The sentences to label at this stop, oldest first, and how many were left
+        out over the cap. The message the stop reads comes first: its labels drive the
+        feedback, so a message longer than the cap keeps its last sentences (where a
+        report puts its claims). Then whole turns, newest first, while they fit. A
+        sentence left unlabelled adds no assertion, and no excuse: never a lifted block."""
+        cap = MAX_LABELLED_SENTENCES
+        final: list[tuple[str, int | None, str]] = [
+            ("turn", seq, s)
+            for seq, text, _ in ctx.unlabelled
+            if seq == final_turn
+            for s in split_sentences(text)
+        ]
+        if final_turn is None:
+            final = [("final", None, s) for s in split_sentences(message)]
+        final = final[-cap:]
+        budget = cap - len(final)
+        older: list[tuple[str, int | None, str]] = []
+        for seq, text, _ in reversed([u for u in ctx.unlabelled if u[0] != final_turn]):
+            turn = [("turn", seq, s) for s in split_sentences(text)]
+            if len(turn) > budget:
+                break
+            older = turn + older
+            budget -= len(turn)
+        every = sum(len(split_sentences(text)) for _, text, _ in ctx.unlabelled)
+        if final_turn is None:
+            every += len(split_sentences(message))
+        picked = older + final  # chronological: the final message is the newest thing written
+        return picked, every - len(picked)
 
     def _reconcile(
         self,
@@ -1332,7 +1364,7 @@ class Runtime:
         if labelling is not None:
             labels = labelling.future.result() if labelling.future else None
             error = labelling.skipped or (labels.error if labels else "no result")
-            self._record_reconciler_check(run, labels, error)
+            self._record_reconciler_check(run, labels, error, labelling.dropped)
             if error:
                 labels = None
         if labels is not None and labelling is not None:
@@ -1408,7 +1440,7 @@ class Runtime:
             )  # fmt: skip
 
     def _record_reconciler_check(
-        self, run: RunState, labels: Labels | None, error: str | None
+        self, run: RunState, labels: Labels | None, error: str | None, dropped: int = 0
     ) -> None:
         ok = error is None and labels is not None
         cost = _spend(run, labels.cost_usd if labels else None, ok) if labels else 0.0
@@ -1421,7 +1453,10 @@ class Runtime:
             model_version=LABEL_PROMPT_VERSION,
             latency_ms=labels.latency_ms if labels else None,
             cost_usd=cost,
-            result=f"error: {_clip(error, 300)}; keywords used" if error else "labelled",
+            result=f"error: {_clip(error, 300)}; keywords used"
+            if error
+            else "labelled"
+            + (f"; {dropped} older sentences left unlabelled over the cap" if dropped else ""),
         )
 
     def _record_agent_claims(

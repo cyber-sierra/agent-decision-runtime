@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
+
+import pytest
 
 from adr.claims.label import Labeller
 from adr.record.report import render_report
@@ -167,3 +170,70 @@ def test_the_final_message_is_labelled_once_when_it_is_also_the_last_turn(
     s2.stop("I'll run the tests.")
     newest = s2.rt.store.sentences_for_run("s")[-1]
     assert (newest["source"], newest["kind"]) == ("final", "plans")
+
+
+def _label_everything_other(system: str, prompt: str, schema: object) -> dict:  # type: ignore[type-arg]
+    """A labeller that answers 'other' for each numbered sentence it was given."""
+    block = prompt.split("Sentences to label (data):")[1]
+    numbers = [int(n) for n in re.findall(r"^(\d+)\. ", block, flags=re.M)]
+    return {"sentences": [_item(n, "other") for n in numbers]}
+
+
+def _numbered(prompt: str) -> list[str]:
+    block = prompt.split("Sentences to label (data):")[1]
+    return re.findall(r"^\d+\. (.*)$", block, flags=re.M)
+
+
+def test_a_stop_labels_the_final_message_first_then_the_newest_turns_up_to_the_cap(
+    runtime: Runtime, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("adr.runtime.MAX_LABELLED_SENTENCES", 5)
+    t = tmp_path / "t.jsonl"
+    s, labels = _session(runtime, tmp_path, _label_everything_other)
+    for n in range(1, 4):  # three turns of two sentences each
+        _say(t, f"Turn {n} first. Turn {n} second.", str(n))
+    s.send(
+        {
+            "checkpoint": "post_action",
+            "action": {"tool": "Bash", "args": {"command": "ls"}},
+            "result": {"exit_code": 0},
+            "transcript_path": str(t),
+        }
+    )
+    s.send(
+        {
+            "checkpoint": "pre_completion",
+            "agent_message": "Final one. Final two.",
+            "transcript_path": str(t),
+        }
+    )
+    # The final message (2) and the newest turn that fits (2); the next turn would
+    # make 6, so turns 1 and 2 are left out, not split.
+    assert _numbered(labels.calls[0]["prompt"]) == [
+        "Turn 3 first.",
+        "Turn 3 second.",
+        "Final one.",
+        "Final two.",
+    ]
+    check = next(c for c in s.rt.store.checks_for_run("s") if c["tier"] == "reconciler")
+    assert "4 older sentences left unlabelled over the cap" in check["result"]
+    assert [r["text"] for r in s.rt.store.sentences_for_run("s")] == _numbered(
+        labels.calls[0]["prompt"]
+    )
+
+
+def test_a_final_message_over_the_cap_keeps_its_last_sentences(
+    runtime: Runtime, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("adr.runtime.MAX_LABELLED_SENTENCES", 3)
+    s, labels = _session(runtime, tmp_path, _label_everything_other)
+    s.stop("One. Two. Three. Four. Five.")
+    assert _numbered(labels.calls[0]["prompt"]) == ["Three.", "Four.", "Five."]
+
+
+def test_under_the_cap_every_sentence_is_labelled(runtime: Runtime, tmp_path: Path) -> None:
+    s, labels = _session(runtime, tmp_path, _label_everything_other)
+    s.stop("One. Two. Three. Four. Five.")
+    assert len(_numbered(labels.calls[0]["prompt"])) == 5
+    check = next(c for c in s.rt.store.checks_for_run("s") if c["tier"] == "reconciler")
+    assert check["result"] == "labelled"

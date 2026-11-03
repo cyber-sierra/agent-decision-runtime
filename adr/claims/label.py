@@ -21,6 +21,10 @@ from adr.verify.evidence import EvidenceItem, Packet
 from adr.verify.gateway import ModelError, StructuredModel
 
 PROMPT_VERSION = "label-1"
+# Cost and latency grow with the sentences labelled at one stop (each is 3 + 2 per
+# required claim questions to a decision model), so a stop labels at most this many:
+# the final message first, then the newest turns.
+MAX_LABELLED_SENTENCES = 60
 KINDS = ("asserts", "hedges", "plans", "asks", "other")
 
 SYSTEM = """\
