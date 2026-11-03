@@ -10,6 +10,7 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass, field
 
+from adr.claims.label import Labelled
 from adr.core.claims import Claim
 from adr.policy.schema import ClaimTemplate
 
@@ -61,3 +62,35 @@ def reconcile(
         if not hit:
             unmatched.append(sentence)
     return Reconciliation(sentences=sentences, matches=matches, unmatched=unmatched)
+
+
+def reconcile_labelled(
+    labelled: list[Labelled],
+    claims: list[tuple[Claim, ClaimTemplate]],
+    uncertainty_phrases: list[str],
+) -> Reconciliation:
+    """The same result as ``reconcile``, from a model's labels. An assertion is the
+    model's word. A hedge excuses a claim only when the sentence also has one of the
+    policy's uncertainty phrases: an excuse turns a block into advice, and the model
+    is uncalibrated."""
+    matches = {c.id: ClaimMatch(claim_id=c.id) for c, _ in claims}
+    unmatched = []
+    for item in labelled:
+        hit = False
+        for claim_id in item.claims:
+            match = matches.get(claim_id)
+            if match is None:
+                continue
+            if item.kind == "asserts":
+                match.asserted_in.append(item.text)
+                hit = True
+            elif item.kind == "hedges" and any(
+                _contains(item.text, p) for p in uncertainty_phrases
+            ):
+                match.acknowledged_uncertain_in.append(item.text)
+                hit = True
+        if not hit:
+            unmatched.append(item.text)
+    return Reconciliation(
+        sentences=[i.text for i in labelled], matches=matches, unmatched=unmatched
+    )

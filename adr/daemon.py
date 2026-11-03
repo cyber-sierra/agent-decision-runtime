@@ -37,7 +37,7 @@ from adr.verify.judge import Judge
 def _role_model(project: Path, config: Config, role: str) -> StructuredModel | None:
     """The configured model for a role, cached on disk, or None (off, or a bad spec)."""
     spec = getattr(config, role)
-    if spec is None:
+    if spec is None or isinstance(spec, str):  # off, or the reconciler using the decision model
         return None
     try:
         model = model_from_spec(spec.model, spec.effort, spec.base_url, spec.api_key_env)
@@ -62,18 +62,21 @@ def apply_config(runtime: Runtime, config: Config, project: Path) -> None:
     calibration = Calibration.load(paths.adr_dir(project) / "calibration")
     # A run pins the config and the calibration it was settled with.
     pinned = config.hash + (calibration.id if calibration else "")
+    decision = _decision(project, config)
     runtime.configure(
         user_levels=config.intervention,
         decomposer_model=_role_model(project, config, "decomposer"),
         cost_cap_usd=config.cost_cap_usd,
         config_hash=hashlib.sha256(pinned.encode()).hexdigest()[:12],
-        decision_model=_decision(project, config),
+        decision_model=decision,
         judge=Judge(judge_model, config.judge.max_tokens or 600)
         if judge_model is not None and config.judge is not None
         else None,
         calibrate=calibration.calibrate if calibration else None,
         calibration_id=calibration.id if calibration else None,
         critic_model=_role_model(project, config, "critic"),
+        reconciler_model=_role_model(project, config, "reconciler"),
+        reconciler_decisions=decision if config.reconciler == "decision" else None,
     )
     if config.decision is not None:
         runtime.decision_timeout_s = config.decision.latency_budget_ms / 1000

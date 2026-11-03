@@ -53,7 +53,7 @@ def test_report_matches_snapshot(path: Path, runtime: Runtime) -> None:
 def test_push_report_shows_gate_check_and_would_have_blocked(runtime: Runtime) -> None:
     path = FIXTURES / "trajectories" / "push_without_verification.jsonl"
     report = _report_for(path, runtime)
-    header = report.split("\n## ")[0]
+    header = _section(report, "Run")
     assert "| Effective capability | observe |" in header
     assert f"| Policy version | `{runtime.policy.policy.version}@" in header
     assert "| Cost | $0.0000 (no cap) |" in header

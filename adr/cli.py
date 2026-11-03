@@ -170,10 +170,11 @@ def cmd_replay(args: argparse.Namespace) -> int:
 
 
 def cmd_report(args: argparse.Namespace) -> int:
-    from adr.record.report import render_report
+    from adr.record.report import render_report, render_summary, report_ref, write_report
     from adr.record.store import RecordStore
 
-    db = paths.db_path(_project_from(args.project, {}).resolve())
+    project = _project_from(args.project, {}).resolve()
+    db = paths.db_path(project)
     if not db.exists():
         print(f"adr: no decision record at {db}", file=sys.stderr)
         return 1
@@ -184,6 +185,9 @@ def cmd_report(args: argparse.Namespace) -> int:
             print(f"adr: {message}", file=sys.stderr)
             return 1
         report = render_report(store, run_id)
+        if args.summary:
+            write_report(store, run_id, paths.adr_dir(project) / "reports")
+            report = f"Full report: {report_ref(run_id)}\n\n{render_summary(store, run_id)}\n"
     finally:
         store.close()
     if args.output:
@@ -221,6 +225,32 @@ def _resolve_run(store: Any, run_id: str | None) -> tuple[str | None, str]:
     if not runs:
         return None, "ADR has recorded no runs in this project yet."
     return str(runs[-1]["run_id"]), ""
+
+
+def cmd_accept(args: argparse.Namespace) -> int:
+    from adr.record.report import summary_items, write_report
+
+    project = _project_from(args.project, {}).resolve()
+    store = _open_record(project)
+    if store is None:
+        print("ADR has recorded no runs in this project yet.")
+        return 1
+    try:
+        run_id, message = _resolve_run(store, args.run_id)
+        if run_id is None:
+            print(message)
+            return 1
+        items = summary_items(store, run_id)
+        item = next((i for i in items if str(i["n"]) == str(args.n).strip()), None)
+        if item is None:
+            print(f"adr: no item {args.n!r} in the Summary of run {run_id} ({len(items)} items).")
+            return 1
+        store.record_acceptance(run_id, item["claim"]["id"])
+        write_report(store, run_id, paths.adr_dir(project) / "reports")
+        print(f"Accepted as a trade-off: {item['claim']['text']}")
+    finally:
+        store.close()
+    return 0
 
 
 def _claim_rows(store: Any, run_id: str) -> list[dict[str, Any]]:
@@ -361,15 +391,17 @@ def cmd_setup(args: argparse.Namespace) -> int:
     update: dict[str, Any] = {}
     if args.level is not None:
         update["intervention"] = {**current.intervention, args.harness: args.level}
-    for role in ("decomposer", "judge", "critic"):
+    for role in ("decomposer", "judge", "critic", "reconciler"):
         spec = getattr(args, f"{role}_model")
         base_url, key_env = getattr(args, f"{role}_base_url"), getattr(args, f"{role}_key_env")
         if spec is not None and spec.lower() in ("", "off", "none"):
             update[role] = None
+        elif role == "reconciler" and spec == "decision":
+            update[role] = "decision"  # the T2 decision model labels what the agent says
         elif spec is not None or base_url is not None or key_env is not None:
             # Changing one setting keeps the role's others (its gateway, key, limits).
             existing = getattr(current, role)
-            role_update = existing.model_dump() if existing is not None else {}
+            role_update = existing.model_dump() if isinstance(existing, cfg.ModelRole) else {}
             role_update.update(
                 {
                     k: v
@@ -653,9 +685,10 @@ def _test_models(project: Path, config: Any) -> int:
         "additionalProperties": False,
     }
     failed = 0
-    for role in ("decomposer", "judge", "critic", "decision"):
+    for role in ("decomposer", "judge", "critic", "reconciler", "decision"):
         spec = getattr(config, role)
-        if spec is None:
+        # A reconciler set to "decision" uses the decision model, which is tested itself.
+        if spec is None or spec == "decision":
             continue
         try:
             if role == "decision":
@@ -1146,6 +1179,14 @@ def build_parser() -> argparse.ArgumentParser:
     with_project(p, default=None)
     p.set_defaults(func=cmd_claims)
 
+    p = sub.add_parser(
+        "accept", help="accept an unsupported claim as a trade-off, by its number in the report"
+    )
+    p.add_argument("n", help="the claim's number in the report's Summary")
+    p.add_argument("--run", dest="run_id", help="run to accept it in (default: the latest run)")
+    with_project(p, default=None)
+    p.set_defaults(func=cmd_accept)
+
     p = sub.add_parser("why", help="the last verdict that was not a plain allow, and why")
     p.add_argument("run_id", nargs="?")
     with_project(p, default=None)
@@ -1164,9 +1205,14 @@ def build_parser() -> argparse.ArgumentParser:
         ("decomposer", "turns each request into claims"),
         ("judge", "the T3 judge"),
         ("critic", "the critic, which challenges the claims"),
+        ("reconciler", "the reconciler, which labels what the agent says"),
     ):
-        p.add_argument(f"--{role}-model", help=f"{what}: anthropic:<id> or openai:<id>, or off")
-    for role in ("decomposer", "judge", "critic"):
+        p.add_argument(
+            f"--{role}-model",
+            help=f"{what}: anthropic:<id> or openai:<id>, or off"
+            + (", or decision (use the decision model)" if role == "reconciler" else ""),
+        )
+    for role in ("decomposer", "judge", "critic", "reconciler"):
         p.add_argument(f"--{role}-base-url", help=f"an OpenAI-compatible API for the {role}")
         p.add_argument(f"--{role}-key-env", help=f"the env var holding the {role}'s API key")
     p.add_argument("--effort", default="low", help="effort for the models set here (default: low)")
@@ -1191,6 +1237,11 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("report", help="render one run from the decision record as Markdown")
     p.add_argument("run_id", nargs="?", help="run to report (default: the latest run)")
     p.add_argument("-o", "--output", help="write the report to this file instead of stdout")
+    p.add_argument(
+        "--summary",
+        action="store_true",
+        help="write the report to .adr/reports and print its path and Summary only",
+    )
     with_project(p, default=None)
     p.set_defaults(func=cmd_report)
 

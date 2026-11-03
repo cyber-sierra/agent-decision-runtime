@@ -98,6 +98,46 @@ class JevDecisions:
             served,
         )
 
+    def decide_many(
+        self, packet: Packet, questions: dict[str, str], timeout_s: float
+    ) -> dict[str, Decision]:
+        """Several yes/no questions about one packet in one request: ``questions``
+        maps a name to its full instructions. System One answered three at once in
+        the time of one (live, 2026-11-03). The request's cost is split evenly."""
+        body = {
+            "model": self.model,
+            "state": packet.to_json(),
+            "questions": {
+                name: {
+                    "type": "noul",
+                    "instructions": text,
+                    "criteria": {
+                        "true": "The evidence shows the answer to the question is yes.",
+                        "false": "The evidence shows the answer is no, or doesn't show it is yes.",
+                    },
+                }
+                for name, text in questions.items()
+            },
+        }
+        start = time.monotonic()
+        reply = post_json(f"{self.endpoint}/v1/systemone", body, _key(self.api_key_env), timeout_s)
+        latency_ms = int((time.monotonic() - start) * 1000)
+        try:
+            answers = reply.get("answers") or {}
+            served = str(reply.get("model") or self.model)
+            total = _cost(served, reply.get("usage") or {})
+            out = {}
+            for name in questions:
+                answer = answers.get(name) or {}
+                if answer.get("type") == "refusal":
+                    raise ModelError(f"refused: {name}")
+                p = _probability(answer.get("noul"))
+                share = total / len(questions) if total is not None else None
+                out[name] = Decision(choice_from(p, self.abstain), p, latency_ms, share, served)
+        except SHAPE_ERRORS as exc:
+            raise ModelError(f"unexpected response shape: {exc!r}") from exc
+        return out
+
 
 class OpenAIDecisions:
     """OpenAI's Decisions API: POST <endpoint>/v1/decisions with the packet as

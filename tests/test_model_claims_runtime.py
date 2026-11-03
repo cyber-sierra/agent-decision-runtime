@@ -6,6 +6,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+from adr.record.report import render_summary
 from adr.runtime import Runtime
 from adr.verify.decision_models.base import Decision
 from adr.verify.evidence import Packet
@@ -68,7 +69,9 @@ def test_an_uncalibrated_model_check_advises_and_never_blocks(
     s.prove_template_claims()
     verdict = s.stop()
     assert verdict.decision == "advise" and verdict.claim_ids == ["s/d/marks"]
-    assert verdict.feedback is not None and "only uncalibrated model checks" in verdict.feedback
+    assert verdict.feedback == "ADR: 2 of 3 required claims supported. Details: .adr/reports/s.md"
+    # The report says why this claim only advises.
+    assert "Only an uncalibrated model check can settle it" in render_summary(runtime.store, "s")
     assert _status(s, "s/d/marks") == "uncertain"  # T2 said refuted, but only as advice
 
 

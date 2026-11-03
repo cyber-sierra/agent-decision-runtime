@@ -23,10 +23,16 @@ def test_compose_has_one_claim_one_gap_one_check() -> None:
 
 
 def test_summarize() -> None:
-    assert summarize(2, 2, []) == "ADR: 2 of 2 required claims supported"
-    claim = required_claims(POLICY, "bugfix", "r")[1]
-    assert summarize(1, 2, [claim]).endswith(
-        "left unverified by the agent: Existing behavior still works."
+    assert summarize(2, 2) == "ADR: 2 of 2 required claims supported"
+    # The unsupported claims are in the report; the line only points at it.
+    assert summarize(2, 2, ".adr/reports/r.md") == "ADR: 2 of 2 required claims supported"
+    assert summarize(1, 2, ".adr/reports/r.md") == (
+        "ADR: 1 of 2 required claims supported. Details: .adr/reports/r.md"
+    )
+    # An evidence-backed diagnosis exists nowhere else, so it stays in the line.
+    assert summarize(1, 2, ".adr/reports/r.md", [("Uploads complete", "the test asserts 202")]) == (
+        "ADR: 1 of 2 required claims supported. Details: .adr/reports/r.md"
+        ". Uploads complete: the test asserts 202"
     )
 
 

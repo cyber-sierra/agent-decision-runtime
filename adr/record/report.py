@@ -9,9 +9,11 @@ from __future__ import annotations
 
 import json
 from collections import Counter
+from pathlib import Path
 from typing import Any
 
 from adr.record.store import RecordStore
+from adr.verify.catalog import unsettled_model_only
 
 
 class RunNotFound(LookupError):
@@ -61,6 +63,134 @@ def _event_label(event: dict[str, Any]) -> str:
     return f"{event['checkpoint']} {tool}" if tool else str(event["checkpoint"])
 
 
+# A guardrail that ended the blocking of a claim that is still unsupported.
+_CAP_HITS = (
+    "max_consecutive_blocks_per_claim",
+    "max_blocks_per_run",
+    "loop_no_new_evidence:allow_uncertain",
+)
+SEVERITIES = (("blocker", "🔴 Blocker"), ("major", "🟡 Major"), ("nit", "🟢 Nit"))
+
+
+def _capped(store: RecordStore, run_id: str, by_id: dict[str, Any]) -> dict[str, dict[str, str]]:
+    """The claims whose blocking a guardrail ended: claim id -> the guardrail and the
+    last gap shown. A capped leaf caps the claims it belongs to."""
+    capped: dict[str, dict[str, str]] = {}
+    for v in store.verdicts_for_run(run_id):
+        hit = next(
+            (h for h in json.loads(v["guardrail_hits_json"] or "[]") if h in _CAP_HITS), None
+        )
+        if hit is None:
+            continue
+        gap = next(
+            (ln[5:] for ln in (v["feedback"] or "").splitlines() if ln.startswith("Gap: ")), ""
+        )
+        for claim_id in json.loads(v["verdict_json"]).get("claim_ids", []):
+            pending, seen = [claim_id], set()
+            while pending:
+                cid = pending.pop()
+                if cid in seen or cid not in by_id:
+                    continue
+                seen.add(cid)
+                capped[cid] = {"guardrail": hit, "gap": gap}
+                pending += by_id[cid].get("parents", [])
+    return capped
+
+
+def summary_items(store: RecordStore, run_id: str) -> list[dict[str, Any]]:
+    """The required claims not yet supported, worst first and numbered from 1. The
+    numbers are what `adr accept` takes, so the report and the command both read them
+    from here."""
+    claims = {}
+    for row in store.latest_claims(run_id):
+        claim = json.loads(row["claim_json"])
+        claim["status"] = row["status"]
+        claims[claim["id"]] = claim
+    capped = _capped(store, run_id, claims)
+    accepted = store.acceptances_for_run(run_id)
+    items = []
+    for claim in claims.values():
+        if not claim.get("required") or claim.get("source") == "agent":
+            continue
+        if claim["status"] in ("supported", "waived"):
+            continue
+        cap = capped.get(claim["id"])
+        if claim["status"] == "refuted":
+            severity = "blocker"
+        elif unsettled_model_only(claim):
+            severity = "nit"
+        elif claim["risk"] == "high":
+            severity = "blocker"
+        elif cap or claim["id"] in accepted or claim["risk"] == "medium":
+            severity = "major"
+        else:
+            severity = "nit"
+        items.append(
+            {
+                "claim": claim,
+                "severity": severity,
+                "guardrail": cap["guardrail"] if cap else None,
+                "gap": cap["gap"] if cap else "",
+                "accepted": claim["id"] in accepted,
+                "model_only": unsettled_model_only(claim),
+            }
+        )
+    order = [key for key, _ in SEVERITIES]
+    items.sort(key=lambda i: order.index(i["severity"]))  # stable: claim order within a group
+    for n, item in enumerate(items, start=1):
+        item["n"] = n
+    return items
+
+
+def _summary(store: RecordStore, run_id: str) -> list[str]:
+    items = summary_items(store, run_id)
+    out = ["## Summary", ""]
+    if not items:
+        return out + ["Every required claim is supported.", ""]
+    for key, label in SEVERITIES:
+        group = [i for i in items if i["severity"] == key]
+        if not group:
+            continue
+        out += [f"**{label}**", ""]
+        for i in group:
+            claim = i["claim"]
+            by = _verifier(claim.get("resolved_by"))
+            detail = claim["status"] + (f", last checked by {by}" if by != "–" else "")
+            line = f"{i['n']}. {_cell(claim['text'])} ({detail})"
+            if i["model_only"]:
+                line += ". Only an uncalibrated model check can settle it, so ADR only advises"
+            out.append(line)
+        out.append("")
+    trade_offs = [i for i in items if i["accepted"] or i["guardrail"]]
+    if trade_offs:
+        out += ["**Accepted trade-offs**", ""]
+        for i in trade_offs:
+            why = "accepted by you" if i["accepted"] else f"blocking ended by `{i['guardrail']}`"
+            gap = f". Last gap shown: {_cell(i['gap'])}" if i["gap"] and not i["accepted"] else ""
+            out.append(f"- {i['n']}. {_cell(i['claim']['text'])} ({why}){gap}")
+        out.append("")
+    return out
+
+
+def render_summary(store: RecordStore, run_id: str) -> str:
+    if store.get_run(run_id) is None:
+        raise RunNotFound(run_id)
+    return "\n".join(_summary(store, run_id))
+
+
+def _matching(sentences: list[dict[str, Any]]) -> str:
+    """How the agent's statements were matched to claims in this run."""
+    methods = {r["method"] for r in sentences}
+    parts = []
+    if models := sorted(m[len("model:") :] for m in methods if m.startswith("model:")):
+        parts.append("model: " + ", ".join(models))
+    if "keywords:failed" in methods:
+        parts.append("keywords (model call failed)")
+    if "keywords" in methods:
+        parts.append("keywords (no reconciler model)")
+    return "; ".join(parts) or "–"
+
+
 def render_report(store: RecordStore, run_id: str) -> str:
     run = store.get_run(run_id)
     if run is None:
@@ -86,6 +216,8 @@ def render_report(store: RecordStore, run_id: str) -> str:
     decisions = Counter(v["decision"] for v in verdicts)
 
     out = [f"# ADR run `{run_id}`", ""]
+    out += _summary(store, run_id)
+    out += ["## Run", ""]
     out += _table(
         ["Run", ""],
         [
@@ -100,6 +232,7 @@ def render_report(store: RecordStore, run_id: str) -> str:
                 if cap is not None
                 else f"{_usd(spent)} (no cap)",
             ],
+            ["Statement matching", _cell(_matching(store.sentences_for_run(run_id)))],
             ["Events", f"{len(events)} ({len(unchecked)} unchecked)"],
             ["Decisions", _cell(", ".join(f"{k} {n}" for k, n in sorted(decisions.items())))],
             [
@@ -254,3 +387,25 @@ def render_report(store: RecordStore, run_id: str) -> str:
         else ["None: every event was checked."]
     )
     return "\n".join(out) + "\n"
+
+
+REPORTS_KEPT = 50
+
+
+def report_ref(run_id: str) -> str:
+    """Where the user finds a run's report, relative to the project."""
+    return f".adr/reports/{run_id}.md"
+
+
+def write_report(
+    store: RecordStore, run_id: str, reports_dir: Path, keep: int = REPORTS_KEPT
+) -> Path:
+    """Write the run's report and delete all but the newest ``keep`` report files.
+    ``adr report <run_id>`` regenerates any deleted one from the record."""
+    reports_dir.mkdir(parents=True, exist_ok=True)
+    path = reports_dir / f"{run_id}.md"
+    path.write_text(render_report(store, run_id))
+    files = sorted(reports_dir.glob("*.md"), key=lambda f: f.stat().st_mtime, reverse=True)
+    for old in files[keep:]:
+        old.unlink(missing_ok=True)
+    return path

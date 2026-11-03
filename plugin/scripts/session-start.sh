@@ -12,10 +12,14 @@ project="${CLAUDE_PROJECT_DIR:-$PWD}"
 if "$ADR" start --project "$project" >/dev/null 2>&1; then
   level=$("$ADR" level --project "$project" 2>/dev/null || echo advise)
   if [ -f "$project/.adr/adr.yaml" ]; then
-    printf '{"systemMessage": "ADR on (level: %s). /adr:status shows claims; /adr:level changes the level."}\n' "$level"
+    if grep -q '^reconciler:' "$project/.adr/adr.yaml"; then
+      printf '{"systemMessage": "ADR on (level: %s). /adr:status shows claims; /adr:level changes the level."}\n' "$level"
+    else
+      printf '{"systemMessage": "ADR on (level: %s). No reconciler model is set, so what the agent says is matched to claims by keywords: run /adr:setup to choose one. /adr:status shows claims; /adr:level changes the level."}\n' "$level"
+    fi
   else
     # No config yet: every model role is off, so only the deterministic checks run.
-    printf '{"systemMessage": "ADR on (level: %s), deterministic checks only: no models are set up for this project yet. Run /adr:setup to choose them (the decomposer, critic, decision model and judge) and the level."}\n' "$level"
+    printf '{"systemMessage": "ADR on (level: %s), deterministic checks only: no models are set up for this project yet, so what the agent says is matched to claims by keywords. Run /adr:setup to choose them (the decomposer, critic, reconciler, decision model and judge) and the level."}\n' "$level"
   fi
 else
   printf '{"systemMessage": "ADR daemon did not start, so checks are off for now (hooks fail open). See %s/.adr/daemon.log."}\n' "$project"

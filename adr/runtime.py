@@ -15,6 +15,7 @@ from __future__ import annotations
 import concurrent.futures
 import functools
 import json
+import logging
 import os
 import re
 import subprocess
@@ -29,7 +30,9 @@ from adr.adapters.registry import get_adapter
 from adr.claims.decompose import required_claims
 from adr.claims.decomposer import PROMPT_VERSION, Decomposer, Decomposition
 from adr.claims.graph import ClaimGraph
-from adr.claims.reconcile import reconcile
+from adr.claims.label import MAX_LABELLED_SENTENCES, DecisionLabeller, Labelled, Labeller, Labels
+from adr.claims.label import PROMPT_VERSION as LABEL_PROMPT_VERSION
+from adr.claims.reconcile import Reconciliation, reconcile, reconcile_labelled, split_sentences
 from adr.core.capability import downgrade, effective_level
 from adr.core.claims import Claim, VerifierInfo
 from adr.core.events import Capability, DecisionEvent, new_id
@@ -40,10 +43,12 @@ from adr.critic.critic import Critic, Review
 from adr.gate import risk
 from adr.gate.rules import Classification, classify
 from adr.intervene import guardrails
-from adr.intervene.compose import compose, summarize
+from adr.intervene.compose import ask_the_user, compose, summarize
 from adr.policy.schema import ClaimTemplate
 from adr.policy.store import LoadedPolicy, load_policy
 from adr.record.artifacts import ArtifactStore
+from adr.record.redact import default_redactor
+from adr.record.report import report_ref, summary_items, write_report
 from adr.record.store import RecordStore
 from adr.verify import router
 from adr.verify.applicability import Applicability, describe
@@ -279,6 +284,19 @@ PREPARE_WAIT_S = 30.0
 
 
 @dataclass
+class _Labelling:
+    """A stop's labelling call in flight, and the sentences it was given."""
+
+    future: concurrent.futures.Future[Labels] | None
+    sentences: list[tuple[str, int | None, str]]  # (source, turn number, text)
+    skipped: str | None = None  # why there is no call
+    # The final message is also the last turn in the transcript: it is labelled once, as
+    # that turn, and the stop reads its labels from there.
+    final_turn: int | None = None
+    dropped: int = 0  # older sentences left unlabelled over the cap
+
+
+@dataclass
 class _RunContext:
     """What the runtime knows about one run beyond its RunState."""
 
@@ -310,6 +328,10 @@ class _RunContext:
     advised: set[str] = field(default_factory=set)
     # Earlier claims a follow-up request withdrew, per T2: asked about once at a stop.
     withdrawn: list[Claim] = field(default_factory=list)
+    # With a reconciler set, turns wait here for the next stop's labelling: the turn's
+    # number, its text, and each required claim's status when it was written.
+    unlabelled: list[tuple[int, str, dict[str, str]]] = field(default_factory=list)
+    reconciled: tuple[str, Reconciliation] | None = None  # one stop event's labelling
 
 
 class Runtime:
@@ -327,6 +349,8 @@ class Runtime:
         calibrate: router.Calibrate | None = None,
         critic_model: StructuredModel | None = None,
         claims_in_background: bool = True,
+        reconciler_model: StructuredModel | None = None,
+        reconciler_decisions: DecisionModel | None = None,
     ) -> None:
         self.store = store
         # Off by default only where a caller needs the claims in place right after the
@@ -346,6 +370,8 @@ class Runtime:
             judge,
             calibrate,
             critic_model=critic_model,
+            reconciler_model=reconciler_model,
+            reconciler_decisions=reconciler_decisions,
         )
         self._runs: dict[str, RunState] = {}
         self._contexts: dict[str, _RunContext] = {}
@@ -366,6 +392,8 @@ class Runtime:
         calibrate: router.Calibrate | None = None,
         calibration_id: str | None = None,
         critic_model: StructuredModel | None = None,
+        reconciler_model: StructuredModel | None = None,
+        reconciler_decisions: DecisionModel | None = None,
     ) -> None:
         """Apply the user's config. Called again when it changes: a higher level
         applies to running runs from their next event; a lower level, the
@@ -389,6 +417,13 @@ class Runtime:
         self.critic = (
             Critic(critic_model, limits, self.policy.policy.critic)
             if critic_model is not None
+            else None
+        )
+        self.labeller: Labeller | DecisionLabeller | None = (
+            DecisionLabeller(reconciler_decisions)
+            if reconciler_decisions is not None
+            else Labeller(reconciler_model)
+            if reconciler_model is not None
             else None
         )
 
@@ -1074,13 +1109,10 @@ class Runtime:
     def _completion_check(
         self, event: DecisionEvent, run: RunState, ctx: _RunContext, level: Capability
     ) -> tuple[Verdict, list[str]]:
+        labelling = self._start_labelling(event, run, ctx)  # runs while the checks settle
         settlements = self._settle_all(event, ctx)
         required = [c for c in ctx.graph.required() if c.id in ctx.templates]
-        rec = reconcile(
-            event.agent_message,
-            [(c, ctx.templates[c.id]) for c in required],
-            self.policy.policy.reconcile.uncertainty_phrases,
-        )
+        rec = self._reconcile(event, run, ctx, required, labelling)
         self._record_agent_claims(event, ctx, rec.matches)
 
         unsatisfied = [c for c in required if c.status not in ("supported", "waived")]
@@ -1088,11 +1120,13 @@ class Runtime:
             if claim.status in ("supported", "waived"):
                 guardrails.clear(run, claim.id)
         # Admitting uncertainty excuses a claim nobody checked, not one the
-        # evidence already refutes.
+        # evidence already refutes. A person's `adr accept` excuses it either way.
+        accepted = self.store.acceptances_for_run(run.run_id)
         acknowledged = [
             c
             for c in unsatisfied
-            if c.status != "refuted" and rec.matches[c.id].acknowledged_uncertain
+            if c.id in accepted
+            or (c.status != "refuted" and rec.matches[c.id].acknowledged_uncertain)
         ]
         gaps = [c for c in unsatisfied if c not in acknowledged]
         model_only = [c for c in gaps if _advisory_only(ctx.graph, c, settlements)]
@@ -1106,10 +1140,13 @@ class Runtime:
                 withdrawn, ctx.withdrawn = ctx.withdrawn, []
                 return Verdict(
                     decision="ask_human",
-                    feedback="Before finishing, ask the user whether they still want: "
+                    feedback="Before finishing, ask the user exactly one question and wait for"
+                    ' the answer: "Do you still want: '
                     + "; ".join(c.text for c in withdrawn)
-                    + ". Their later request may have withdrawn it, so ADR stopped"
-                    " requiring it.",
+                    + '?" Their later request may have withdrawn it, so ADR stopped requiring'
+                    " it. Offer these options, in this order:\n"
+                    "1. Yes, I still want it.\n"
+                    "2. No, drop it.",
                     record_id=new_id(),
                     claim_ids=[c.id for c in withdrawn],
                 ), []
@@ -1123,7 +1160,12 @@ class Runtime:
                     for c in model_only
                     if (d := _diagnosis(settlements.get(_leaf_gap(ctx.graph, c).id)))
                 }
-                note = summarize(supported, len(required), acknowledged, model_only, diagnoses)
+                note = summarize(
+                    supported,
+                    len(required),
+                    report_ref(run.run_id),
+                    [(c.text, diagnoses[c.id]) for c in model_only if c.id in diagnoses],
+                )
                 return Verdict(
                     decision="advise",
                     feedback=note,
@@ -1156,6 +1198,8 @@ class Runtime:
             level,
             self.policy.policy.guardrails,
         )
+        if outcome.decision == "ask_human":
+            feedback = ask_the_user(feedback, gap, self._summary_number(run, ctx, gap))
         verdict = Verdict(
             decision=outcome.decision,
             feedback=feedback if outcome.decision != "allow" else None,
@@ -1164,6 +1208,28 @@ class Runtime:
             record_id=new_id(),
         )
         return verdict, outcome.hits
+
+    def _summary_number(self, run: RunState, ctx: _RunContext, gap: Claim) -> int | None:
+        """The number the report's Summary gives the required claim this gap belongs
+        to, which `/adr:accept` takes."""
+        belongs, pending = set(), [gap.id]
+        while pending:
+            claim = ctx.graph.get(pending.pop())
+            if claim.id not in belongs:
+                belongs.add(claim.id)
+                pending += claim.parents
+        for item in summary_items(self.store, run.run_id):
+            if item["claim"]["id"] in belongs:
+                return int(item["n"])
+        return None
+
+    def _write_report(self, run_id: str) -> None:
+        """Keep the run's report file current. Never raises: a report that can't be
+        written must not cost the agent its verdict."""
+        try:
+            write_report(self.store, run_id, self.artifacts.root.parent / "reports")
+        except Exception:
+            logging.getLogger("adr").exception("could not write the report for %s", run_id)
 
     def _record_turns(self, event: DecisionEvent, ctx: _RunContext) -> None:
         """R8: record what the agent said since the last hook, read from the harness's
@@ -1181,6 +1247,14 @@ class Runtime:
         phrases = self.policy.policy.reconcile.uncertainty_phrases
         for turn in turns:
             ctx.turns += 1
+            if self.labeller is not None:
+                # The model labels turns at the next stop, in the same call as the
+                # final message; the claims' status now is kept for the record.
+                self.store.record_turn(
+                    event.run_id, event.event_id, ctx.turns, turn.message_id, turn.text, []
+                )
+                ctx.unlabelled.append((ctx.turns, turn.text, {c.id: c.status for c, _ in required}))
+                continue
             matches = reconcile(turn.text, required, phrases).matches
             asserted = [
                 {
@@ -1194,6 +1268,196 @@ class Runtime:
             self.store.record_turn(
                 event.run_id, event.event_id, ctx.turns, turn.message_id, turn.text, asserted
             )
+
+    def _ledger_digest(self, ctx: _RunContext) -> str:
+        """What the agent did so far, for the labeller: the files changed and the
+        commands run with whether each failed. Not raw tool output, which is
+        untrusted and can carry text meant to steer a model."""
+        files = sorted({f for e in ctx.ledger.entries if e.kind == "change" for f in e.files})
+        lines = [f"Files changed: {', '.join(files[:40])}"] if files else []
+        for action in [a for a in ctx.ledger.actions if not a.reads][-30:]:
+            lines.append(f"- {_clip(action.text, 160)} ({'ok' if action.ok else 'failed'})")
+        return default_redactor("\n".join(lines))
+
+    def _start_labelling(
+        self, event: DecisionEvent, run: RunState, ctx: _RunContext
+    ) -> _Labelling | None:
+        """Start the one batched labelling call for this stop: the turns waiting since
+        the last one and the final message. None without a reconciler or sentences."""
+        if self.labeller is None:
+            return None
+        message = (event.agent_message or "").strip()
+        same = [seq for seq, text, _ in ctx.unlabelled if message and text.strip() == message]
+        final_turn = same[-1] if same else None
+        sentences, dropped = self._pick_sentences(ctx, message, final_turn)
+        if not sentences:
+            return None
+        if not run.paid_calls_allowed:
+            return _Labelling(None, sentences, "skipped: model calls are over the cost cap")
+        claims = [c for c in ctx.graph.required() if c.id in ctx.templates]
+        labeller = self.labeller
+        request = default_redactor(ctx.request or "")
+        digest = self._ledger_digest(ctx)
+        texts = [default_redactor(s[2]) for s in sentences]
+
+        hints = {c.id: list(ctx.templates[c.id].agent_keywords) for c in claims}
+
+        def call() -> Labels:
+            try:
+                return labeller.label(request, claims, texts, digest, hints)
+            except Exception as exc:  # noqa: BLE001 - a bug here must not cost the stop its verdict
+                return Labels(model=labeller.model.name, error=f"{type(exc).__name__}: {exc}")
+
+        return _Labelling(
+            self._claim_workers.submit(call), sentences, final_turn=final_turn, dropped=dropped
+        )
+
+    @staticmethod
+    def _pick_sentences(
+        ctx: _RunContext, message: str, final_turn: int | None
+    ) -> tuple[list[tuple[str, int | None, str]], int]:
+        """The sentences to label at this stop, oldest first, and how many were left
+        out over the cap. The message the stop reads comes first: its labels drive the
+        feedback, so a message longer than the cap keeps its last sentences (where a
+        report puts its claims). Then whole turns, newest first, while they fit. A
+        sentence left unlabelled adds no assertion, and no excuse: never a lifted block."""
+        cap = MAX_LABELLED_SENTENCES
+        final: list[tuple[str, int | None, str]] = [
+            ("turn", seq, s)
+            for seq, text, _ in ctx.unlabelled
+            if seq == final_turn
+            for s in split_sentences(text)
+        ]
+        if final_turn is None:
+            final = [("final", None, s) for s in split_sentences(message)]
+        final = final[-cap:]
+        budget = cap - len(final)
+        older: list[tuple[str, int | None, str]] = []
+        for seq, text, _ in reversed([u for u in ctx.unlabelled if u[0] != final_turn]):
+            turn = [("turn", seq, s) for s in split_sentences(text)]
+            if len(turn) > budget:
+                break
+            older = turn + older
+            budget -= len(turn)
+        every = sum(len(split_sentences(text)) for _, text, _ in ctx.unlabelled)
+        if final_turn is None:
+            every += len(split_sentences(message))
+        picked = older + final  # chronological: the final message is the newest thing written
+        return picked, every - len(picked)
+
+    def _reconcile(
+        self,
+        event: DecisionEvent,
+        run: RunState,
+        ctx: _RunContext,
+        required: list[Claim],
+        labelling: _Labelling | None,
+    ) -> Reconciliation:
+        """What the agent said, matched to the required claims: by the model's labels
+        when a reconciler is set, else (or when its call failed) by keywords. Every
+        final-message sentence is stored with its label and the method that gave it."""
+        if ctx.reconciled is not None and ctx.reconciled[0] == event.event_id:
+            return ctx.reconciled[1]  # the critic's challenge re-enters the stop check
+        pairs = [(c, ctx.templates[c.id]) for c in required]
+        phrases = self.policy.policy.reconcile.uncertainty_phrases
+        labels: Labels | None = None
+        if labelling is not None:
+            labels = labelling.future.result() if labelling.future else None
+            error = labelling.skipped or (labels.error if labels else "no result")
+            self._record_reconciler_check(run, labels, error, labelling.dropped)
+            if error:
+                labels = None
+        if labels is not None and labelling is not None:
+            by_source = [
+                (src, seq, Labelled(orig, item.kind, item.claims, item.about_changes))
+                for (src, seq, orig), item in zip(
+                    labelling.sentences, labels.sentences, strict=True
+                )
+            ]
+            final = [
+                i
+                for s, q, i in by_source
+                if (s == "final" and labelling.final_turn is None)
+                or (s == "turn" and q == labelling.final_turn)
+            ]
+            rec = reconcile_labelled(final, pairs, phrases)
+            method = f"model:{labels.model}"
+            for i, (src, seq, item) in enumerate(by_source):
+                self.store.record_sentence(
+                    run.run_id, event.event_id, src, seq, i, item.text, item.kind,
+                    item.claims, item.about_changes, method,
+                )  # fmt: skip
+            for seq, _text, snapshot in ctx.unlabelled:
+                mine = [i for s, q, i in by_source if s == "turn" and q == seq]
+                asserted: dict[str, bool] = {}
+                for item in mine:
+                    for claim_id in item.claims:
+                        if item.kind == "asserts":
+                            asserted[claim_id] = False
+                        elif item.kind == "hedges":
+                            asserted.setdefault(claim_id, True)
+                self.store.update_turn_asserted(
+                    run.run_id,
+                    seq,
+                    [
+                        {"claim": cid, "status": snapshot.get(cid, "open"), "hedged": hedged}
+                        for cid, hedged in asserted.items()
+                    ],
+                )
+        else:
+            rec = reconcile(event.agent_message, pairs, phrases)
+            method = "keywords" if labelling is None else "keywords:failed"
+            self._store_keyword_sentences(run, event, rec, method)
+            for seq, text, snapshot in ctx.unlabelled:  # the failed call labelled none of them
+                matches = reconcile(text, pairs, phrases).matches
+                self.store.update_turn_asserted(
+                    run.run_id,
+                    seq,
+                    [
+                        {
+                            "claim": cid,
+                            "status": snapshot.get(cid, "open"),
+                            "hedged": not m.asserted_in,
+                        }
+                        for cid, m in matches.items()
+                        if m.asserted_in or m.acknowledged_uncertain_in
+                    ],
+                )
+        ctx.unlabelled.clear()
+        ctx.reconciled = (event.event_id, rec)
+        return rec
+
+    def _store_keyword_sentences(
+        self, run: RunState, event: DecisionEvent, rec: Reconciliation, method: str
+    ) -> None:
+        for i, sentence in enumerate(rec.sentences):
+            asserts = [c for c, m in rec.matches.items() if sentence in m.asserted_in]
+            hedges = [c for c, m in rec.matches.items() if sentence in m.acknowledged_uncertain_in]
+            kind = "asserts" if asserts else "hedges" if hedges else "other"
+            self.store.record_sentence(
+                run.run_id, event.event_id, "final", None, i, sentence, kind,
+                asserts or hedges, False, method,
+            )  # fmt: skip
+
+    def _record_reconciler_check(
+        self, run: RunState, labels: Labels | None, error: str | None, dropped: int = 0
+    ) -> None:
+        ok = error is None and labels is not None
+        cost = _spend(run, labels.cost_usd if labels else None, ok) if labels else 0.0
+        self.store.record_check(
+            run_id=run.run_id,
+            claim_id="*",
+            tier="reconciler",
+            method="reconciler",
+            model=labels.model if labels else None,
+            model_version=LABEL_PROMPT_VERSION,
+            latency_ms=labels.latency_ms if labels else None,
+            cost_usd=cost,
+            result=f"error: {_clip(error, 300)}; keywords used"
+            if error
+            else "labelled"
+            + (f"; {dropped} older sentences left unlabelled over the cap" if dropped else ""),
+        )
 
     def _record_agent_claims(
         self, event: DecisionEvent, ctx: _RunContext, matches: dict[str, Any]
@@ -1235,7 +1499,7 @@ class Runtime:
         if not required:
             return None
         supported = sum(c.status in ("supported", "waived") for c in required)
-        line = summarize(supported, len(required), [])
+        line = summarize(supported, len(required), report_ref(event.run_id))
         if line == ctx.last_user_status and event.checkpoint != "pre_completion":
             return None
         ctx.last_user_status = line
@@ -1275,7 +1539,8 @@ class Runtime:
         if status_line is not None:
             verdict = verdict.model_copy(update={"user_status": status_line})
         self.store.record_verdict(event, verdict, hits)
-        if event.checkpoint == "pre_completion" and verdict.decision != "block":
+        finished = event.checkpoint == "pre_completion" and verdict.decision != "block"
+        if finished:
             # The agent stopped. A session that carries on updates this at its next stop.
             outcome = f"stopped ({verdict.decision}"
             if verdict.downgraded_from:
@@ -1286,6 +1551,8 @@ class Runtime:
                 outcome += "; some model cost unpriced"
             outcome += ")"
             self.store.finish_run(run.run_id, outcome, run.cost_spent_usd)
+        if finished or status_line is not None:  # the status line points at the file
+            self._write_report(run.run_id)
         return verdict
 
     __call__ = handle

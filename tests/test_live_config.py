@@ -11,6 +11,9 @@ from adr.core.verdict import Verdict
 from adr.runtime import Runtime
 
 HOOKS = Path(__file__).parent / "fixtures" / "hooks" / "claude_code"
+REPORT = (
+    f".adr/reports/{json.loads((HOOKS / 'user_prompt_submit.json').read_text())['session_id']}.md"
+)
 ADAPTER = ClaudeCodeAdapter()
 
 
@@ -47,17 +50,19 @@ def test_user_status_only_when_it_changes(runtime: Runtime) -> None:
     assert _send(runtime, "pre_action", "pre_tool_use.json").user_status is None
     # The edit brings the template claims in; the user hears it once.
     edited = _send(runtime, "post_action", "post_tool_use_edit.json")
-    assert edited.user_status == "ADR: 0 of 2 required claims supported"
+    assert edited.user_status == f"ADR: 0 of 2 required claims supported. Details: {REPORT}"
     assert _send(runtime, "post_action", "post_tool_use.json").user_status is None
     # Always at a stop, so the user sees where the run ended.
     stop = _send(runtime, "pre_completion", "stop.json")
-    assert stop.user_status == "ADR: 0 of 2 required claims supported"
+    assert stop.user_status == f"ADR: 0 of 2 required claims supported. Details: {REPORT}"
     rendered = json.loads(
         ADAPTER.render(
             stop, ADAPTER.translate(json.loads((HOOKS / "stop.json").read_text()), "pre_completion")
         ).stdout
     )
-    assert rendered["systemMessage"].startswith("ADR: 0 of 2 required claims supported\nADR: ")
+    assert rendered["systemMessage"].startswith(
+        f"ADR: 0 of 2 required claims supported. Details: {REPORT}\nADR: "
+    )
 
 
 def test_observe_is_silent(runtime: Runtime) -> None:
@@ -79,4 +84,4 @@ def test_adr_commands_are_not_tasks(runtime: Runtime) -> None:
     started = _send(runtime, "task_start", "user_prompt_submit.json")
     assert started.user_status is None and runtime.store.latest_claims(run_id)
     edited = _send(runtime, "post_action", "post_tool_use_edit.json")
-    assert edited.user_status == "ADR: 0 of 2 required claims supported"
+    assert edited.user_status == f"ADR: 0 of 2 required claims supported. Details: {REPORT}"

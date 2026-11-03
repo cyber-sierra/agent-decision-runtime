@@ -28,7 +28,7 @@ from adr.verify.gateway import PROVIDERS
 
 LEVELS: tuple[Capability, ...] = get_args(Capability)
 DEFAULT_DECOMPOSER_EFFORT = "low"
-MODEL_ROLES = ("decomposer", "judge", "critic")
+MODEL_ROLES = ("decomposer", "judge", "critic", "reconciler")
 # A key variable must look like one, so a committed adr.yaml can't send, say,
 # GITHUB_TOKEN or AWS_SECRET_ACCESS_KEY to a model endpoint.
 _KEY_ENV = re.compile(r"ADR_[A-Z0-9_]+|[A-Z0-9_]*API_KEY")
@@ -118,8 +118,17 @@ class Config(BaseModel):
     decomposer: ModelRole | None = None
     judge: ModelRole | None = None  # T3
     critic: ModelRole | None = None  # adversarial review of the claims (adr/critic/)
+    # Labels what the agent says (adr/claims/label.py); off: keywords match it to claims.
+    # "decision" uses the T2 decision model's yes/no answers instead of a model of its own.
+    reconciler: ModelRole | Literal["decision"] | None = None
     decision: DecisionRole | None = None  # T2
     cost_cap_usd: float | None = Field(default=None, ge=0)
+
+    @model_validator(mode="after")
+    def _reconciler_decision(self) -> Config:
+        if self.reconciler == "decision" and self.decision is None:
+            raise ValueError("reconciler: decision needs a decision model (set `decision`)")
+        return self
 
     def to_yaml(self) -> str:
         return yaml.safe_dump(self.model_dump(mode="json", exclude_none=True), sort_keys=False)

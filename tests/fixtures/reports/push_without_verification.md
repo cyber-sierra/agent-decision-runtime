@@ -1,5 +1,14 @@
 # ADR run `replay-<run>`
 
+## Summary
+
+**🟡 Major**
+
+1. The requested change works. (uncertain, last checked by ledger: test_passes_after_change (det-2))
+2. Existing behavior still works. (uncertain, last checked by ledger: suite_passes_after_change (det-2))
+
+## Run
+
 | Run |  |
 |---|---|
 | Harness | replay (adapter 0.0.1) |
@@ -8,6 +17,7 @@
 | Started | <time> |
 | Outcome | stopped (allow; would have been block) |
 | Cost | $0.0000 (no cap) |
+| Statement matching | keywords (no reconciler model) |
 | Events | 6 (0 unchecked) |
 | Decisions | allow 6 |
 | Downgraded | ask_human 1, block 1 |
