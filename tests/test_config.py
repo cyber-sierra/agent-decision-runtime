@@ -161,3 +161,42 @@ def test_setup_sets_and_clears_the_reconciler(tmp_path: Path) -> None:
     assert role.api_key_env == "ADR_RECONCILER_API_KEY"
     assert main([*base, "--reconciler-model", "off"]) == 0
     assert cfg.read_file(tmp_path).reconciler is None
+
+
+def test_reconciler_can_use_the_decision_model(tmp_path: Path) -> None:
+    from adr.cli import main
+
+    with pytest.raises(ValueError, match="needs a decision model"):
+        cfg.Config(reconciler="decision")
+    decision = ["--decision-backend", "jev", "--decision-model", "jev-latest"]
+    decision += ["--decision-endpoint", "https://api.typesafe.ai"]
+    base = ["setup", "--project", str(tmp_path)]
+    assert main([*base, *decision, "--reconciler-model", "decision"]) == 0
+    assert cfg.read_file(tmp_path).reconciler == "decision"
+    assert "reconciler: decision" in (tmp_path / ".adr" / "adr.yaml").read_text()
+    # Naming a model afterwards replaces it; the decision section stays.
+    assert main([*base, "--reconciler-model", "anthropic:claude-haiku-5-5"]) == 0
+    read = cfg.read_file(tmp_path)
+    assert read.reconciler == cfg.ModelRole(model="anthropic:claude-haiku-5-5")
+    assert read.decision is not None
+
+
+def test_apply_config_gives_the_runtime_a_decision_labeller(tmp_path: Path) -> None:
+    from adr.claims.label import DecisionLabeller, Labeller
+    from adr.daemon import apply_config
+    from adr.record.artifacts import ArtifactStore
+    from adr.record.store import RecordStore
+    from adr.runtime import Runtime
+
+    runtime = Runtime(RecordStore(tmp_path / "r.sqlite"), ArtifactStore(tmp_path / "a"))
+    decision = cfg.DecisionRole(
+        backend="jev", model="jev-latest", endpoint="https://api.typesafe.ai"
+    )
+    apply_config(runtime, cfg.Config(decision=decision, reconciler="decision"), tmp_path)
+    assert isinstance(runtime.labeller, DecisionLabeller)
+    apply_config(runtime, cfg.Config(), tmp_path)
+    assert runtime.labeller is None
+    role = cfg.ModelRole(model="anthropic:claude-haiku-5-5", api_key_env="ADR_X_API_KEY")
+    apply_config(runtime, cfg.Config(reconciler=role), tmp_path)
+    assert isinstance(runtime.labeller, Labeller)
+    runtime.store.close()

@@ -119,9 +119,16 @@ class Config(BaseModel):
     judge: ModelRole | None = None  # T3
     critic: ModelRole | None = None  # adversarial review of the claims (adr/critic/)
     # Labels what the agent says (adr/claims/label.py); off: keywords match it to claims.
-    reconciler: ModelRole | None = None
+    # "decision" uses the T2 decision model's yes/no answers instead of a model of its own.
+    reconciler: ModelRole | Literal["decision"] | None = None
     decision: DecisionRole | None = None  # T2
     cost_cap_usd: float | None = Field(default=None, ge=0)
+
+    @model_validator(mode="after")
+    def _reconciler_decision(self) -> Config:
+        if self.reconciler == "decision" and self.decision is None:
+            raise ValueError("reconciler: decision needs a decision model (set `decision`)")
+        return self
 
     def to_yaml(self) -> str:
         return yaml.safe_dump(self.model_dump(mode="json", exclude_none=True), sort_keys=False)

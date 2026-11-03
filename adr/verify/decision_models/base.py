@@ -64,6 +64,13 @@ class CachedDecisions:
         self.prompt_version = inner.prompt_version
         self.cache_dir = cache_dir
 
+    def __getattr__(self, name: str) -> object:
+        # A batch method of the inner model (decide_many) passes through uncached:
+        # the labelling it serves is not replayed, so a cache would only fill up.
+        if name == "decide_many":
+            return self.inner.decide_many  # type: ignore[attr-defined]
+        raise AttributeError(name)
+
     def decide(self, packet: Packet, timeout_s: float) -> Decision:
         model = getattr(self.inner, "cache_id", self.name)
         key = hashlib.sha256(f"{model}|{packet.hash}".encode()).hexdigest()

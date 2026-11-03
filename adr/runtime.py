@@ -31,7 +31,7 @@ from adr.claims.decompose import required_claims
 from adr.claims.decomposer import PROMPT_VERSION, Decomposer, Decomposition
 from adr.claims.graph import ClaimGraph
 from adr.claims.label import PROMPT_VERSION as LABEL_PROMPT_VERSION
-from adr.claims.label import Labelled, Labeller, Labels
+from adr.claims.label import DecisionLabeller, Labelled, Labeller, Labels
 from adr.claims.reconcile import Reconciliation, reconcile, reconcile_labelled, split_sentences
 from adr.core.capability import downgrade, effective_level
 from adr.core.claims import Claim, VerifierInfo
@@ -346,6 +346,7 @@ class Runtime:
         critic_model: StructuredModel | None = None,
         claims_in_background: bool = True,
         reconciler_model: StructuredModel | None = None,
+        reconciler_decisions: DecisionModel | None = None,
     ) -> None:
         self.store = store
         # Off by default only where a caller needs the claims in place right after the
@@ -366,6 +367,7 @@ class Runtime:
             calibrate,
             critic_model=critic_model,
             reconciler_model=reconciler_model,
+            reconciler_decisions=reconciler_decisions,
         )
         self._runs: dict[str, RunState] = {}
         self._contexts: dict[str, _RunContext] = {}
@@ -387,6 +389,7 @@ class Runtime:
         calibration_id: str | None = None,
         critic_model: StructuredModel | None = None,
         reconciler_model: StructuredModel | None = None,
+        reconciler_decisions: DecisionModel | None = None,
     ) -> None:
         """Apply the user's config. Called again when it changes: a higher level
         applies to running runs from their next event; a lower level, the
@@ -412,7 +415,13 @@ class Runtime:
             if critic_model is not None
             else None
         )
-        self.labeller = Labeller(reconciler_model) if reconciler_model is not None else None
+        self.labeller: Labeller | DecisionLabeller | None = (
+            DecisionLabeller(reconciler_decisions)
+            if reconciler_decisions is not None
+            else Labeller(reconciler_model)
+            if reconciler_model is not None
+            else None
+        )
 
     def _run_level(self, harness: str) -> Capability:
         """The user's level, capped by the strongest level the harness supports
@@ -1286,9 +1295,11 @@ class Runtime:
         digest = self._ledger_digest(ctx)
         texts = [default_redactor(s[2]) for s in sentences]
 
+        hints = {c.id: list(ctx.templates[c.id].agent_keywords) for c in claims}
+
         def call() -> Labels:
             try:
-                return labeller.label(request, claims, texts, digest)
+                return labeller.label(request, claims, texts, digest, hints)
             except Exception as exc:  # noqa: BLE001 - a bug here must not cost the stop its verdict
                 return Labels(model=labeller.model.name, error=f"{type(exc).__name__}: {exc}")
 

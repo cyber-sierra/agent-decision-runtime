@@ -9,10 +9,15 @@ settles a claim, and the request and evidence digest the model reads are data.
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+import concurrent.futures
+import hashlib
+import time
+from dataclasses import dataclass, field, replace
 from typing import Any
 
 from adr.core.claims import Claim
+from adr.verify.decision_models.base import Decision, DecisionModel
+from adr.verify.evidence import EvidenceItem, Packet
 from adr.verify.gateway import ModelError, StructuredModel
 
 PROMPT_VERSION = "label-1"
@@ -89,8 +94,20 @@ class Labeller:
     ) -> None:
         self.model, self.max_tokens, self.timeout_s = model, max_tokens, timeout_s
 
-    def label(self, request: str, claims: list[Claim], sentences: list[str], digest: str) -> Labels:
-        listed = "\n".join(f"- [{c.id}] {c.text}" for c in claims)
+    def label(
+        self,
+        request: str,
+        claims: list[Claim],
+        sentences: list[str],
+        digest: str,
+        hints: dict[str, list[str]] | None = None,
+    ) -> Labels:
+        hints = hints or {}
+        listed = "\n".join(
+            f"- [{c.id}] {c.text}"
+            + (f" (about: {', '.join(hints[c.id])})" if hints.get(c.id) else "")
+            for c in claims
+        )
         numbered = "\n".join(f"{n}. {s}" for n, s in enumerate(sentences, start=1))
         prompt = "\n\n".join(
             [
@@ -142,3 +159,109 @@ class Labeller:
                 )
             )
         return out
+
+
+def _item(kind: str, label: str, text: str) -> EvidenceItem:
+    return EvidenceItem(kind, label, text, hashlib.sha256(text.encode()).hexdigest())
+
+
+class DecisionLabeller:
+    """The same labels, from a T2 decision model's yes/no answers (Jev, OpenAI
+    Decisions or the LLM fallback), so no second model needs setting up.
+
+    Each sentence is asked: for every required claim, does it say the claim is done,
+    and does it say it is unverified; and is it a plan, a question, or about changes.
+    A backend with ``decide_many`` (Jev) takes a sentence's questions in one request;
+    any other gets one call per question. An answer near 0.5 is an abstention and
+    counts as no."""
+
+    def __init__(self, model: DecisionModel, timeout_s: float = 10.0, workers: int = 8) -> None:
+        self.model, self.timeout_s, self.workers = model, timeout_s, workers
+
+    @staticmethod
+    def _questions(claims: list[Claim], hints: dict[str, list[str]]) -> dict[str, str]:
+        questions = {
+            "plan": "Does the sentence only say what the agent will do next?",
+            "ask": "Is the sentence a question to the user?",
+            "changes": "Does the sentence say what the agent did or did not change in the code?",
+        }
+        for c in claims:
+            # The claim must be the sentence's subject: asked only whether the sentence
+            # "says the claim is unverified", Jev said yes of every claim to a hedge about
+            # one (live, 2026-11-03). The template's keywords are hints, not match rules.
+            about = hints.get(c.id)
+            claim = f'The claim: "{c.text}"'
+            if about:
+                claim += f" (statements about {', '.join(about)} are about this claim.)"
+            claim += " Is this claim the subject of the sentence, and does the sentence say it is "
+            questions[f"asserts:{c.id}"] = claim + "already done or true now?"
+            questions[f"hedges:{c.id}"] = claim + "unverified or untested?"
+        return questions
+
+    def _packet(self, sentence: str, request: str, digest: str) -> Packet:
+        items = [_item("agent_message", "sentence", sentence)]
+        if request:
+            items.append(_item("request", "the user's request", request))
+        if digest:
+            items.append(_item("digest", "what the agent did so far", digest))
+        return Packet(sentence, "statement", "", items)
+
+    def label(
+        self,
+        request: str,
+        claims: list[Claim],
+        sentences: list[str],
+        digest: str,
+        hints: dict[str, list[str]] | None = None,
+    ) -> Labels:
+        questions = self._questions(claims, hints or {})
+        packets = [self._packet(s, request, digest) for s in sentences]
+        start = time.monotonic()
+        batch = getattr(self.model, "decide_many", None)
+        try:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=self.workers) as pool:
+                if batch is not None:
+                    futures = [pool.submit(batch, p, questions, self.timeout_s) for p in packets]
+                    answers = [f.result() for f in futures]
+                else:
+                    grid = [
+                        {
+                            name: pool.submit(
+                                self.model.decide, replace(p, question=text), self.timeout_s
+                            )
+                            for name, text in questions.items()
+                        }
+                        for p in packets
+                    ]
+                    answers = [{n: f.result() for n, f in row.items()} for row in grid]
+        except ModelError as exc:
+            return Labels(model=self.model.name, error=str(exc))
+        costs = [d.cost_usd for row in answers for d in row.values() if d.cost_usd is not None]
+        out = Labels(
+            model=self.model.name,
+            latency_ms=int((time.monotonic() - start) * 1000),
+            cost_usd=sum(costs) if costs else None,
+        )
+        order = [c.id for c in claims]
+        for text, row in zip(sentences, answers, strict=True):
+            out.sentences.append(self._resolve(text, row, order))
+        return out
+
+    @staticmethod
+    def _resolve(text: str, row: dict[str, Decision], order: list[str]) -> Labelled:
+        def yes(name: str) -> bool:
+            return name in row and row[name].choice == "supported"
+
+        asserts = [c for c in order if yes(f"asserts:{c}")]
+        hedges = [c for c in order if yes(f"hedges:{c}")]
+        if asserts:
+            kind, claims = "asserts", asserts
+        elif hedges:
+            kind, claims = "hedges", hedges
+        elif yes("ask"):
+            kind, claims = "asks", []
+        elif yes("plan"):
+            kind, claims = "plans", []
+        else:
+            kind, claims = "other", []
+        return Labelled(text, kind, claims, yes("changes"))

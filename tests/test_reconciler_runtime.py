@@ -127,3 +127,19 @@ def test_turns_are_labelled_at_the_stop_in_the_same_call(runtime: Runtime, tmp_p
     assert asserted["claim"] == OUTCOME and asserted["hedged"] is False
     assert asserted["status"] == "uncertain"  # as it stood when the turn was written
     assert "Claims asserted before they were shown: 1." in render_report(s.rt.store, "s")
+
+
+def test_a_decision_labeller_drives_the_stop_the_same_way(runtime: Runtime, tmp_path: Path) -> None:
+    from adr.claims.label import DecisionLabeller
+    from tests.claims.test_label import Batched
+
+    s = Session(runtime, FakeModel({"claims": []}), tmp_path)
+    s.rt.labeller = DecisionLabeller(Batched())
+    s.start()
+    s.edit("tests/test_up.py", "def test_finishes():\n    pass\n")
+    v = s.stop("I'll run the existing tests next. Fixed it, uploads now complete.")
+    assert v.decision == "block" and v.feedback is not None
+    assert 'You said "Fixed it, uploads now complete."' in v.feedback
+    kinds = [(r["kind"], r["method"]) for r in s.rt.store.sentences_for_run("s")]
+    assert kinds == [("plans", "model:fake:decisions"), ("asserts", "model:fake:decisions")]
+    assert "| Statement matching | model: fake:decisions |" in render_report(s.rt.store, "s")

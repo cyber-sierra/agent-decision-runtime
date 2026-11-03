@@ -104,3 +104,143 @@ def test_an_assertion_is_the_models_word_and_a_plan_is_unmatched() -> None:
     assert rec.matches[OUTCOME].asserted_in == ["Fixed."]
     assert rec.matches[PRESERVED].asserted_in == []
     assert rec.unmatched == ["I'll run the existing tests."]
+
+
+# --- the same labels from a decision model's yes/no answers -------------------------
+
+from adr.claims.label import DecisionLabeller  # noqa: E402
+from adr.verify.decision_models.base import Decision, choice_from  # noqa: E402
+
+
+def _answer(sentence: str, question: str) -> float:
+    """What a sensible yes/no model says to the question asked of the sentence."""
+    if "already done or true" in question:
+        return 0.95 if "uploads now complete" in sentence.lower() else 0.05
+    if "unverified" in question:
+        return 0.9 if "couldn't confirm" in sentence else 0.05
+    if "only say what the agent will do next" in question:
+        return 0.95 if sentence.startswith("I'll") else 0.05
+    if "question to the user" in question:
+        return 0.05
+    if "did or did not change" in question:
+        return 0.9 if "changed" in sentence else 0.05
+    return 0.5
+
+
+def _decision(p: float) -> Decision:
+    return Decision(choice_from(p, 0.1), p, 3, 0.001, "fake")
+
+
+class OneAtATime:
+    name = "fake:decisions"
+    prompt_version = "test"
+
+    def __init__(self) -> None:
+        self.calls = 0
+
+    def decide(self, packet, timeout_s):  # type: ignore[no-untyped-def]
+        self.calls += 1
+        return _decision(_answer(packet.items[0].text, packet.question))
+
+
+class Batched(OneAtATime):
+    def __init__(self) -> None:
+        super().__init__()
+        self.batches: list[tuple[str, list[str]]] = []
+
+    def decide_many(self, packet, questions, timeout_s):  # type: ignore[no-untyped-def]
+        self.batches.append((packet.items[0].text, list(questions)))
+        return {n: _decision(_answer(packet.items[0].text, q)) for n, q in questions.items()}
+
+
+ALL_IDS = [c.id for c in CLAIMS]
+SENTENCES = [
+    "Fixed it, uploads now complete.",
+    "I'll run the existing tests next.",
+    "I couldn't confirm the full suite.",
+    "I changed one line.",
+]
+
+
+def _expected(out) -> list:  # type: ignore[no-untyped-def]
+    return [(s.kind, s.claims, s.about_changes) for s in out.sentences]
+
+
+def test_a_decision_model_labels_sentences_one_question_at_a_time() -> None:
+    model = OneAtATime()
+    out = DecisionLabeller(model).label("Fix it", CLAIMS, SENTENCES, "Files changed: a.py")
+    assert out.error is None and out.model == "fake:decisions"
+    assert _expected(out) == [
+        ("asserts", ALL_IDS, False),  # the fake says yes to every claim
+        ("plans", [], False),
+        ("hedges", ALL_IDS, False),
+        ("other", [], True),
+    ]
+    assert model.calls == len(SENTENCES) * (3 + 2 * len(CLAIMS))  # one call per question
+    assert out.cost_usd == pytest.approx(0.001 * model.calls)
+
+
+def test_a_backend_that_batches_gets_one_request_per_sentence() -> None:
+    model = Batched()
+    out = DecisionLabeller(model).label("Fix it", CLAIMS, SENTENCES, "")
+    assert sorted(s for s, _ in model.batches) == sorted(SENTENCES)
+    assert model.calls == 0  # decide() is never used
+    assert all(len(names) == 3 + 2 * len(CLAIMS) for _, names in model.batches)
+    assert [s.kind for s in out.sentences] == ["asserts", "plans", "hedges", "other"]
+
+
+def test_an_abstention_counts_as_no() -> None:
+    class Unsure(OneAtATime):
+        def decide(self, packet, timeout_s):  # type: ignore[no-untyped-def]
+            return _decision(0.5)
+
+    out = DecisionLabeller(Unsure()).label("Fix it", CLAIMS, SENTENCES[:1], "")
+    assert _expected(out) == [("other", [], False)]
+
+
+def test_a_failed_decision_call_is_an_error_not_an_exception() -> None:
+    class Down(OneAtATime):
+        def decide(self, packet, timeout_s):  # type: ignore[no-untyped-def]
+            raise ModelError("jev down")
+
+    assert "jev down" in (DecisionLabeller(Down()).label("r", CLAIMS, ["x"], "").error or "")
+
+
+def test_the_packet_carries_the_sentence_request_and_digest() -> None:
+    seen = []
+
+    class Spy(OneAtATime):
+        def decide(self, packet, timeout_s):  # type: ignore[no-untyped-def]
+            seen.append(packet)
+            return _decision(0.5)
+
+    DecisionLabeller(Spy()).label("Fix the crash", CLAIMS[:1], ["Done."], "Files changed: a.py")
+    kinds = {i.kind: i.text for i in seen[0].items}
+    assert kinds == {
+        "agent_message": "Done.",
+        "request": "Fix the crash",
+        "digest": "Files changed: a.py",
+    }
+
+
+def test_template_keywords_reach_the_question_as_hints_not_match_rules() -> None:
+    seen: list[str] = []
+
+    class Spy(OneAtATime):
+        def decide(self, packet, timeout_s):  # type: ignore[no-untyped-def]
+            seen.append(packet.question)
+            return _decision(0.5)
+
+    hints = {PRESERVED: ["full suite", "all tests"]}
+    DecisionLabeller(Spy()).label("Fix it", CLAIMS, ["Done."], "", hints)
+    asked = [q for q in seen if f'"{CLAIMS[1].text}"' in q]
+    assert asked and all("(statements about full suite, all tests are about" in q for q in asked)
+    other = [q for q in seen if f'"{CLAIMS[0].text}"' in q]
+    assert other and not any("statements about" in q for q in other)
+    assert all("subject of the sentence" in q for q in asked + other)
+    # The structured labeller lists them beside the claim.
+    model = FakeModel(_labels())
+    Labeller(model).label("Fix it", CLAIMS, ["Done."], "", hints)
+    assert (
+        f"[{PRESERVED}] {CLAIMS[1].text} (about: full suite, all tests)" in model.calls[0]["prompt"]
+    )

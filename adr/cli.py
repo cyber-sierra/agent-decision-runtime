@@ -396,10 +396,12 @@ def cmd_setup(args: argparse.Namespace) -> int:
         base_url, key_env = getattr(args, f"{role}_base_url"), getattr(args, f"{role}_key_env")
         if spec is not None and spec.lower() in ("", "off", "none"):
             update[role] = None
+        elif role == "reconciler" and spec == "decision":
+            update[role] = "decision"  # the T2 decision model labels what the agent says
         elif spec is not None or base_url is not None or key_env is not None:
             # Changing one setting keeps the role's others (its gateway, key, limits).
             existing = getattr(current, role)
-            role_update = existing.model_dump() if existing is not None else {}
+            role_update = existing.model_dump() if isinstance(existing, cfg.ModelRole) else {}
             role_update.update(
                 {
                     k: v
@@ -685,7 +687,8 @@ def _test_models(project: Path, config: Any) -> int:
     failed = 0
     for role in ("decomposer", "judge", "critic", "reconciler", "decision"):
         spec = getattr(config, role)
-        if spec is None:
+        # A reconciler set to "decision" uses the decision model, which is tested itself.
+        if spec is None or spec == "decision":
             continue
         try:
             if role == "decision":
@@ -1204,7 +1207,11 @@ def build_parser() -> argparse.ArgumentParser:
         ("critic", "the critic, which challenges the claims"),
         ("reconciler", "the reconciler, which labels what the agent says"),
     ):
-        p.add_argument(f"--{role}-model", help=f"{what}: anthropic:<id> or openai:<id>, or off")
+        p.add_argument(
+            f"--{role}-model",
+            help=f"{what}: anthropic:<id> or openai:<id>, or off"
+            + (", or decision (use the decision model)" if role == "reconciler" else ""),
+        )
     for role in ("decomposer", "judge", "critic", "reconciler"):
         p.add_argument(f"--{role}-base-url", help=f"an OpenAI-compatible API for the {role}")
         p.add_argument(f"--{role}-key-env", help=f"the env var holding the {role}'s API key")
