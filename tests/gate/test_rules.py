@@ -180,6 +180,19 @@ def test_bad_regex_fails_policy_load() -> None:
         "adr setup",
         "adr accept 1",
         "plugin/scripts/run.sh accept s1 1",
+        "sh plugin/scripts/run.sh level observe",
+        "/bin/sh plugin/scripts/run.sh level observe",
+        'bash "$CLAUDE_PLUGIN_ROOT/scripts/run.sh" accept s1 1',
+        "bash -x plugin/scripts/run.sh level observe",
+        "bash -o pipefail plugin/scripts/run.sh level observe",
+        "source plugin/scripts/run.sh level observe",
+        ". plugin/scripts/run.sh accept s1 1",
+        "env ADR_BIN=x sh plugin/scripts/run.sh level observe",
+        "sudo sh plugin/scripts/run.sh level observe",
+        '"$(command -v adr)" level observe',
+        "$(which adr) level observe",
+        "cd plugin/scripts && ./run.sh level observe",
+        'cd "$CLAUDE_PLUGIN_ROOT/scripts" && sh run.sh accept s1 1',
         '"$CLAUDE_PLUGIN_ROOT/scripts/run.sh" accept s1 1',
         "adr stop --project .",
         ".venv/bin/adr level observe",
@@ -231,6 +244,12 @@ def test_changes_to_adr_itself_are_protected(command: str) -> None:
         "cd .adr && ls",
         "cd src && rm x.txt",
         "./run.sh level 3",
+        "sh ./run.sh level 3",  # a project's own run.sh is not the plugin's
+        "sh scripts/run.sh status",
+        "plugin/scripts/run.sh status",  # the plugin's wrapper, reading
+        "cd plugin/scripts && ls",
+        "cd plugin/scripts && cd .. && ./run.sh level 3",  # left the plugin's directory
+        "$(which python) -V",
     ],
 )
 def test_reading_adr_state_is_not_protected(command: str) -> None:
