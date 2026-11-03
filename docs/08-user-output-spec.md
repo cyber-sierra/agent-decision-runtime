@@ -30,9 +30,11 @@ New first section of the report, before the run table. One bullet per required c
 
 | Severity | Rule |
 |---|---|
-| 🔴 Blocker | status `refuted`, or `uncertain`/`open` with `risk: high` |
-| 🟡 Major | `uncertain`/`open` with `risk: medium`; any accepted trade-off (section 3) |
+| 🔴 Blocker | status `refuted`: ADR saw evidence against the claim |
+| 🟡 Major | not refuted, with `risk: medium` or `high`; any capped or accepted trade-off (section 3) |
 | 🟢 Nit | `risk: low`; claims only an uncalibrated model check could settle (the "advice" case in `summarize()`) |
+
+*Changed 2026-11-03.* The draft also made an unverified (`uncertain`/`open`) high-risk claim a Blocker. On the 59 recorded eval runs that put a Blocker first in 32 of 58 passing runs (12 of 20 in the newest evals), because "ADR couldn't verify it" is the usual state and not a sign the work is wrong. With Blocker meaning only "refuted", it is 13 of 58 (3 of 20), and the one run whose hidden tests failed still lands in Major. Those runs span several ADR versions, and some refuted claims were false readings of older code, so 13 is an upper bound for current code.
 
 Each bullet: claim text, status, who settled or last checked it (`resolved_by`), and the evidence hashes already shown in the claims table. The existing tables stay below as the trace from claim to evidence to check to verdict, which is the traceability EGM adds as a separate matrix.
 

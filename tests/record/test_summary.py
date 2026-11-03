@@ -69,9 +69,9 @@ def test_summary_ranks_unsupported_claims_and_leaves_out_supported_ones(store: R
     _fixture_run(store)
     items = summary_items(store, "r")
     assert [(i["n"], i["claim"]["id"], i["severity"]) for i in items] == [
-        (1, "refuted", "blocker"),
-        (2, "high", "blocker"),
-        (3, "capped", "major"),
+        (1, "refuted", "blocker"),  # only evidence against a claim is a Blocker
+        (2, "capped", "major"),
+        (3, "high", "major"),  # unverified, high risk: Major, not Blocker
         (4, "low", "nit"),
     ]
     text = render_summary(store, "r")
@@ -86,7 +86,7 @@ def test_a_capped_claim_is_listed_as_an_accepted_trade_off_with_its_last_gap(
     _fixture_run(store)
     text = render_summary(store, "r")
     assert (
-        "- 3. claim capped (blocking ended by `max_consecutive_blocks_per_claim`)."
+        "- 2. claim capped (blocking ended by `max_consecutive_blocks_per_claim`)."
         " Last gap shown: No test ran." in text
     )
     # Only capped or accepted claims are trade-offs: a claim nobody blocked is not.
@@ -132,11 +132,11 @@ def test_accept_records_the_claim_and_the_report_says_so(
 
     assert main(["accept", "9", "--run", "r", *base]) == 1
     assert "no item '9'" in capsys.readouterr().out
-    assert main(["accept", "3", "--run", "r", *base]) == 0
+    assert main(["accept", "2", "--run", "r", *base]) == 0
     assert "Accepted as a trade-off: claim capped" in capsys.readouterr().out
 
     report = (project / ".adr" / "reports" / "r.md").read_text()
-    assert "- 3. claim capped (accepted by you)" in report
+    assert "- 2. claim capped (accepted by you)" in report
     assert main(["report", "r", "--summary", *base]) == 0
     out = capsys.readouterr().out
     assert out.startswith("Full report: .adr/reports/r.md") and "## Summary" in out
