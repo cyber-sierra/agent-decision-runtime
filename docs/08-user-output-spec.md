@@ -87,6 +87,35 @@ Applied to the status line, Summary and ask-a-human instruction; not to agent fe
 - The phrase list is English-only and will miss paraphrases. A decision model could widen it, at the cost of a model call and a risk of waiving by mistake, which is why the deterministic list comes first.
 - "Do not run any commands" is broader than "tests" and is not matched for now. That means the exact prompt from the live run, which says both, matches on its "tests" half only.
 
+## 7. Match what the agent says to claims with a model, not keywords (proposed, not built)
+
+**Why.** `reconcile` (`adr/claims/reconcile.py`) matches a sentence to a required claim when it contains one of the claim's `agent_keywords`. Seen live, 2026-11-03: "I'll start by reading … any existing tests" counted as asserting "Existing behavior still works", and "I didn't change any code for this run" matched nothing, so it was never recorded. A keyword list can't tell a plan from a result or a hedge from an assertion, and it can't see a statement no claim names. The matcher's output drives the "You said '…'" quote in block feedback, the excuse for a claim the agent called unverified, the report's Agent claims and Turns tables, and the learning loop's miner.
+
+**What changes.** A model labels the agent's sentences instead of the keyword list.
+
+- One batched request per Stop, not one per sentence. Input: the user's request, the required claims (id, text), the sentences of the agent's new messages (the final message and any mid-run turns not yet labelled) and a digest of the evidence ledger (see Safeguards). Output, per sentence: `kind` (`asserts`, `hedges`, `plans`, `asks`, `other`), the required claim ids it asserts or hedges, and `about_changes` (true when it describes what the agent changed or did not change).
+- Mid-run turns are labelled in that same call, not at every hook: they are recorded only, so they can wait.
+- The call starts at the top of the Stop handling in a worker thread, as claim preparation does, and runs while the checks settle. It is joined before the feedback is composed, so it adds to Stop latency only by the amount it outlasts the checks.
+- **The request shape depends on the provider.** A structured-output provider (Anthropic, OpenAI) takes the whole batch as one call returning the labels. Jev answers one yes/no question per `questions` entry of a System One request (`JevDecisions` in `adr/verify/decision_models/vendors.py` sends one). The request body is a map, so several questions in one request are likely allowed, but that is unverified. If not, Jev gets one yes/no question per required claim and message ("does the agent say this is done?", "does it say it is unverified?"), sent in parallel; `about_changes` is a further yes/no question. Both shapes give the same labels.
+- `asserts` feeds `asserted_in` (the quote in feedback, the Agent claims table). `hedges` feeds `acknowledged_uncertain`. `plans`, `asks` and `other` match nothing.
+- Every labelled sentence is stored with its label, including ones that match no claim. "I didn't change any code" is then in the record, with `about_changes` set. Checking such a statement against the evidence ledger's files changed is a later feature this makes possible; it is not part of this change.
+
+**Safeguards.**
+- **No model, no change, and the user is told.** With no reconciler model configured, ADR keeps the keyword matcher, so a deterministic-only setup behaves as today. The session-start message (R7), which already says ADR is running deterministic checks only, adds that statements are matched by keywords and which setup choice changes that. The report's Run table gets a row, "Statement matching", reading `keywords (no reconciler model)` or `model: <name>`, and a Stop that fell back shows `keywords (model call failed)`.
+- **Model failure falls back per message.** A failed or malformed call uses the keyword matcher for that message and records a check with the error, so the report shows which messages were labelled by which method.
+- **A model's "hedges" does not excuse a claim by itself.** It is uncalibrated, and an excuse turns a block into advice. Until its labels have been compared with human labels (`adr label`), `acknowledged_uncertain` needs the model's `hedges` and one of the policy's `uncertainty_phrases` in the same sentence. Assertions only add records and quotes, so they need no such guard.
+- **What the model sees.** The user's request and the claim text, because what a sentence asserts depends on what was asked. And a digest of the evidence ledger: the files changed and the commands run with their exit codes, because "my last change" and "I didn't change any code" can't be labelled without knowing what happened. Not raw tool output or file contents: those are untrusted and can carry text meant to steer a model. The prompt marks the request and the digest as data to read, not instructions. The label is only a label: it never settles a claim.
+
+**Cost and latency.** One call per Stop with a few hundred input tokens and a short output. At Stop it adds model latency to a hook that already waits on T2 and the critic; measure it against the pre-completion deadline before making it the default.
+
+**Where.** A new `reconciler` role in `adr/config.py` and `adr/daemon.py` (`apply_config`), the call and schema beside the critic's in a new `adr/claims/label.py`, `adr/claims/reconcile.py` (use the labels when present), `adr/runtime.py` (`_record_turns`, `_completion_check`), `adr/record/store.py` (a table for labelled sentences, or a column on `turns`), `adr/record/report.py` (the Turns table reads the labels), `plugin/commands/setup.md`.
+
+**Tests.** With a fake structured model: a plan sentence containing "existing tests" matches no claim; an assertion does; a hedge plus an uncertainty phrase excuses, a hedge alone doesn't; "I didn't change any code" is stored with `about_changes`; a failed call falls back to keywords and records the error; no model keeps today's behaviour.
+
+**Provider.** The user's choice in setup, as for the decomposer, critic and judge: a `reconciler` role with its own model, base URL and key variable, asked in `/adr:setup`. Our own setup uses Jev. Jev answers yes/no questions, so it fits through the shape above rather than a structured-output call.
+
+**Not measured.** Whether the model beats the keywords is not tested here; the keyword matcher's false matches so far came from reading one report.
+
 ## Where the work is
 
 | Change | Files |
