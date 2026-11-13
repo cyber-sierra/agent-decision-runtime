@@ -58,6 +58,10 @@ _HEREDOC = re.compile(r"<<-?\s*(['\"]?)([A-Za-z_][A-Za-z0-9_]*)\1")
 # command: `.adr/adr.yaml`, `/repo/.adr`, `--config=./.adr/x`; not `.adr-notes.md`.
 _ADR_PATH = re.compile(r"(?:^|[\s/'\"=:(])\.adr(?:/|$|[\s'\")])")
 _ADR_STATE_SUBCOMMANDS = {"level", "setup", "stop", "accept"}
+# A shell or `source` running the plugin's wrapper script is the wrapper running.
+_SCRIPT_RUNNERS = _SHELLS | {"source", "."}
+# `$(command -v adr)`, `$(which adr)`: finding the binary to run it without its name.
+_RESOLVERS = {"command", "which", "type"}
 _PROCESS_KILLERS = {"pkill", "killall"}
 _RUNNERS = {"uv", "poetry", "pipx", "hatch", "pdm"}  # `uv run adr ...`
 _ADR_STATE_TOKEN = "__adr_state__"  # stands in for a $(...) that reads .adr
@@ -83,6 +87,12 @@ class Classification:
 
 def _protected(why: str, subject: str) -> Classification:
     return Classification("external", False, why, subject, protected=True)
+
+
+def _plugin_runner(arg: str) -> bool:
+    """The plugin's run.sh: a user's own run.sh elsewhere is not ADR."""
+    is_run_sh = arg.rsplit("/", 1)[-1] == "run.sh"
+    return is_run_sh and ("CLAUDE_PLUGIN_ROOT" in arg or "plugin/scripts" in arg)
 
 
 def touches_adr_state(text: str) -> bool:
@@ -142,6 +152,9 @@ def classify_command(command: str, gate: GatePolicy, _depth: int = 0) -> Classif
     def substitute(match: re.Match[str]) -> str:
         inner = match.group(1) or match.group(2) or match.group(3) or ""
         found.append(classify_command(inner, gate, _depth + 1))
+        words = inner.split()
+        if words[:1] and words[0] in _RESOLVERS and re.search(r"(?:^|[\s/])adr$", inner.strip()):
+            return "adr"  # the substitution is the adr binary: `$(command -v adr) level ...`
         # Keep whether the substitution reads ADR's state, as in `kill $(cat .adr/daemon.pid)`.
         return f" {_ADR_STATE_TOKEN} " if touches_adr_state(inner) else " __subst__ "
 
@@ -152,15 +165,23 @@ def classify_command(command: str, gate: GatePolicy, _depth: int = 0) -> Classif
         cls = gate.commands.unparsable
         return Classification(cls, cls != "external", "could not be parsed", subject)
     in_adr_dir = False  # after `cd .adr`, a relative write lands in ADR's state
+    in_plugin_dir = False  # after `cd plugin/scripts`, `./run.sh` is the plugin's wrapper
     env: dict[str, str] = {}  # S=/tmp/x earlier in the command, for `rm -rf "$S"`
     for argv, targets in segments:
         argv = [_expand(a, env) for a in argv]
         if argv and all(_ASSIGNMENT.match(a) for a in argv):
             env.update(a.split("=", 1) for a in argv)  # type: ignore[misc]
+        if in_plugin_dir:
+            argv = [
+                "plugin/scripts/run.sh" if a.rsplit("/", 1)[-1] == "run.sh" else a for a in argv
+            ]
         judged = _classify_simple(argv, targets, gate, _depth)
         judged = _local_database(argv, _temp_delete(argv, judged))
         if argv[:1] in (["cd"], ["pushd"]):
             in_adr_dir = len(argv) > 1 and touches_adr_state(argv[1])
+            in_plugin_dir = len(argv) > 1 and (
+                "plugin/scripts" in argv[1] or "CLAUDE_PLUGIN_ROOT" in argv[1]
+            )
         elif in_adr_dir and judged.side_effect_class != "read_only" and not judged.protected:
             judged = _protected("changes ADR's own config or record", " ".join(argv))
         found.append(judged)
@@ -383,13 +404,18 @@ def _classify_simple(
     argv: list[str], targets: list[str], gate: GatePolicy, depth: int
 ) -> Classification:
     argv = _unwrap(argv)
+    if argv and argv[0].rsplit("/", 1)[-1] in _SCRIPT_RUNNERS:
+        # `sh plugin/scripts/run.sh level observe`, `source "$CLAUDE_PLUGIN_ROOT/..."`.
+        script = next((i for i, a in enumerate(argv) if _plugin_runner(a)), None)
+        if script is not None:
+            argv = argv[script:]
     cls = _classify_plain(argv, bool(targets), gate, depth)
     if cls.protected or not argv:
         return cls
     head, line = argv[0].rsplit("/", 1)[-1], " ".join(argv)
     if head.startswith("python") and argv[1:2] == ["-m"] and argv[2:3] in (["adr"], ["adr.cli"]):
         head, argv = "adr", ["adr", *argv[3:]]
-    elif head == "run.sh" and ("CLAUDE_PLUGIN_ROOT" in argv[0] or "plugin/scripts" in argv[0]):
+    elif _plugin_runner(argv[0]):
         head = "adr"  # the plugin's wrapper: `run.sh level observe` runs `adr level observe`
     if head == "adr" and argv[1:2] and argv[1] in _ADR_STATE_SUBCOMMANDS:
         return _protected("changes ADR's own settings or stops it", line)
