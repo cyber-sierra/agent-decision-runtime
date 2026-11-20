@@ -281,3 +281,29 @@ def test_prompt_offers_tool_output_checks() -> None:
 
     assert "tool_output_contains(" in _catalog_text()
     assert "tool_output_contains" in SYSTEM
+
+
+def test_parts_and_covers_are_parsed() -> None:
+    out = validate(
+        {
+            "parts": [
+                {"id": "p1", "text": "fix the upload bug"},
+                {"id": "p2", "text": "log the failures"},
+            ],
+            "claims": [claim("a", covers=["p1"]), claim("b", covers=["p2", "nope"])],
+        },
+        "r",
+        "bugfix",
+        LIMITS,
+    )
+    assert [p.text for p in out.parts] == ["fix the upload bug", "log the failures"]
+    assert [p.id for p in out.parts] == ["r/d/part/p1", "r/d/part/p2"]
+    by_text = {c.text: c for c in out.claims}
+    assert by_text["claim a"].covers == ["r/d/part/p1"]
+    assert by_text["claim b"].covers == ["r/d/part/p2"]  # unknown part ref dropped
+
+
+def test_missing_parts_is_fine() -> None:
+    out = validate({"claims": [claim("a")]}, "r", "bugfix", LIMITS)
+    assert out.parts == []
+    assert out.claims[0].covers == []

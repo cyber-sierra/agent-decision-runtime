@@ -36,6 +36,16 @@ class VerifierInfo(BaseModel):
     version: str | None = None
 
 
+class RequestPart(BaseModel):
+    """One thing the request asks for, as split out by the decomposer. The coverage
+    check (adr/claims/coverage.py) flags a part that no claim covers."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    id: str
+    text: str
+
+
 class Claim(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -48,6 +58,9 @@ class Claim(BaseModel):
     required: bool
     risk: Literal["low", "medium", "high"]
     combine: Literal["all", "any"] = "all"
+    # Ids of the request parts this claim covers (coverage check). Empty for template,
+    # failure-mode and agent claims that map to no single part of the request.
+    covers: list[str] = Field(default_factory=list)
     check_plan: list[CheckSpec] = Field(default_factory=list)  # ordered cheapest first
     evidence: list[EvidenceRef] = Field(default_factory=list)
     status: ClaimStatus = "open"

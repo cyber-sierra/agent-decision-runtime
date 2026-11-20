@@ -27,6 +27,7 @@ from pathlib import Path
 from typing import Any
 
 from adr.adapters.registry import get_adapter
+from adr.claims.coverage import coverage_claims
 from adr.claims.decompose import required_claims
 from adr.claims.decomposer import PROMPT_VERSION, Decomposer, Decomposition
 from adr.claims.graph import ClaimGraph
@@ -34,7 +35,7 @@ from adr.claims.label import MAX_LABELLED_SENTENCES, DecisionLabeller, Labelled,
 from adr.claims.label import PROMPT_VERSION as LABEL_PROMPT_VERSION
 from adr.claims.reconcile import Reconciliation, reconcile, reconcile_labelled, split_sentences
 from adr.core.capability import downgrade, effective_level
-from adr.core.claims import Claim, VerifierInfo
+from adr.core.claims import Claim, RequestPart, VerifierInfo
 from adr.core.events import Capability, DecisionEvent, new_id
 from adr.core.session import RunState
 from adr.core.verdict import CheckSpec, Verdict
@@ -44,7 +45,7 @@ from adr.gate import risk
 from adr.gate.rules import Classification, classify
 from adr.intervene import guardrails
 from adr.intervene.compose import ask_the_user, compose, summarize
-from adr.policy.schema import ClaimTemplate
+from adr.policy.schema import CheckRef, ClaimTemplate
 from adr.policy.store import LoadedPolicy, load_policy
 from adr.record.artifacts import ArtifactStore
 from adr.record.redact import default_redactor
@@ -625,6 +626,8 @@ class Runtime:
             self._record_relevance(run, ctx, claim, answer)
         for claim, answer in prepared.still_wanted:
             self._record_relevance(run, ctx, claim, answer, tier="still_wanted")
+        if prepared.decomposition is not None:
+            self._record_coverage(run, ctx, prepared.decomposition.parts)
 
     def _record_decomposition(self, run: RunState, ctx: _RunContext, result: Decomposition) -> None:
         """Add the decomposer's request-specific claims. A failure leaves the run with
@@ -650,6 +653,37 @@ class Runtime:
             latency_ms=result.latency_ms,
             cost_usd=cost,
             result=outcome,
+        )
+
+    def _record_coverage(
+        self, run: RunState, ctx: _RunContext, parts: list[RequestPart]
+    ) -> None:
+        """Advisory coverage: a scope claim for each request part no claim covers, so a
+        dropped or narrowed part is tracked and recorded. The claims are required=False,
+        so they never block (docs/09, phase 1); phase 2 makes them gate. The synthetic
+        template's check is inert — the coverage claim's own check_plan is empty, so the
+        router never runs it."""
+        if not parts:
+            return
+        made = coverage_claims(run.run_id, parts, list(ctx.graph))
+        for claim in made:
+            ctx.graph.add(claim)
+            ctx.templates[claim.id] = ClaimTemplate(
+                template=claim.id.rsplit("/", 1)[-1],
+                kind=claim.kind,
+                text=claim.text,
+                required=claim.required,
+                risk=claim.risk,
+                checks=[CheckRef(kind="test_passes_after_change")],
+                do=f"Show this part of the request is done: {claim.text}",
+            )
+            self.store.record_claim(claim)
+        self.store.record_check(
+            run_id=run.run_id,
+            claim_id="*",
+            tier="coverage",
+            method="coverage",
+            result=f"{len(made)} of {len(parts)} request parts uncovered",
         )
 
     def _add_claims(
