@@ -124,7 +124,7 @@ Harnesses differ in how much control they give. Some let a plugin pause the agen
 
 Checking during a task catches errors. But if the same error shows up in hundreds of runs, we shouldn't have to correct it hundreds of times.
 
-[Harness²](https://github.com/google-research/harness2), from Google Research, improves an agent's setup (its prompts, tools, skills and plugins) by proposing changes, trying them on the task and keeping what works. We want to apply the same idea to the decision runtime. This part isn't built yet; it's the next milestone.
+[Harness²](https://github.com/google-research/harness2), from Google Research, improves an agent's setup (its prompts, tools, skills and plugins) by proposing changes, trying them on the task and keeping what works. We've applied the same idea to the decision runtime: the miner, the proposer and the trial that make up this loop are built. What's missing is the proof — it hasn't yet run end to end on a live cycle, so we don't yet know whether the changes it proposes make agents more successful.
 
 Say we keep seeing coding agents declare tasks complete after running tests that don't cover the original failure. The system could spot the pattern and propose a rule: for this kind of task, the original failure must be shown fixed before the agent can finish. We would then test that rule against the current setup, measuring how many more tasks succeed, whether it adds needless checks or leaves agents stuck, and what it costs in time and money. We adopt it only if it does better on tasks held out from tuning.
 
