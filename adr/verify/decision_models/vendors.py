@@ -3,8 +3,10 @@
 Both answer a yes/no question with a probability. The request shapes follow the
 documented formats (OpenAI's Decisions guide; the System One format as documented
 by gateways that route Jev), checked by contract tests against recorded replies.
-Neither has been called live from here yet: that needs vendor access, and the
-opt-in live test runs only when ADR_JEV_TOKEN or ADR_OPENAI_DECISIONS_TOKEN is set.
+Both have also been called live (2026-10-29), and T2 is picked between them by
+replaying labelled packets through each. The opt-in live test runs only when its
+tokens are set: ADR_JEV_TOKEN with ADR_JEV_ENDPOINT for Jev, or
+ADR_OPENAI_DECISIONS_TOKEN for OpenAI Decisions.
 """
 
 from __future__ import annotations
