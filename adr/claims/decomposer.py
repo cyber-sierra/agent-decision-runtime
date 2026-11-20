@@ -16,7 +16,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal, get_args
 
-from adr.core.claims import Claim, ClaimKind
+from adr.core.claims import Claim, ClaimKind, RequestPart
 from adr.core.verdict import CheckSpec
 from adr.policy.schema import CheckRef, ClaimTemplate, DecomposerPolicy
 from adr.verify.catalog import CATALOG, SLOTS, UnknownCheck, validate_spec
@@ -38,6 +38,11 @@ You plan how to verify a coding agent's work. Given a task, list the claims that
 must hold for the task to be done, each with checks that would show it holds.
 
 Rules:
+- First split the request into parts: fill `parts`, one entry per distinct thing the \
+request asks for, each with a short id and the part's own words. Words that only frame \
+the request (please, the bug where) are not parts. Link every claim to the part(s) it \
+covers with `covers` (the part ids). A failure-mode claim, or one that only preserves \
+existing behaviour, may cover nothing: leave `covers` empty.
 - Add only claims specific to this request. The template claims listed are already \
 required; do not repeat or restate them.
 - Each check must be one of the catalog kinds, with params given as a JSON object \
@@ -114,6 +119,7 @@ def output_schema(kinds: dict[str, Any] = DECOMPOSER_KINDS) -> dict[str, Any]:
             "do",
             "failure_mode",
             "step",
+            "covers",
         ],
         "properties": {
             "id": {"type": "string"},
@@ -128,13 +134,23 @@ def output_schema(kinds: dict[str, Any] = DECOMPOSER_KINDS) -> dict[str, Any]:
             "do": {"type": "string"},
             "failure_mode": {"type": "string"},
             "step": {"anyOf": [{"type": "integer"}, {"type": "null"}]},
+            "covers": {"type": "array", "items": {"type": "string"}},
         },
+    }
+    part = {
+        "type": "object",
+        "additionalProperties": False,
+        "required": ["id", "text"],
+        "properties": {"id": {"type": "string"}, "text": {"type": "string"}},
     }
     return {
         "type": "object",
         "additionalProperties": False,
-        "required": ["claims"],
-        "properties": {"claims": {"type": "array", "items": claim}},
+        "required": ["parts", "claims"],
+        "properties": {
+            "parts": {"type": "array", "items": part},
+            "claims": {"type": "array", "items": claim},
+        },
     }
 
 
@@ -212,6 +228,7 @@ def build_prompt(
 @dataclass
 class Decomposition:
     claims: list[Claim] = field(default_factory=list)
+    parts: list[RequestPart] = field(default_factory=list)  # request parts, for coverage
     templates: dict[str, ClaimTemplate] = field(default_factory=dict)  # by claim id
     dropped: list[str] = field(default_factory=list)  # why each rejected item was dropped
     model: str | None = None
@@ -240,6 +257,40 @@ def parse_checks(
             continue
         checks.append(CheckRef(kind=c["kind"], params=params))
     return checks
+
+
+def parse_parts(
+    raw_parts: Any,
+    run_id: str,
+    prefix: str,
+    limits: DecomposerPolicy,
+    dropped: list[str],
+) -> tuple[list[RequestPart], dict[str, str]]:
+    """The request's parts, and a map from the model's part id to its full id. A part
+    needs an id and text; duplicates and anything over the claim limit are dropped."""
+    parts: list[RequestPart] = []
+    id_map: dict[str, str] = {}
+    if not isinstance(raw_parts, list):
+        return parts, id_map
+    for i, p in enumerate(raw_parts):
+        if not isinstance(p, dict):
+            dropped.append(f"part {i}: not an object")
+            continue
+        pid = str(p.get("id", "")).strip().rsplit("/", 1)[-1]
+        text = str(p.get("text", "")).strip()
+        if not pid or not text:
+            dropped.append(f"part {i}: missing id or text")
+            continue
+        if pid in id_map:
+            dropped.append(f"part {pid}: duplicate id")
+            continue
+        if len(parts) >= limits.max_claims:
+            dropped.append(f"part {pid}: over the {limits.max_claims} limit")
+            continue
+        full = f"{run_id}/{prefix}/part/{pid}"
+        id_map[pid] = full
+        parts.append(RequestPart(id=full, text=text))
+    return parts, id_map
 
 
 _FIELDS: dict[str, type | tuple[type, ...]] = {
@@ -290,6 +341,7 @@ def validate(
     run's earlier requests, so a follow-up's ids (``d2/...``) can't collide."""
     prefix = ("d" if source == "request" else "c") + (str(turn + 1) if turn else "")
     out = Decomposition()
+    out.parts, part_ids = parse_parts(data.get("parts"), run_id, prefix, limits, out.dropped)
     kept: dict[str, dict[str, Any]] = {}  # model id -> {"depth", "children", "checks", "raw"}
     order: list[str] = []
     items = data.get("claims")
@@ -375,6 +427,12 @@ def validate(
         if step is None and parent is not None:
             step = steps.get(parent)  # a sub-claim belongs to its parent's step
         steps[cid] = step
+        covers = [
+            part_ids[ref.strip().rsplit("/", 1)[-1]]
+            for ref in (raw.get("covers") or [])
+            if isinstance(ref, str) and ref.strip().rsplit("/", 1)[-1] in part_ids
+        ]
+        covers = list(dict.fromkeys(covers))  # dedupe, keep order
         claim = Claim(
             id=full_id(cid),
             failure_mode=mode,
@@ -387,6 +445,7 @@ def validate(
             required=template.required,
             risk=template.risk,
             combine=raw["combine"],
+            covers=covers,
             check_plan=[]
             if inner
             else [
