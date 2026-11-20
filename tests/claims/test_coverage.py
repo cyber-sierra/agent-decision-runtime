@@ -1,0 +1,60 @@
+from adr.claims.coverage import covered_part_ids, coverage_claims, uncovered
+from adr.core.claims import Claim, RequestPart
+
+
+def _claim(cid: str, covers: list[str]) -> Claim:
+    return Claim(
+        id=cid,
+        run_id="r1",
+        text=cid,
+        kind="outcome",
+        source="request",
+        required=True,
+        risk="medium",
+        template_key="t",
+        covers=covers,
+    )
+
+
+def test_covered_part_ids_unions_every_claims_covers() -> None:
+    claims = [_claim("c1", ["p1", "p2"]), _claim("c2", ["p2"])]
+    assert covered_part_ids(claims) == {"p1", "p2"}
+
+
+def test_uncovered_returns_parts_no_claim_covers() -> None:
+    parts = [RequestPart(id="p1", text="fix the upload bug"), RequestPart(id="p2", text="log failures")]
+    assert [p.id for p in uncovered(parts, [_claim("c1", ["p1"])])] == ["p2"]
+
+
+def test_all_parts_covered_gives_nothing() -> None:
+    parts = [RequestPart(id="p1", text="a")]
+    claims = [_claim("c1", ["p1"]), _claim("c2", ["p1"])]
+    assert uncovered(parts, claims) == []
+    assert coverage_claims("r1", parts, claims) == []
+
+
+def test_a_claim_covering_nothing_leaves_its_part_uncovered() -> None:
+    parts = [RequestPart(id="p1", text="a")]
+    assert [p.id for p in uncovered(parts, [_claim("c1", [])])] == ["p1"]
+
+
+def test_coverage_claims_synthesises_one_per_uncovered_part() -> None:
+    parts = [
+        RequestPart(id="p1", text="fix the upload bug"),
+        RequestPart(id="p2", text="log the failures"),
+    ]
+    made = coverage_claims("r1", parts, [_claim("c1", ["p1"])])
+    assert len(made) == 1
+    m = made[0]
+    assert m.id == "r1/uncovered/p2"
+    assert m.covers == ["p2"]
+    assert m.kind == "scope" and m.source == "request"
+    assert not m.required  # advisory by default (phase 1)
+    assert m.template_key == "request/scope/uncovered"
+    assert "log the failures" in m.text
+
+
+def test_coverage_claims_can_be_made_required_for_gating() -> None:
+    parts = [RequestPart(id="p1", text="a")]
+    made = coverage_claims("r1", parts, [], required=True)
+    assert made and made[0].required
