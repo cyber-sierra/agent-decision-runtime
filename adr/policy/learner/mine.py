@@ -103,6 +103,10 @@ def _rule(key: str) -> str:
             return "decomposer"
         if parts[2].startswith(("critic:", "objection:")):
             return "critic"
+        # A coverage claim (request/scope/uncovered) is a part the decomposer left
+        # uncovered: the lever is the decomposer, not a policy template.
+        if parts[0] == "request" and parts[2] == "uncovered":
+            return "decomposer.guidance"
         return f"required_claims.{parts[0]}.{parts[2]}"
     if key.startswith("mode:"):
         return "decomposer.failure_modes"

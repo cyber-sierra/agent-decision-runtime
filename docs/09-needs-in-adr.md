@@ -115,10 +115,14 @@ Eval: paired outcomes with coverage on/off on harder tasks (SWE-bench Pro dev sp
 where a dropped part makes the hidden tests fail. Done when coverage catches real
 dropped-part failures with an acceptable false-flag rate.
 
-**Phase 3 — learn.** Feed `uncovered_but_passed` (flagged a part the run passed anyway)
-and `covered_but_failed` (every part covered, hidden tests failed) into the M5 miner
-(`adr/policy/learner/mine.py`), so the learner can tune the parts prompt and the
-coverage threshold through the policy, under the existing trial-and-keep cycle.
+**Phase 3 — learn.** A coverage claim is a required, model-checked claim keyed by
+`request/scope/uncovered`, so the M5 miner (`adr/policy/learner/mine.py`) already counts
+it under the generic patterns — `supported_but_failed`, `model_supported_but_failed` /
+`model_refuted_but_passed`, `unchecked_claim`, `coverage_miss` and `false_intervention` —
+with no new pattern. The only change needed was `_rule`: it now points the coverage key
+at `decomposer.guidance` (a missed part is the decomposer dropping a requirement), so the
+existing proposer can tune the decomposer through the trial-and-keep cycle. Storing full
+tool results for replayable regression cases stays a later step.
 
 ## Measurement
 

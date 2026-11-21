@@ -169,6 +169,8 @@ def test_a_coverage_miss_needs_every_required_claim_supported(tmp_path: Path) ->
     assert _rule("bugfix/state/decomposed:file_contains") == "decomposer"
     assert _rule("bugfix/state/objection:file_contains") == "critic"
     assert _rule("bugfix/state/critic:file_exists") == "critic"
+    # An uncovered request part points the learner at the decomposer, not a template.
+    assert _rule("request/scope/uncovered") == "decomposer.guidance"
 
 
 def _model_verdict(run: RunResult, key: str, score: float) -> None:
