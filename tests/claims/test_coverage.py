@@ -49,12 +49,14 @@ def test_coverage_claims_synthesises_one_per_uncovered_part() -> None:
     assert m.id == "r1/uncovered/p2"
     assert m.covers == ["p2"]
     assert m.kind == "scope" and m.source == "request"
-    assert not m.required  # advisory by default (phase 1)
+    assert m.required  # required by default; the decide check keeps it advisory until calibrated
     assert m.template_key == "request/scope/uncovered"
     assert "log the failures" in m.text
+    assert [c.kind for c in m.check_plan] == ["decide"]
+    assert m.check_plan[0].params["evidence"] == ["request", "agent_message", "diff"]  # _EVIDENCE
 
 
-def test_coverage_claims_can_be_made_required_for_gating() -> None:
+def test_coverage_claims_can_be_made_advisory() -> None:
     parts = [RequestPart(id="p1", text="a")]
-    made = coverage_claims("r1", parts, [], required=True)
-    assert made and made[0].required
+    made = coverage_claims("r1", parts, [], required=False)
+    assert made and not made[0].required

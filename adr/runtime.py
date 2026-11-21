@@ -658,11 +658,11 @@ class Runtime:
     def _record_coverage(
         self, run: RunState, ctx: _RunContext, parts: list[RequestPart]
     ) -> None:
-        """Advisory coverage: a scope claim for each request part no claim covers, so a
-        dropped or narrowed part is tracked and recorded. The claims are required=False,
-        so they never block (docs/09, phase 1); phase 2 makes them gate. The synthetic
-        template's check is inert — the coverage claim's own check_plan is empty, so the
-        router never runs it."""
+        """Coverage: a scope claim for each request part no claim covers, each with a
+        decision-model check asking whether the work shows that part is done. Being
+        model-only, it advises until the model is calibrated and gates after
+        (docs/09). A dropped or narrowed part is thus tracked, recorded, and eventually
+        enforced without ever hard-blocking before calibration."""
         if not parts:
             return
         made = coverage_claims(run.run_id, parts, list(ctx.graph))
@@ -674,7 +674,7 @@ class Runtime:
                 text=claim.text,
                 required=claim.required,
                 risk=claim.risk,
-                checks=[CheckRef(kind="test_passes_after_change")],
+                checks=[CheckRef(kind=c.kind, params=c.params) for c in claim.check_plan],
                 do=f"Show this part of the request is done: {claim.text}",
             )
             self.store.record_claim(claim)
