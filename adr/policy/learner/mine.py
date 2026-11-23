@@ -48,6 +48,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Literal
 
+from adr.claims.coverage import TEMPLATE as COVERAGE_TEMPLATE
 from adr.core import paths
 from adr.eval.regression import interventions
 from adr.eval.runner import RunResult
@@ -103,9 +104,9 @@ def _rule(key: str) -> str:
             return "decomposer"
         if parts[2].startswith(("critic:", "objection:")):
             return "critic"
-        # A coverage claim (request/scope/uncovered) is a part the decomposer left
-        # uncovered: the lever is the decomposer, not a policy template.
-        if parts[0] == "request" and parts[2] == "uncovered":
+        # A coverage claim is a request part the decomposer left uncovered: the lever
+        # is the decomposer, not a policy template.
+        if _is_coverage(key):
             return "decomposer.guidance"
         return f"required_claims.{parts[0]}.{parts[2]}"
     if key.startswith("mode:"):
@@ -117,6 +118,21 @@ def _rule(key: str) -> str:
     if key.endswith("/risk_gate"):
         return "gate.risk"
     return "-" if key.endswith("/uncited") else "guardrails"
+
+
+def _is_coverage(key: str) -> bool:
+    """``<task type>/coverage/uncovered``, a coverage claim's template key."""
+    return key.split("/", 1)[-1] == COVERAGE_TEMPLATE
+
+
+def _routed(kind: PatternKind, key: str) -> str:
+    """The policy rule a pattern points the proposer at. Of a coverage claim's patterns,
+    only a false alarm is the policy's to fix: the decomposer split off a part nobody
+    needed. Its others are about the coverage check itself, whose question and evidence
+    are code, so they get no rule ("-") and the cycle proposes nothing for them."""
+    if _is_coverage(key) and kind != "false_intervention":
+        return "-"
+    return _rule(key)
 
 
 def mine_run(
@@ -143,7 +159,7 @@ def mine_run(
     found: dict[tuple[PatternKind, str], str] = {}
 
     def add(kind: PatternKind, key: str) -> None:
-        found[(kind, key)] = _rule(key)
+        found[(kind, key)] = _routed(kind, key)
 
     required = [c for c in claims if c["required"]]
     supported = all(

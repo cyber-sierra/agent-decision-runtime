@@ -101,7 +101,9 @@ def run_cycle(
     parent_text = parent.read_text()
     learn_dir = setup.learn_dir
     capped = False
-    for pattern in mine(results)[:candidates]:
+    # A pattern with no policy rule ("-") is nothing a policy edit can fix.
+    actionable = [p for p in mine(results) if p.rule != "-"]
+    for pattern in actionable[:candidates]:
         entry = Entry(f"{pattern.kind} {pattern.key} ({pattern.count} runs)", "stopped at cap")
         report.entries.append(entry)
         if capped:

@@ -125,13 +125,15 @@ where a dropped part makes the hidden tests fail. Done when coverage catches rea
 dropped-part failures with an acceptable false-flag rate.
 
 **Phase 3 — learn.** A coverage claim is a required, model-checked claim keyed by
-`request/scope/uncovered`, so the M5 miner (`adr/policy/learner/mine.py`) already counts
-it under the generic patterns — `supported_but_failed`, `model_supported_but_failed` /
-`model_refuted_but_passed`, `unchecked_claim`, `coverage_miss` and `false_intervention` —
-with no new pattern. The only change needed was `_rule`: it now points the coverage key
-at `decomposer.guidance` (a missed part is the decomposer dropping a requirement), so the
-existing proposer can tune the decomposer through the trial-and-keep cycle. Storing full
-tool results for replayable regression cases stays a later step.
+`<task type>/coverage/uncovered`, so the M5 miner (`adr/policy/learner/mine.py`) already
+counts it under the generic patterns — `supported_but_failed`, `model_supported_but_failed`
+/ `model_refuted_but_passed`, `unchecked_claim` and `false_intervention` — with no new
+pattern. What the learner may do with them is narrower: only a false alarm is the policy's
+to fix (the decomposer split off a part nobody needed), so `false_intervention` on the
+coverage key points at `decomposer.guidance`. The other patterns are about the coverage
+check itself, whose question and evidence are code, so they get no rule (`-`): they show in
+the miner's report, and the cycle proposes nothing for them. Storing full tool results for
+replayable regression cases stays a later step.
 
 ## Measurement
 
