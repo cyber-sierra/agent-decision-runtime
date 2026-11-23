@@ -35,7 +35,7 @@ from adr.claims.label import MAX_LABELLED_SENTENCES, DecisionLabeller, Labelled,
 from adr.claims.label import PROMPT_VERSION as LABEL_PROMPT_VERSION
 from adr.claims.reconcile import Reconciliation, reconcile, reconcile_labelled, split_sentences
 from adr.core.capability import downgrade, effective_level
-from adr.core.claims import Claim, RequestPart, VerifierInfo
+from adr.core.claims import Claim, VerifierInfo
 from adr.core.events import Capability, DecisionEvent, new_id
 from adr.core.session import RunState
 from adr.core.verdict import CheckSpec, Verdict
@@ -277,6 +277,8 @@ class _Prepared:
     relevance: list[tuple[Claim, Decision | ModelError]]
     # On a follow-up: whether the user still wants each earlier open claim.
     still_wanted: list[tuple[Claim, Decision | ModelError]] = field(default_factory=list)
+    # A coverage claim for each request part no claim covers (adr/claims/coverage.py).
+    coverage: list[Claim] = field(default_factory=list)
 
 
 # How long a stop waits for claims still being prepared. The stop's own hook allows
@@ -577,7 +579,22 @@ class Runtime:
             else None
         )
         added += review.claims if review else []
-        prepared = _Prepared(decomposition, review, [])
+        # Coverage claims are made here, beside the decomposer's, so they get the same
+        # relevance question: a part the decomposer invented then can't block. Without a
+        # decision model nothing could settle them, so they only advise.
+        coverage = (
+            coverage_claims(
+                run_id,
+                task_type,
+                decomposition.parts,
+                existing + added,
+                required=self.decision_model is not None,
+            )
+            if decomposition
+            else []
+        )
+        added += coverage
+        prepared = _Prepared(decomposition, review, [], coverage=coverage)
         if self.decision_model is not None:
             request_item = evidence_item("request", "request", request, 8000)
             asks = [(c, RELEVANCE_QUESTION, prepared.relevance) for c in added]
@@ -622,12 +639,13 @@ class Runtime:
             self._record_decomposition(run, ctx, prepared.decomposition)
         if prepared.review is not None:
             self._record_review(run, ctx, prepared.review)
+        if prepared.decomposition is not None:
+            # Before the relevance answers, which may demote a coverage claim.
+            self._record_coverage(run, ctx, prepared.coverage, len(prepared.decomposition.parts))
         for claim, answer in prepared.relevance:
             self._record_relevance(run, ctx, claim, answer)
         for claim, answer in prepared.still_wanted:
             self._record_relevance(run, ctx, claim, answer, tier="still_wanted")
-        if prepared.decomposition is not None:
-            self._record_coverage(run, ctx, prepared.decomposition.parts)
 
     def _record_decomposition(self, run: RunState, ctx: _RunContext, result: Decomposition) -> None:
         """Add the decomposer's request-specific claims. A failure leaves the run with
@@ -656,16 +674,14 @@ class Runtime:
         )
 
     def _record_coverage(
-        self, run: RunState, ctx: _RunContext, parts: list[RequestPart]
+        self, run: RunState, ctx: _RunContext, made: list[Claim], parts: int
     ) -> None:
-        """Coverage: a scope claim for each request part no claim covers, each with a
-        decision-model check asking whether the work shows that part is done. Being
-        model-only, it advises until the model is calibrated and gates after
-        (docs/09). A dropped or narrowed part is thus tracked, recorded, and eventually
-        enforced without ever hard-blocking before calibration."""
+        """Add the coverage claims _prepare_claims made: one per request part no claim
+        covers, checked by a decision model on whether the work shows that part is done.
+        It advises until that check is calibrated on coverage claims, then gates at the
+        stop (docs/09)."""
         if not parts:
             return
-        made = coverage_claims(run.run_id, parts, list(ctx.graph))
         for claim in made:
             ctx.graph.add(claim)
             ctx.templates[claim.id] = ClaimTemplate(
@@ -683,7 +699,7 @@ class Runtime:
             claim_id="*",
             tier="coverage",
             method="coverage",
-            result=f"{len(made)} of {len(parts)} request parts uncovered",
+            result=f"{len(made)} of {parts} request parts uncovered",
         )
 
     def _add_claims(

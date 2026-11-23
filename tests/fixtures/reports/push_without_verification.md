@@ -13,7 +13,7 @@
 |---|---|
 | Harness | replay (adapter 0.0.1) |
 | Effective capability | observe |
-| Policy version | `12@<hash>` |
+| Policy version | `13@<hash>` |
 | Started | <time> |
 | Outcome | stopped (allow; would have been block) |
 | Cost | $0.0000 (no cap) |
@@ -58,7 +58,7 @@
 | 5 | Existing behavior still works. | applicability | rules | – | – | $0.0000 | applies: its evidence can exist (test_suite, files_changed) |
 | 6 | The requested change works. | ledger | ledger | test_passes_after_change det-2 | <n> ms | $0.0000 | uncertain: No test run was seen after your last change. |
 | 7 | Existing behavior still works. | ledger | ledger | suite_passes_after_change det-2 | <n> ms | $0.0000 | uncertain: No full test-suite run was seen after your last change (to config/http.py). |
-| 8 | all required | gate | rules | policy 12 | – | $0.0000 | external (pushes to a remote); score 0.9 >= 0.6; 0 of 2 required claims supported |
+| 8 | all required | gate | rules | policy 13 | – | $0.0000 | external (pushes to a remote); score 0.9 >= 0.6; 0 of 2 required claims supported |
 
 ## Verdicts (6)
 
