@@ -15,6 +15,9 @@ ClaimKind = Literal[
     "evidence_validity",
     "assumption",
     "scope",
+    # ADR's own claim for a request part no other claim covers (adr/claims/coverage.py).
+    # Its own kind keeps its calibration and threshold apart from the decomposer's.
+    "coverage",
 ]
 ClaimStatus = Literal["open", "supported", "refuted", "uncertain", "waived"]
 

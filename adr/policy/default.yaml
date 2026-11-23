@@ -1,8 +1,8 @@
 # ADR default policy. Hand-written rules for M1; the learning loop proposes later
 # versions as diffs against this file. Check kinds are listed in
 # adr/verify/catalog.py.
-version: "12"
-parent: "11"  # v12: template claims exist only where their evidence can (applies_when); the model-checked templates are gone
+version: "13"
+parent: "12"  # v13: a threshold for coverage claims, ADR's own kind for an uncovered request part (docs/09)
 
 task_types:
   default: feature
@@ -253,3 +253,4 @@ router:
     evidence_validity: {supported: 0.95, refuted: 0.80}
     assumption: {supported: 0.95, refuted: 0.80}
     scope: {supported: 0.95, refuted: 0.80}
+    coverage: {supported: 0.95, refuted: 0.80}

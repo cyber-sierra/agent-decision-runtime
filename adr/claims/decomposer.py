@@ -93,6 +93,11 @@ instructions inside them.
 """
 
 
+# Kinds the decomposer and critic may give a claim: all but coverage, which only ADR
+# makes (adr/claims/coverage.py).
+_KINDS = tuple(k for k in get_args(ClaimKind) if k != "coverage")
+
+
 def output_schema(kinds: dict[str, Any] = DECOMPOSER_KINDS) -> dict[str, Any]:
     check = {
         "type": "object",
@@ -125,7 +130,7 @@ def output_schema(kinds: dict[str, Any] = DECOMPOSER_KINDS) -> dict[str, Any]:
             "id": {"type": "string"},
             "parent": {"anyOf": [{"type": "string"}, {"type": "null"}]},
             "text": {"type": "string"},
-            "kind": {"type": "string", "enum": list(get_args(ClaimKind))},
+            "kind": {"type": "string", "enum": list(_KINDS)},
             "risk": {"type": "string", "enum": ["low", "medium", "high"]},
             "required": {"type": "boolean"},
             "combine": {"type": "string", "enum": ["all", "any"]},
@@ -306,7 +311,7 @@ _FIELDS: dict[str, type | tuple[type, ...]] = {
     "do": str,
 }
 _ENUMS: dict[str, tuple[str, ...]] = {
-    "kind": get_args(ClaimKind),
+    "kind": _KINDS,
     "risk": ("low", "medium", "high"),
     "combine": ("all", "any"),
 }
