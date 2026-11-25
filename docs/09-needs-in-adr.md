@@ -101,8 +101,11 @@ used only on the `uncovered` claim's own check, reusing `ModelTiers` in
 
 ### At the checkpoints
 
-- **task_start:** advise the agent of the parts, as ADR already advises claims, so it
-  covers them the first time (`do` text lists the parts).
+- **task_start:** tell the agent the request's parts once, so it covers them the first
+  time — when the request has two or more. It goes out as context beside an allow
+  (`Verdict.context`), not as advice, so it never counts as an intervention. When the
+  decomposer runs in the background, its parts arrive after task start, so they come
+  with the next tool result instead. Not in observe mode.
 - **pre_completion:** an uncovered part is a required claim like any other, so it advises
   while its `decide` check is uncalibrated and gates once calibrated, inside the existing
   block caps (`max_consecutive_blocks_per_claim`, `max_blocks_per_run`).
