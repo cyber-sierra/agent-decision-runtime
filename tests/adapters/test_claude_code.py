@@ -161,3 +161,16 @@ def test_render_ignores_unknown_native_event() -> None:
 def test_fail_open_matches_adapter_allow(checkpoint: Checkpoint) -> None:
     assert A.allow(checkpoint).stdout == FAIL_OPEN_STDOUT["claude_code"]
     assert A.allow(checkpoint).exit_code == 0
+
+
+def test_context_on_an_allow_is_told_to_claude_but_not_at_stop() -> None:
+    verdict = Verdict(
+        decision="allow", context="ADR: this request asks for 2 things.", record_id="r"
+    )
+    out = json.loads(A.render(verdict, _event("task_start")).stdout)
+    assert out["hookSpecificOutput"] == {
+        "hookEventName": "UserPromptSubmit",
+        "additionalContext": "ADR: this request asks for 2 things.",
+    }
+    # Stop's additionalContext would keep the turn going.
+    assert A.render(verdict, _event("pre_completion")) == A.allow("pre_completion")
