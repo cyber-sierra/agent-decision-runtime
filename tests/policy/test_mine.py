@@ -169,6 +169,19 @@ def test_a_coverage_miss_needs_every_required_claim_supported(tmp_path: Path) ->
     assert _rule("bugfix/state/decomposed:file_contains") == "decomposer"
     assert _rule("bugfix/state/objection:file_contains") == "critic"
     assert _rule("bugfix/state/critic:file_exists") == "critic"
+    # An uncovered request part points the learner at the decomposer, not a template.
+    assert _rule("bugfix/coverage/uncovered") == "decomposer.guidance"
+
+
+def test_only_a_coverage_false_alarm_is_the_policys_to_fix() -> None:
+    from adr.policy.learner.mine import _routed, _rule
+
+    key = "bugfix/coverage/uncovered"
+    assert _routed("false_intervention", key) == "decomposer.guidance"
+    # The coverage check's question and evidence are code: no policy rule to edit.
+    for kind in ("unchecked_claim", "supported_but_failed", "model_supported_but_failed"):
+        assert _routed(kind, key) == "-"  # type: ignore[arg-type]
+    assert _routed("unchecked_claim", OUTCOME) == _rule(OUTCOME)  # others unchanged
 
 
 def _model_verdict(run: RunResult, key: str, score: float) -> None:
