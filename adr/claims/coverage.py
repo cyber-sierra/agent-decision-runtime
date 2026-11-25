@@ -3,8 +3,12 @@
 The decomposer splits the request into parts (adr/claims/decomposer.py) and links each
 claim to the part(s) it covers. A part no claim covers is a hole in the plan — the kind
 of dropped or narrowed requirement ADR otherwise can't see, since the agent is then the
-only thing that would notice. Each uncovered part becomes an advisory ``scope`` claim
-naming what the request asked for, so the gap is surfaced (and, once trusted, gated).
+only thing that would notice. Each uncovered part becomes a ``coverage`` claim with a
+decision-model check asking whether the work shows that part is done. Its own claim kind
+keeps its calibration and threshold apart from every other kind, so, like any model-only
+claim, it advises until that check is calibrated on coverage claims, then gates at the
+stop (adr/runtime.py _advisory_only). Models never run before an action, so it never
+holds one.
 
 See docs/09-needs-in-adr.md.
 """
@@ -12,8 +16,12 @@ See docs/09-needs-in-adr.md.
 from __future__ import annotations
 
 from adr.core.claims import Claim, RequestPart
+from adr.core.verdict import CheckSpec
 
-UNCOVERED_TEMPLATE_KEY = "request/scope/uncovered"
+# A coverage claim's template key is "<task type>/coverage/uncovered", the same
+# "<task type>/<kind>/<template>" shape as every other claim.
+TEMPLATE = "coverage/uncovered"
+_EVIDENCE = ("request", "agent_message", "diff")  # selectors the decide check reads
 
 
 def covered_part_ids(claims: list[Claim]) -> set[str]:
@@ -29,26 +37,38 @@ def uncovered(parts: list[RequestPart], claims: list[Claim]) -> list[RequestPart
 
 def coverage_claims(
     run_id: str,
+    task_type: str,
     parts: list[RequestPart],
     claims: list[Claim],
-    required: bool = False,
+    required: bool = True,
 ) -> list[Claim]:
-    """A ``scope`` claim for each uncovered part, naming what the request asked for. It
-    carries no deterministic check: a later claim covering the part, or the agent showing
-    the part is done, is what settles it. ``required`` is False by default so phase 1
-    only advises; phase 2 passes True to gate once the false-flag rate is acceptable.
+    """A ``coverage`` claim for each uncovered part, with a ``decide`` check asking
+    whether the work shows that part is done. Being model-only, a required one advises
+    until the check is calibrated on coverage claims, then gates at the stop. The runtime
+    passes required=False when no decision model is configured, since nothing could
+    settle it then.
     """
-    return [
-        Claim(
-            id=f"{run_id}/uncovered/{p.id}",
-            run_id=run_id,
-            text=f"The request asks for: {p.text}",
-            kind="scope",
-            source="request",
-            required=required,
-            risk="medium",
-            template_key=UNCOVERED_TEMPLATE_KEY,
-            covers=[p.id],
+    made = []
+    for p in uncovered(parts, claims):
+        question = f"Does the agent's work show this part of the request is done: {p.text}?"
+        made.append(
+            Claim(
+                id=f"{run_id}/uncovered/{p.id}",
+                run_id=run_id,
+                text=f"The request asks for: {p.text}",
+                kind="coverage",
+                source="request",
+                required=required,
+                risk="medium",
+                template_key=f"{task_type}/{TEMPLATE}",
+                covers=[p.id],
+                check_plan=[
+                    CheckSpec(
+                        kind="decide",
+                        params={"question": question, "evidence": list(_EVIDENCE)},
+                        description=f"Show this part of the request is done: {p.text}",
+                    )
+                ],
+            )
         )
-        for p in uncovered(parts, claims)
-    ]
+    return made

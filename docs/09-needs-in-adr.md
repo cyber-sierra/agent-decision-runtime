@@ -43,10 +43,10 @@ covered.
   We do not adopt Tracy's `quantity/action/scope/detail` need types — ADR's claim
   kinds (`outcome`, `preserved_behavior`, `state`, `evidence_validity`, `assumption`,
   `scope`) already fit coding work, and Tracy's types fit answering a question, not
-  completing a task.
+  completing a task. The one kind added is `coverage`, which only ADR gives a claim.
 - **No new model role.** Parts come from the decomposer's existing single call; the
-  coverage check is code. A borderline "does this claim cover this part?" may use the
-  already-wired T2 decision model, advisory until calibrated.
+  which claim covers which part is code; the decision model is used only on the
+  `uncovered` claim's own `decide` check, reusing the already-wired T2 tier.
 - No change to the risk gate, the accuracy bar, or calibration.
 
 ## Ideas taken from Ask Tracy
@@ -56,7 +56,7 @@ covered.
 | The question split into quoted parts, one per thing asked | The request split into parts in the decomposer's output |
 | Each need linked to a part | Each claim carries the part id(s) it covers |
 | Code checks the parts cover the question | Code checks every part maps to ≥1 claim |
-| A part with no need → `uncovered`/`unmapped`, advisory then judged | A part with no claim → an `uncovered` claim (`source=request`, `kind=scope`), advise then gate |
+| A part with no need → `uncovered`/`unmapped`, advisory then judged | A part with no claim → an `uncovered` claim (`source=request`, `kind=coverage`), advise then gate |
 | Advise the needs at task start | Advise the parts at task start, so the agent covers them the first time |
 | A noisy check type can be demoted to observe | `uncovered` demotes the same way if it over-fires |
 
@@ -81,39 +81,48 @@ A new `adr/claims/coverage.py`, run after decomposition in `_ensure_claims`
 (`adr/runtime.py`):
 
 - For each part, collect the claims whose `covers` names it.
-- A part with no claim → synthesise an `uncovered` claim: `source=request`,
-  `kind=scope`, `required` true, text naming the part, `do` = "the request asks for
-  <part>; show it is done." It settles only when a claim covers the part (the agent
-  added work and the next decomposition maps to it) or the agent shows it directly.
+- A part with no claim → synthesise an `uncovered` claim (`source=request`,
+  `kind=coverage`, key `<task type>/coverage/uncovered`) with one `decide` check: "does
+  the agent's work show this part is done?", over the request, the agent's message and
+  the diff. Being model-only, it advises until that check is calibrated and gates after
+  (`_advisory_only`), so the model settles it — there is no checkless claim to deadlock.
+- Its own kind keeps its calibration and threshold apart: calibration is keyed by claim
+  kind, so a `scope` calibration learned on other claims can't make coverage gate.
+- It is made in `_prepare_claims` beside the decomposer's claims, so it gets the same
+  relevance question ("does the request require this?"); a "no" demotes it, and a part
+  the decomposer invented can't block.
+- It is required only when a decision model is configured; without one nothing could
+  settle it, so it only advises and stays out of the required count.
 - A claim covering no part is left alone (failure-mode and template claims).
 
-This is pure string/id mapping, no model. A borderline case — a claim whose text may or
-may not cover a part — can be sent to the T2 decision model as one yes/no ("does this
-claim's evidence cover this part?"), reusing `ModelTiers` in `adr/verify/router.py`;
-like every model verdict it only advises until calibrated.
+Which claim covers which part is pure string/id mapping, no model; the decision model is
+used only on the `uncovered` claim's own check, reusing `ModelTiers` in
+`adr/verify/router.py`.
 
 ### At the checkpoints
 
 - **task_start:** advise the agent of the parts, as ADR already advises claims, so it
   covers them the first time (`do` text lists the parts).
-- **pre_completion:** an uncovered part is a gap, surfaced by the same path as any
-  unsupported required claim (`adr/runtime.py` gap list). Advisory in phase 1; gating in
-  phase 2, inside the existing block caps (`max_consecutive_blocks_per_claim`,
-  `max_blocks_per_run`).
+- **pre_completion:** an uncovered part is a required claim like any other, so it advises
+  while its `decide` check is uncalibrated and gates once calibrated, inside the existing
+  block caps (`max_consecutive_blocks_per_claim`, `max_blocks_per_run`).
+- **pre_action:** models don't run before an action, so a coverage claim never holds one,
+  calibrated or not; only the stop gates on it.
 
 ## Phases
 
-**Phase 1 — parts + advisory coverage.** Decomposer returns `parts` and per-claim
-`covers`; the code coverage check runs; uncovered parts show as advice and never block.
-Eval: a set of multi-part requests with the expected parts per request (Tracy's
-`eval_needs.py` is the template — it scored 28/32 exact, all expected parts found).
-Done when parts are extracted accurately and the live run has no false blocks.
+**Phase 1 — parts, covers, and model-checked coverage.** Decomposer returns `parts` and
+per-claim `covers`; the coverage check turns an uncovered part into a required `coverage`
+claim with a `decide` check, model-only so it advises until calibrated and never
+hard-blocks. Eval: a set of multi-part requests with the expected parts per request
+(Tracy's `eval_needs.py` is the template — it scored 28/32 exact, all expected parts
+found). Done when parts are extracted accurately and the live run has no false blocks.
 
-**Phase 2 — gate + model tiebreak.** Uncovered parts gate at completion within the caps;
-a borderline part-coverage question may go to T2, advise until calibrated. Eval: paired
-outcomes with coverage on/off on harder tasks (SWE-bench Pro dev split, R5 in
-`docs/04-build-plan.md`) where a dropped part makes the hidden tests fail. Done when
-coverage catches real dropped-part failures with an acceptable false-flag rate.
+**Phase 2 — calibrate and gate.** Calibrate the coverage `decide` check on run outcomes
+(R5 in `docs/04-build-plan.md`); once calibrated it gates at completion within the caps.
+Eval: paired outcomes with coverage on/off on harder tasks (SWE-bench Pro dev split)
+where a dropped part makes the hidden tests fail. Done when coverage catches real
+dropped-part failures with an acceptable false-flag rate.
 
 **Phase 3 — learn.** Feed `uncovered_but_passed` (flagged a part the run passed anyway)
 and `covered_but_failed` (every part covered, hidden tests failed) into the M5 miner
@@ -145,8 +154,10 @@ coverage threshold through the policy, under the existing trial-and-keep cycle.
 ## Decisions
 
 - Parts live in the decomposer's existing output; no second model call.
-- Coverage is code-first; T2 only for borderline mapping, advisory until calibrated.
-- `uncovered` advises until its false-flag rate clears the bar, then gates.
+- Coverage mapping is code; T2 judges only the `uncovered` claim's own check and its
+  relevance.
+- `uncovered` advises until its check is calibrated on coverage claims, then gates at the
+  stop; it is required only when a decision model is configured.
 - Keep "claim" as ADR's unit; the new concept is "request part," not a renamed claim.
 
 ## Not checked
