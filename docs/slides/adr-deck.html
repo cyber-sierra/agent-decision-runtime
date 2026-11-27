@@ -4,7 +4,7 @@
   /* Layout: full-viewport slide stage, one slide shown at a time, brand chrome on every slide. */
   :root {
     --bg: #f6f8fb; --panel: #ffffff; --panel-2: #eef2f8;
-    --ink: #141b26; --ink-soft: #45526b; --ink-faint: #6b7890;
+    --ink: #141b26; --ink-soft: #45526b; --ink-faint: #626f86;
     --line: #dbe2ee; --accent: #1a4d8a; --accent-soft: #e4edf7;
     --good: #15803d; --good-bg: #e3f3e8;
     --bad: #c0362c; --bad-bg: #fae7e5;
@@ -56,6 +56,7 @@
   p { margin: 0; max-width: 68ch; text-wrap: pretty; }
   strong { color: var(--ink); font-weight: 650; }
 
+  .meta-line { font-family: var(--mono); font-size: 0.8rem; color: var(--ink-soft); margin: 0.2rem 0 0; max-width: none; }
   .chips { display: flex; flex-wrap: wrap; gap: 0.45rem; margin-top: 0.4rem; }
   .chip {
     font-family: var(--mono); font-size: 0.73rem; color: var(--ink-soft);
@@ -103,7 +104,7 @@
     flex: 1 1 150px; min-width: 0; background: var(--panel); border: 1px solid var(--line);
     border-radius: 6px; padding: 0.7rem 0.8rem;
   }
-  .flow .step .k { font-family: var(--mono); font-size: 0.68rem; letter-spacing: 0.07em;
+  .flow .step .k { font-family: var(--mono); font-size: 0.72rem; letter-spacing: 0.07em;
     text-transform: uppercase; color: var(--accent); font-weight: 650; }
   .flow .step .d { font-size: 0.86rem; color: var(--ink-soft); margin-top: 0.15rem; }
   .flow .arrow { align-self: center; color: var(--ink-faint); font-size: 1rem; }
@@ -111,7 +112,7 @@
 
   table { border-collapse: collapse; width: 100%; font-size: 0.88rem; }
   th, td { text-align: left; padding: 0.5rem 0.65rem; border-bottom: 1px solid var(--line); vertical-align: top; }
-  th { font-family: var(--mono); font-size: 0.68rem; text-transform: uppercase; letter-spacing: 0.07em;
+  th { font-family: var(--mono); font-size: 0.72rem; text-transform: uppercase; letter-spacing: 0.07em;
     color: var(--ink-faint); font-weight: 650; }
   td strong { color: var(--ink); }
   td.gap { color: var(--bad); }
@@ -136,7 +137,7 @@
   .dg-b { font-weight: 650; }
   .dg-s { fill: var(--ink-soft); font: 12px var(--sans); }
   .dg-h { fill: var(--accent); font: 650 11px var(--mono); letter-spacing: 0.08em; }
-  .dg-tag { font: 650 10.5px var(--mono); letter-spacing: 0.06em; }
+  .dg-tag { font: 650 11px var(--mono); letter-spacing: 0.06em; }
   .dg-tag.on { fill: var(--accent); }
   .dg-tag.off { fill: var(--ink-faint); }
   .dg-edge { stroke: var(--ink-faint); stroke-width: 1.3; fill: none; }
@@ -209,14 +210,9 @@
 
   <!-- 1 -->
   <section class="slide title-slide" data-name="s1">
-    <p class="eyebrow">Agent Decision Runtime</p>
     <h1>Who checks an agent&#8217;s decisions?</h1>
     <p class="lede">ADR is an independent layer that checks an agent&#8217;s decisions against evidence throughout a run, including before risky actions and before the agent stops.</p>
-    <div class="chips">
-      <span class="chip">Cyber Sierra &#183; Applied AI</span>
-      <span class="chip">Open-source runtime</span>
-      <span class="chip">November 2026</span>
-    </div>
+    <p class="meta-line">Agent Decision Runtime &#183; Cyber Sierra Applied AI &#183; Open source &#183; November 2026</p>
   </section>
 
   <!-- 2 -->
