@@ -37,3 +37,6 @@ class Verdict(BaseModel):
     # required claims supported". Set only when it changed, so it doesn't repeat on
     # every tool call.
     user_status: str | None = None
+    # Information for the agent that isn't an intervention, such as the parts of the
+    # request at task start. Delivered alongside an allow; no decision changes.
+    context: str | None = None

@@ -239,11 +239,22 @@ class ClaudeCodeAdapter:
 
     def _render(self, verdict: Verdict, event: DecisionEvent) -> dict[str, Any]:
         checkpoint = event.checkpoint
-        if verdict.decision == "allow" or not verdict.feedback:
-            return {}
         hook_event = event.native_event
         if hook_event not in _NATIVE_EVENTS.get(checkpoint, ()):
             hook_event = _HOOK_EVENT[checkpoint]
+        if verdict.decision == "allow":
+            # Context informs Claude without intervening. Not at Stop, where
+            # additionalContext would keep the turn going.
+            if verdict.context and checkpoint != "pre_completion":
+                return {
+                    "hookSpecificOutput": {
+                        "hookEventName": hook_event,
+                        "additionalContext": verdict.context,
+                    }
+                }
+            return {}
+        if not verdict.feedback:
+            return {}
         reason = verdict.feedback
         out: dict[str, Any]
         if verdict.decision == "advise" or hook_event == _FAILURE_EVENT:

@@ -35,7 +35,7 @@ from adr.claims.label import MAX_LABELLED_SENTENCES, DecisionLabeller, Labelled,
 from adr.claims.label import PROMPT_VERSION as LABEL_PROMPT_VERSION
 from adr.claims.reconcile import Reconciliation, reconcile, reconcile_labelled, split_sentences
 from adr.core.capability import downgrade, effective_level
-from adr.core.claims import Claim, VerifierInfo
+from adr.core.claims import Claim, RequestPart, VerifierInfo
 from adr.core.events import Capability, DecisionEvent, new_id
 from adr.core.session import RunState
 from adr.core.verdict import CheckSpec, Verdict
@@ -186,6 +186,11 @@ def _before_step(required: list[Claim], action: str) -> list[Claim]:
     ]
 
 
+def _parts_note(parts: list[RequestPart]) -> str:
+    listed = "\n".join(f"{n}. {p.text}" for n, p in enumerate(parts, 1))
+    return f"ADR: this request asks for {len(parts)} things. Cover each before you stop:\n{listed}"
+
+
 def _model_only(claim: Claim) -> bool:
     return model_only(s.kind for s in claim.check_plan)
 
@@ -323,6 +328,8 @@ class _RunContext:
     # _sync_applicability), and what has been seen so far.
     applies: dict[str, bool] = field(default_factory=dict)
     applicability: Applicability = field(default_factory=Applicability)
+    # The request's parts, to tell the agent once (see _parts_context).
+    parts_note: str | None = None
     # R8: how far the harness's transcript has been read, and turns recorded so far.
     transcript_offset: int = 0
     turns: int = 0
@@ -639,6 +646,8 @@ class Runtime:
             self._record_decomposition(run, ctx, prepared.decomposition)
         if prepared.review is not None:
             self._record_review(run, ctx, prepared.review)
+        if prepared.decomposition is not None and len(prepared.decomposition.parts) > 1:
+            ctx.parts_note = _parts_note(prepared.decomposition.parts)
         if prepared.decomposition is not None:
             # Before the relevance answers, which may demote a coverage claim.
             self._record_coverage(run, ctx, prepared.coverage, len(prepared.decomposition.parts))
@@ -1555,6 +1564,23 @@ class Runtime:
         ctx.last_user_status = line
         return line
 
+    def _parts_context(
+        self, event: DecisionEvent, ctx: _RunContext, level: Capability, verdict: Verdict
+    ) -> str | None:
+        """The request's parts, told to the agent once so it covers each the first time
+        (docs/09): at task start when the decomposer ran inline, else after the first
+        tool once its background result has landed. Only beside an allow, so it never
+        mixes with an intervention, and not in observe mode."""
+        if (
+            ctx.parts_note is None
+            or level == "observe"
+            or event.checkpoint not in ("task_start", "post_action")
+            or verdict.decision != "allow"
+        ):
+            return None
+        note, ctx.parts_note = ctx.parts_note, None
+        return note
+
     def _handle(self, event: DecisionEvent) -> Verdict:
         run = self._run_for(event)
         self._apply_pending(
@@ -1588,6 +1614,9 @@ class Runtime:
         status_line = self._user_status(event, self._contexts[run.run_id], run.capability)
         if status_line is not None:
             verdict = verdict.model_copy(update={"user_status": status_line})
+        parts = self._parts_context(event, self._contexts[run.run_id], level, verdict)
+        if parts is not None:
+            verdict = verdict.model_copy(update={"context": parts})
         self.store.record_verdict(event, verdict, hits)
         finished = event.checkpoint == "pre_completion" and verdict.decision != "block"
         if finished:
