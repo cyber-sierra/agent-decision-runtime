@@ -20,6 +20,8 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, Protocol
 
+from adr.core import tracing
+
 # $ per million tokens (input, output), first-party API rates. A model missing
 # here is recorded with an unknown cost rather than a guessed one.
 PRICES_PER_MTOK: dict[str, tuple[float, float]] = {
@@ -243,12 +245,19 @@ class OpenAICompatibleModel:
             },
         }
         start = time.monotonic()
-        response = post_json(f"{self.base_url}/chat/completions", body, key, timeout_s)
-        latency_ms = int((time.monotonic() - start) * 1000)
-        try:
-            return self._parse(response, latency_ms)
-        except SHAPE_ERRORS as exc:
-            raise ModelError(f"unexpected response shape: {exc!r}") from exc
+        # urllib is not instrumented, so this call writes its own generation span (no-op when off).
+        with tracing.llm_span(
+            "adr.openai_compatible", model=self.model, system="openai", prompt=prompt
+        ) as rec:
+            response = post_json(f"{self.base_url}/chat/completions", body, key, timeout_s)
+            latency_ms = int((time.monotonic() - start) * 1000)
+            try:
+                result = self._parse(response, latency_ms)
+            except SHAPE_ERRORS as exc:
+                raise ModelError(f"unexpected response shape: {exc!r}") from exc
+            rec.usage(result.input_tokens, result.output_tokens)
+            rec.output(result.data)
+        return result
 
     def _parse(self, response: dict[str, Any], latency_ms: int) -> ModelResult:
         choice = response["choices"][0]
