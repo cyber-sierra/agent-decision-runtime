@@ -82,3 +82,26 @@ def test_helpers_are_no_ops_while_off() -> None:
     with tracing.llm_span("x", model="m", system="s", prompt="p") as rec:
         rec.usage(1, 2)
         rec.output({"a": 1})
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        (None, False),
+        ("", False),
+        ("false", False),
+        ("0", False),
+        ("garbage", False),
+        ("true", True),
+        (" TRUE ", True),
+        ("1", True),
+    ],
+)
+def test_content_is_off_unless_explicitly_true(
+    monkeypatch: pytest.MonkeyPatch, value: str | None, expected: bool
+) -> None:
+    monkeypatch.delenv("NETRA_TRACE_CONTENT", raising=False)
+    if value is not None:
+        monkeypatch.setenv("NETRA_TRACE_CONTENT", value)
+    assert tracing._content_wanted() is expected
+    assert tracing._content is False  # the module default is off before init

@@ -6,9 +6,9 @@ instead. The SDK is the optional ``netra`` extra and is imported lazily: a missi
 failed init or a failed export never reaches a caller, and never delays a hook (the hook command
 does not load this module).
 
-NETRA_TRACE_CONTENT (default on) controls prompt and completion text. A span processor in front of
-the exporters drops content attributes while the flag is off, because an instrumentor can write
-them whatever the flag says.
+NETRA_TRACE_CONTENT (default off) controls prompt and completion text: only an explicit true lets
+it into a span. A span processor in front of the exporters drops content attributes while the flag
+is off, because an instrumentor can write them whatever the flag says.
 
 Spans: one HTTP root span per daemon request (``POST /event``), one generation span per model
 call. The Anthropic SDK is instrumented by the SDK; the OpenAI-compatible gateway uses plain
@@ -27,10 +27,9 @@ from typing import Any
 log = logging.getLogger(__name__)
 
 _TRUTHY = {"1", "true", "yes", "y", "on"}
-_FALSY = {"0", "false", "no", "n", "off"}
 
 _on = False
-_content = True
+_content = False
 
 # Attributes that carry prompt, completion or argument text. The three gen_ai names are the
 # OpenTelemetry GenAI ones the Anthropic instrumentor writes while content is on.
@@ -67,8 +66,8 @@ def _env_on(name: str) -> bool:
 
 
 def _content_wanted() -> bool:
-    """On unless switched off, like Langfuse."""
-    return os.environ.get("NETRA_TRACE_CONTENT", "").strip().lower() not in _FALSY
+    """Off unless NETRA_TRACE_CONTENT is explicitly true."""
+    return _env_on("NETRA_TRACE_CONTENT")
 
 
 def _service_version() -> str | None:
