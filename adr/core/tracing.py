@@ -32,11 +32,14 @@ _on = False
 _content = False
 
 # Attributes that carry prompt, completion or argument text. The three gen_ai names are the
-# OpenTelemetry GenAI ones the Anthropic instrumentor writes while content is on.
+# OpenTelemetry GenAI ones the Anthropic instrumentor writes while content is on. `conversation`
+# holds the chat-preview entries written by Netra.add_conversation, which has no content flag of
+# its own.
 _CONTENT_ATTRIBUTES = frozenset(
     {
         "input",
         "output",
+        "conversation",
         "gen_ai.input.messages",
         "gen_ai.output.messages",
         "gen_ai.system_instructions",
@@ -240,6 +243,30 @@ def stamp_request(
         log.debug("netra request stamp failed", exc_info=True)
 
 
+def _chat_content(value: Any) -> Any:
+    """What Netra.add_conversation takes: a string or a dict. Other values go as JSON text."""
+    return value if isinstance(value, (str, dict)) else json.dumps(value, default=str)
+
+
+def _add_conversation(kind: str, value: Any) -> None:
+    """Record `value` as a chat-preview entry on the current span, only while content is on.
+
+    The trace view draws its User and Assistant boxes from `conversation` entries; the prompt and
+    completion attributes only fill the Metadata list. The trace's root span shows the entries of
+    all its spans, so the generation span writes them and the root writes none. Never raises.
+    """
+    if not (_on and _content) or not value:
+        return
+    try:
+        from netra import Netra
+        from netra.session_manager import ConversationType
+
+        role = "user" if kind == "input" else "assistant"
+        Netra.add_conversation(ConversationType(kind), role, _chat_content(value))
+    except Exception:  # noqa: BLE001
+        log.debug("netra conversation entry not set", exc_info=True)
+
+
 class LlmRecorder:
     """Writes usage and the answer onto one generation span; does nothing when there is none."""
 
@@ -265,6 +292,7 @@ class LlmRecorder:
             self._span.set_attribute("gen_ai.completion.0.content", json.dumps(data, default=str))
         except Exception:  # noqa: BLE001
             log.debug("netra output not set", exc_info=True)
+        _add_conversation("output", data)
 
 
 @contextlib.contextmanager
@@ -296,6 +324,8 @@ def llm_span(
             span.set_prompt(prompt)
     except Exception:  # noqa: BLE001
         log.debug("netra generation attributes not set", exc_info=True)
+    if prompt is not None:
+        _add_conversation("input", prompt)
     try:
         yield LlmRecorder(span)
     except BaseException as exc:
