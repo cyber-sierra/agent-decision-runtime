@@ -8,7 +8,10 @@ does not load this module).
 
 NETRA_TRACE_CONTENT (default off) controls prompt and completion text: only an explicit true lets
 it into a span. A span processor in front of the exporters drops content attributes while the flag
-is off, because an instrumentor can write them whatever the flag says.
+is off, because an instrumentor can write them whatever the flag says. While it is on, every
+exported span string is scrubbed of secrets and contact data first (adr.core.trace_scrub): the
+patterns remove tokens, keys, URL credentials, emails and phone numbers, not business text. If the
+scrubber cannot be installed, content stays off.
 
 Spans: one HTTP root span per daemon request (``POST /event``), one generation span per model
 call. The Anthropic SDK is instrumented by the SDK; the OpenAI-compatible gateway uses plain
@@ -23,6 +26,8 @@ import logging
 import os
 from collections.abc import Iterator
 from typing import Any
+
+from adr.core.trace_scrub import install_scrubber
 
 log = logging.getLogger(__name__)
 
@@ -121,6 +126,11 @@ def init(app_name: str = "agent-decision-runtime") -> bool:
             # children, so a Starlette server span needs to be listed (FastAPI is in the default).
             root_instruments={*DEFAULT_INSTRUMENTS_FOR_ROOT, InstrumentSet.STARLETTE},
         )
+        if content and not install_scrubber():
+            # Fail closed: without the scrubber the opt-in cannot be honoured, so the guard strips
+            # content as it does by default.
+            log.error("netra trace content stays off: the span scrubber could not be installed")
+            content = False
         _install_export_guard(strip_content=not content)
         _content, _on = content, True
         log.info("netra tracing on (content=%s)", content)
