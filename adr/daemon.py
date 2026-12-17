@@ -23,7 +23,7 @@ from starlette.routing import Route
 from adr import __version__
 from adr.config import Config, ConfigWatcher
 from adr.config import load as load_config
-from adr.core import client, paths
+from adr.core import client, paths, tracing
 from adr.core.events import DecisionEvent
 from adr.record.artifacts import ArtifactStore
 from adr.record.store import RecordStore
@@ -113,29 +113,45 @@ def build_app(runtime: Runtime, project: Path, watcher: ConfigWatcher | None = N
         return JSONResponse(body)
 
     async def event(request: Request) -> JSONResponse:
+        # Session and task before validation, so a rejected event is still found by its request id.
+        tracing.stamp_request("event", request_id=request.headers.get("x-request-id"))
         try:
             ev = DecisionEvent.model_validate(await request.json())
         except (ValidationError, ValueError) as exc:
             return JSONResponse({"error": str(exc)}, status_code=422)
+        tracing.stamp_request(
+            "event",
+            request_id=request.headers.get("x-request-id"),
+            run_id=ev.run_id,
+            **{"adr.run_id": ev.run_id, "adr.checkpoint": ev.checkpoint, "adr.harness": ev.harness},
+        )
         reload_config()
         # Pick up anything hooks spooled while the daemon was busy or down.
         await run_in_threadpool(runtime.ingest_spool, paths.spool_path(project))
         verdict = await run_in_threadpool(runtime.handle, ev)
+        tracing.stamp_request("event", request_id=None, **{"adr.decision": verdict.decision})
         return JSONResponse(verdict.model_dump(mode="json"))
 
     async def status(request: Request) -> JSONResponse:
+        tracing.stamp_request(
+            "status",
+            request_id=request.headers.get("x-request-id"),
+            run_id=request.path_params["run_id"],
+        )
         result = await run_in_threadpool(runtime.status, request.path_params["run_id"])
         if result is None:
             return JSONResponse({"error": "unknown run"}, status_code=404)
         return JSONResponse(result)
 
-    return Starlette(
+    app = Starlette(
         routes=[
             Route("/health", health),
             Route("/event", event, methods=["POST"]),
             Route("/status/{run_id}", status),
         ]
     )
+    tracing.instrument_app(app)  # no-op unless Netra is on
+    return app
 
 
 def is_running(project: Path) -> bool:
@@ -169,6 +185,7 @@ def serve(project: Path) -> None:
         sock.parent.chmod(0o700)  # shared /tmp fallback: keep other users out
     sock.unlink(missing_ok=True)  # stale socket from a crashed daemon
 
+    tracing.init()  # no-op unless NETRA_TRACING, NETRA_API_KEY and NETRA_OTLP_ENDPOINT are all set
     watcher = ConfigWatcher(project)
     runtime = open_runtime(project, watcher.config)
     runtime.ingest_spool(paths.spool_path(project))

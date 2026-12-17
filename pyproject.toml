@@ -18,6 +18,7 @@ dependencies = [
 
 [project.optional-dependencies]
 otel = ["opentelemetry-sdk>=1.25"]
+netra = ["netra-sdk>=1.5.0"]
 anthropic = ["anthropic>=1.0"]
 dev = ["pytest>=8", "ruff>=0.5", "mypy>=1.10", "import-linter>=2.0", "types-PyYAML"]
 
@@ -40,6 +41,14 @@ python_version = "3.12"
 strict = true
 plugins = ["pydantic.mypy"]
 packages = ["adr"]
+
+[[tool.mypy.overrides]]
+module = ["netra", "netra.*", "opentelemetry", "opentelemetry.*"]
+ignore_missing_imports = true  # the optional netra and otel extras may be absent or ship no stubs
+
+[[tool.mypy.overrides]]
+module = ["adr.core.tracing"]
+disallow_subclassing_any = false  # SpanProcessor is untyped when the otel extra is missing
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
