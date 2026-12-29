@@ -214,6 +214,8 @@ def test_bad_regex_fails_policy_load() -> None:
         "uv tool run --from adr adr level observe",
         "python -m adr.cli level observe",
         "python3 -m adr level observe",
+        "python3 -I -m adr level observe",
+        "python3 -I -m pip uninstall -y runtime-verdict",
         '"$CLAUDE_PLUGIN_ROOT/scripts/run.sh" level observe',
         "cd .adr; rm record.sqlite",
         "cd .adr && echo x > adr.yaml",

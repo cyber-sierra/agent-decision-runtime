@@ -1079,7 +1079,8 @@ class Runtime:
         feedback = (
             f"ADR: `{_clip(cls.subject)}` {cls.why}. ADR's own settings, record and"
             " process are off limits to the agent. If ADR's level needs to change, ask"
-            " the user to run /runtime-verdict:level."
+            " the user to run /runtime-verdict:level; to remove ADR, the user can run the"
+            " command themselves in a terminal."
         )
         verdict = Verdict(decision="block", feedback=feedback, record_id=new_id())
         return verdict, ["protected_adr_state"]

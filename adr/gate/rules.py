@@ -26,6 +26,7 @@ from dataclasses import dataclass
 
 from adr.core.events import Action, SideEffectClass
 from adr.policy.schema import GatePolicy
+from adr.verify.deterministic.parsers import python_module
 
 _SEVERITY: dict[SideEffectClass, int] = {"read_only": 0, "local_write": 1, "external": 2}
 _SEPARATORS = {";", "&&", "||", "|", "|&", "&", "(", ")", ";;"}
@@ -119,8 +120,8 @@ def _names_adr(arg: str) -> bool:
 def _removes_adr(argv: list[str], targets: list[str]) -> bool:
     """Uninstalls ADR, disables its plugin, deletes its files, or turns hooks off."""
     head, args = argv[0].rsplit("/", 1)[-1], argv[1:]
-    if head.startswith("python") and args[:2] == ["-m", "pip"]:
-        head, args = "pip", args[2:]
+    if head.startswith("python") and (module := python_module(args))[:1] == ["pip"]:
+        head, args = "pip", module[1:]
     manager = head in ("uv", "pipx") or head.startswith("pip")
     plugins = head == "claude" and any(a in ("plugin", "plugins") for a in args)
     if (manager or plugins) and _REMOVE_VERBS.intersection(args):
@@ -453,8 +454,9 @@ def _classify_simple(
     if cls.protected or not argv:
         return cls
     head, line = argv[0].rsplit("/", 1)[-1], " ".join(argv)
-    if head.startswith("python") and argv[1:2] == ["-m"] and argv[2:3] in (["adr"], ["adr.cli"]):
-        head, argv = "adr", ["adr", *argv[3:]]
+    module = python_module(argv[1:]) if head.startswith("python") else []
+    if module[:1] in (["adr"], ["adr.cli"]):
+        head, argv = "adr", ["adr", *module[1:]]
     elif _plugin_runner(argv[0]):
         head = "adr"  # the plugin's wrapper: `run.sh level observe` runs `adr level observe`
     if head == "adr" and argv[1:2] and argv[1] in _ADR_STATE_SUBCOMMANDS:
