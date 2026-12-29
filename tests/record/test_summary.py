@@ -151,3 +151,37 @@ def test_ask_the_user_gives_one_question_with_fixed_options() -> None:
     assert [ln[:2] for ln in options] == ["1.", "2.", "3."]
     assert options[0].startswith("1. Proceed") and "/adr:accept 2" in options[0]
     assert "<n>" in ask_the_user("f", _claim("c", "uncertain"), None)
+
+
+def _graph(store: RecordStore) -> str:
+    return render_report(store, "r").split("## Audit graph")[1].split("## Run")[0]
+
+
+def test_graph_links_claims_to_verdicts_and_marks_what_was_accepted(store: RecordStore) -> None:
+    _fixture_run(store)
+    store.record_acceptance("r", "capped")
+    graph = _graph(store)
+    assert 'c1["claim ok<br/>supported"]:::supported' in graph
+    assert 'c3["claim capped<br/>uncertain, accepted by you"]:::unsettled' in graph
+    assert 'c4["claim refuted<br/>refuted"]:::refuted' in graph
+    assert "Verdict 1: advise (would have been block)" in graph and "c3 -.-> v1" in graph
+
+
+def test_graph_text_cannot_break_out_of_its_label(store: RecordStore) -> None:
+    hostile = 'x"] --> evil["<img src=x onerror=alert(1)>\n```\n# Heading'
+    store.record_claim(_claim("c", "open").model_copy(update={"text": hostile}))
+    graph = _graph(store)
+    [line] = [ln for ln in graph.splitlines() if ln.startswith("  c1[")]
+    assert line.count('"') == 2 and "<img" not in line and "`" not in line
+    assert graph.count("```") == 2 and "\n# Heading" not in graph
+
+
+def test_a_large_graph_is_cut_and_says_so(store: RecordStore) -> None:
+    store.record_claim(_claim("optional", "open").model_copy(update={"required": False}))
+    for i in range(45):
+        store.record_claim(_claim(f"q{i}", "uncertain"))
+    for i in range(20):
+        _cap(store, f"q{i}", "max_blocks_per_run")
+    graph = _graph(store)
+    assert graph.count(":::") == 40 and "claim optional" not in graph
+    assert "Not drawn: 6 more claims and 5 earlier verdicts." in graph

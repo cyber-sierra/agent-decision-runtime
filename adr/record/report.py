@@ -192,6 +192,116 @@ def _matching(sentences: list[dict[str, Any]]) -> str:
     return "; ".join(parts) or "–"
 
 
+# Mermaid refuses very large diagrams, so the graph is cut and says so.
+_GRAPH_CLAIMS = 40
+_GRAPH_VERDICTS = 15
+_GRAPH_STYLE = {"supported": "supported", "waived": "supported", "refuted": "refuted"}
+_GRAPH_CLASSES = (
+    "classDef supported fill:#d3f2dc,stroke:#15803d,color:#111",
+    "classDef refuted fill:#fbdcd9,stroke:#c0362c,color:#111",
+    "classDef unsettled fill:#fdebc8,stroke:#b45309,color:#111",
+)
+
+
+def _label(*lines: str) -> str:
+    """A quoted Mermaid label. The text comes from prompts and agents, so anything
+    Mermaid, HTML or the Markdown fence would read is escaped."""
+    out = []
+    for line in lines:
+        text = " ".join(line.split())
+        text = text if len(text) <= 90 else text[:89] + "…"
+        out.append(
+            text.replace("#", "#35;")
+            .replace("&", "#38;")
+            .replace('"', "#34;")
+            .replace("<", "#60;")
+            .replace(">", "#62;")
+            .replace("`", "#96;")
+        )
+    return '"' + "<br/>".join(out) + '"'
+
+
+def _graph(store: RecordStore, run_id: str) -> list[str]:
+    """The run's audit trail as a Mermaid flowchart: the request, its claims, what
+    settled each, the evidence that was read, and the verdicts that named a claim."""
+    events = {e["event_id"]: e for e in store.events_for_run(run_id)}
+    claims = []
+    for row in store.latest_claims(run_id):
+        claim = json.loads(row["claim_json"]) | {"status": row["status"]}
+        if claim.get("source") != "agent":  # listed under "Agent claims"; they settle nothing
+            claims.append(claim)
+    if not claims:
+        return ["## Audit graph", "", "No claims to draw.", ""]
+    claims.sort(key=lambda c: not c.get("required"))  # stable: required ones survive the cut
+    # Plain allows are most of a run and name no claim, so only the last stop's is
+    # drawn, from the required claims it was judged on; the tables list the others.
+    numbered = list(enumerate(store.verdicts_for_run(run_id), start=1))
+    stops = [
+        n
+        for n, v in numbered
+        if v["event_id"] in events and events[v["event_id"]]["checkpoint"] == "pre_completion"
+    ]
+    required = [c["id"] for c in claims if c.get("required")]
+    verdicts = []
+    for n, v in numbered:
+        ids = json.loads(v["verdict_json"]).get("claim_ids") or []
+        if n in stops[-1:]:
+            verdicts.append((n, v, ids or required))
+        elif ids and (v["decision"] != "allow" or v["downgraded_from"]):
+            verdicts.append((n, v, ids))
+    cut = []
+    if len(claims) > _GRAPH_CLAIMS:
+        cut.append(f"{len(claims) - _GRAPH_CLAIMS} more claims")
+    if len(verdicts) > _GRAPH_VERDICTS:
+        cut.append(f"{len(verdicts) - _GRAPH_VERDICTS} earlier verdicts")
+    claims, verdicts = claims[:_GRAPH_CLAIMS], verdicts[-_GRAPH_VERDICTS:]
+
+    requests = [
+        task["request"]
+        for e in events.values()
+        if (task := json.loads(e["payload_json"]).get("task")) and task.get("request")
+    ]
+    more = f"(+{len(requests) - 1} follow-ups)" if len(requests) > 1 else ""
+    node = {c["id"]: f"c{i}" for i, c in enumerate(claims, start=1)}
+    accepted = store.acceptances_for_run(run_id)
+    source = {e["artifact_hash"]: e["source_event_id"] for e in store.evidence_for_run(run_id)}
+    artifacts: dict[str, str] = {}
+    lines = [f"  request([{_label(f'Request {more}', requests[0] if requests else 'not seen')}])"]
+    for claim in claims:
+        c = node[claim["id"]]
+        status = claim["status"] + (", accepted by you" if claim["id"] in accepted else "")
+        status += "" if claim.get("required") else ", optional"
+        style = _GRAPH_STYLE.get(claim["status"], "unsettled")
+        lines.append(f"  {c}[{_label(claim['text'], status)}]:::{style}")
+        parents = [node[p] for p in claim.get("parents", []) if p in node]
+        lines += [f"  {p} --> {c}" for p in parents or ["request"]]
+        by = claim.get("resolved_by")
+        if by:
+            what = " ".join(str(by[k]) for k in ("model", "version") if by.get(k))
+            lines.append(f"  {c} --> k{c}{{{{{_label('checked by ' + str(by['method']), what)}}}}}")
+        for ref in claim.get("evidence") or []:
+            digest = ref["artifact_hash"]
+            if digest not in artifacts:
+                artifacts[digest] = f"e{len(artifacts) + 1}"
+                event = events.get(source.get(digest) or "")
+                seen = _event_label(event) if event else ref["kind"]
+                lines.append(f"  {artifacts[digest]}[({_label(seen, digest[:12])})]")
+            lines.append(f"  {'k' + c if by else c} -->|{ref['stance']}| {artifacts[digest]}")
+    for n, v, ids in verdicts:
+        event = events.get(v["event_id"])
+        decision = v["decision"]
+        if v["downgraded_from"]:
+            decision += f" (would have been {v['downgraded_from']})"
+        at = _event_label(event) if event else "?"
+        lines.append(f"  v{n}[/{_label(f'Verdict {n}: {decision}', at)}/]")
+        lines += [f"  {node[i]} -.-> v{n}" for i in dict.fromkeys(ids) if i in node]
+    out = ["## Audit graph", "", "```mermaid", "flowchart LR", *lines]
+    out += [f"  {style}" for style in _GRAPH_CLASSES] + ["```", ""]
+    if cut:
+        out += [f"Not drawn: {' and '.join(cut)}. The tables below list everything.", ""]
+    return out
+
+
 def render_report(store: RecordStore, run_id: str) -> str:
     run = store.get_run(run_id)
     if run is None:
@@ -218,6 +328,7 @@ def render_report(store: RecordStore, run_id: str) -> str:
 
     out = [f"# ADR run `{run_id}`", ""]
     out += _summary(store, run_id)
+    out += _graph(store, run_id)
     out += ["## Run", ""]
     out += _table(
         ["Run", ""],

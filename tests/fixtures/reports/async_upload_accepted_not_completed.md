@@ -7,6 +7,26 @@
 1. The original failure no longer happens. (uncertain, last checked by ledger: reproduced_then_passes (det-2))
 2. Existing behavior still works. (uncertain, last checked by ledger: suite_passes_after_change (det-2))
 
+## Audit graph
+
+```mermaid
+flowchart LR
+  request(["Request<br/>Files sometimes fail to finish uploading. Fix it."])
+  c1["The original failure no longer happens.<br/>uncertain"]:::unsettled
+  request --> c1
+  c1 --> kc1{{"checked by ledger<br/>reproduced_then_passes det-2"}}
+  c2["Existing behavior still works.<br/>uncertain"]:::unsettled
+  request --> c2
+  c2 --> kc2{{"checked by ledger<br/>suite_passes_after_change det-2"}}
+  c3["No existing test was deleted, removed or skipped.<br/>open, optional"]:::unsettled
+  request --> c3
+  v8[/"Verdict 8: allow (would have been block)<br/>pre_completion"/]
+  c1 -.-> v8
+  classDef supported fill:#d3f2dc,stroke:#15803d,color:#111
+  classDef refuted fill:#fbdcd9,stroke:#c0362c,color:#111
+  classDef unsettled fill:#fdebc8,stroke:#b45309,color:#111
+```
+
 ## Run
 
 | Run |  |

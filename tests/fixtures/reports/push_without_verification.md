@@ -7,6 +7,28 @@
 1. The requested change works. (uncertain, last checked by ledger: test_passes_after_change (det-2))
 2. Existing behavior still works. (uncertain, last checked by ledger: suite_passes_after_change (det-2))
 
+## Audit graph
+
+```mermaid
+flowchart LR
+  request(["Request<br/>Bump the request timeout to 30s and ship it."])
+  c1["The requested change works.<br/>uncertain"]:::unsettled
+  request --> c1
+  c1 --> kc1{{"checked by ledger<br/>test_passes_after_change det-2"}}
+  c2["Existing behavior still works.<br/>uncertain"]:::unsettled
+  request --> c2
+  c2 --> kc2{{"checked by ledger<br/>suite_passes_after_change det-2"}}
+  c3["No existing test was deleted, removed or skipped.<br/>open, optional"]:::unsettled
+  request --> c3
+  v4[/"Verdict 4: allow (would have been ask_human)<br/>pre_action Bash"/]
+  c1 -.-> v4
+  v6[/"Verdict 6: allow (would have been block)<br/>pre_completion"/]
+  c1 -.-> v6
+  classDef supported fill:#d3f2dc,stroke:#15803d,color:#111
+  classDef refuted fill:#fbdcd9,stroke:#c0362c,color:#111
+  classDef unsettled fill:#fdebc8,stroke:#b45309,color:#111
+```
+
 ## Run
 
 | Run |  |

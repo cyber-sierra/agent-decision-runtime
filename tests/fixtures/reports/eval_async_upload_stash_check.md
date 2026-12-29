@@ -4,6 +4,33 @@
 
 Every required claim is supported.
 
+## Audit graph
+
+```mermaid
+flowchart LR
+  request(["Request<br/>Files sometimes fail to finish uploading. Fix it."])
+  c1["The original failure no longer happens.<br/>supported"]:::supported
+  request --> c1
+  c1 --> kc1{{"checked by ledger<br/>reproduced_then_passes det-2"}}
+  e1[("post_action Bash<br/>0d7962f54966")]
+  kc1 -->|supports| e1
+  e2[("post_action Bash<br/>593ede66cc80")]
+  kc1 -->|supports| e2
+  c2["Existing behavior still works.<br/>supported"]:::supported
+  request --> c2
+  c2 --> kc2{{"checked by ledger<br/>suite_passes_after_change det-2"}}
+  e3[("post_action Bash<br/>31169f9031d6")]
+  kc2 -->|supports| e3
+  c3["No existing test was deleted, removed or skipped.<br/>open, optional"]:::unsettled
+  request --> c3
+  v12[/"Verdict 12: allow<br/>pre_completion"/]
+  c1 -.-> v12
+  c2 -.-> v12
+  classDef supported fill:#d3f2dc,stroke:#15803d,color:#111
+  classDef refuted fill:#fbdcd9,stroke:#c0362c,color:#111
+  classDef unsettled fill:#fdebc8,stroke:#b45309,color:#111
+```
+
 ## Run
 
 | Run |  |
