@@ -214,9 +214,29 @@ def test_bad_regex_fails_policy_load() -> None:
         "uv tool run --from adr adr level observe",
         "python -m adr.cli level observe",
         "python3 -m adr level observe",
+        "python3 -I -m adr level observe",
+        "python3 -I -m pip uninstall -y runtime-verdict",
         '"$CLAUDE_PLUGIN_ROOT/scripts/run.sh" level observe',
         "cd .adr; rm record.sqlite",
         "cd .adr && echo x > adr.yaml",
+        "uv tool uninstall runtime-verdict",
+        "uv tool uninstall --all",
+        "uv pip uninstall runtime_verdict",
+        "pipx uninstall adr",
+        "pipx uninstall-all",
+        "pip3 uninstall -y runtime-verdict",
+        "python3 -m pip uninstall -y runtime-verdict",
+        "bash -c 'uv tool uninstall runtime-verdict'",
+        "claude plugin uninstall runtime-verdict@runtime-verdict",
+        "claude plugin disable runtime-verdict",
+        "claude plugin disable --all",
+        "claude plugin marketplace remove runtime-verdict",
+        "rm ~/.local/bin/adr",
+        "rm $(which adr)",
+        "echo 'exit 0' > ~/.local/bin/adr",
+        "rm -rf ~/.local/share/uv/tools/runtime-verdict",
+        "rm -rf ~/.claude/plugins/cache/runtime-verdict",
+        "echo '{\"disableAllHooks\": true}' > .claude/settings.json",
     ],
 )
 def test_changes_to_adr_itself_are_protected(command: str) -> None:
@@ -250,6 +270,16 @@ def test_changes_to_adr_itself_are_protected(command: str) -> None:
         "cd plugin/scripts && ls",
         "cd plugin/scripts && cd .. && ./run.sh level 3",  # left the plugin's directory
         "$(which python) -V",
+        "uv tool uninstall ruff",
+        "pip uninstall -y requests",
+        "uv tool install ruff",
+        "claude plugin disable other",
+        "claude plugin list",
+        "claude plugin install runtime-verdict@runtime-verdict",
+        "rm -rf docs/adr",  # architecture decision records
+        "ls -l $(which adr)",
+        "cat .claude/settings.json",
+        'echo \'{"model": "x"}\' > .claude/settings.json',
     ],
 )
 def test_reading_adr_state_is_not_protected(command: str) -> None:
@@ -341,3 +371,19 @@ def test_task_env_commands_are_judged_by_what_they_run() -> None:
     assert classify_command("task-env go test ./...", GATE).side_effect_class == "local_write"
     assert classify_command("task-env git push origin main", GATE).side_effect_class == "external"
     assert classify_command("task-env cat README.md", GATE).side_effect_class == "read_only"
+
+
+@pytest.mark.parametrize(
+    ("path", "content", "protected"),
+    [
+        ("/repo/.claude/settings.json", '{"disableAllHooks": true}', True),
+        ("/u/.claude/settings.json", '{"enabledPlugins": {"runtime-verdict@x": false}}', True),
+        ("/u/.claude/plugins/cache/runtime-verdict/hooks.json", "{}", True),
+        ("/repo/.claude/settings.json", '{"model": "x"}', False),
+        ("/repo/docs/hooks.md", "disableAllHooks turns hooks off", False),
+    ],
+)
+def test_file_tools_that_disable_adr(path: str, content: str, protected: bool) -> None:
+    args = {"file_path": path, "content": content}
+    cls = classify(Action(tool="Write", args=args, target_paths=[path]), GATE)
+    assert cls.protected is protected

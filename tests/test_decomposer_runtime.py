@@ -69,9 +69,9 @@ class Session:
             )
         )
 
-    def start(self) -> None:
+    def start(self, request: str = REQUEST) -> None:
         self.send(
-            {"checkpoint": "task_start", "task": {"request": REQUEST, "workdir": str(self.workdir)}}
+            {"checkpoint": "task_start", "task": {"request": request, "workdir": str(self.workdir)}}
         )
 
     def bash(self, command: str, output: str, code: int) -> None:

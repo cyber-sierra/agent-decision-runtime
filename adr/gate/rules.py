@@ -11,7 +11,7 @@ parsed counts as external, so the gate errs towards checking.
 
 ADR's own state is protected, in code rather than policy so no policy version can
 drop it: changing ADR's settings (``adr level``, ``adr setup``), accepting its gaps
-(``adr accept``), stopping it, or
+(``adr accept``), stopping, uninstalling or disabling it, or
 writing anything under ``.adr/`` is marked ``protected``. Reading that state is
 not. An agent that could lower its own level could stop unchecked.
 """
@@ -26,6 +26,7 @@ from dataclasses import dataclass
 
 from adr.core.events import Action, SideEffectClass
 from adr.policy.schema import GatePolicy
+from adr.verify.deterministic.parsers import python_module
 
 _SEVERITY: dict[SideEffectClass, int] = {"read_only": 0, "local_write": 1, "external": 2}
 _SEPARATORS = {";", "&&", "||", "|", "|&", "&", "(", ")", ";;"}
@@ -66,6 +67,16 @@ _PROCESS_KILLERS = {"pkill", "killall"}
 _RUNNERS = {"uv", "poetry", "pipx", "hatch", "pdm"}  # `uv run adr ...`
 _ADR_STATE_TOKEN = "__adr_state__"  # stands in for a $(...) that reads .adr
 _FILE_ARGS = ("file_path", "path", "notebook_path")
+# Removing ADR: with it gone every hook fails open. "adr" was the package's old name.
+_ADR_PACKAGES = {"runtime-verdict", "adr"}
+_REMOVE_VERBS = {"uninstall", "uninstall-all", "remove", "rm", "disable"}
+_FILE_CHANGERS = {"rm", "unlink", "mv", "cp", "ln", "chmod", "truncate", "tee"}
+# The installed command, and where uv, pipx and Claude Code keep the installed files.
+_ADR_INSTALL = re.compile(
+    r"(?:^|/)bin/adr$|(?:uv/tools|pipx/venvs|\.claude/plugins)/(?:.*/)?runtime-verdict(?:/|$)"
+)
+_CLAUDE_SETTINGS = re.compile(r"\.claude/settings(?:\.local)?\.json$")
+_HOOKS_OFF = re.compile(r"disableAllHooks|runtime-verdict")
 
 
 @dataclass(frozen=True)
@@ -99,6 +110,31 @@ def touches_adr_state(text: str) -> bool:
     return bool(_ADR_PATH.search(text))
 
 
+def _names_adr(arg: str) -> bool:
+    """ADR's package or plugin, however it is written: runtime_verdict,
+    runtime-verdict[anthropic], runtime-verdict@runtime-verdict."""
+    name = re.split(r"[\[@=<>~! ]", arg, maxsplit=1)[0]
+    return re.sub(r"[-_.]+", "-", name).lower() in _ADR_PACKAGES
+
+
+def _removes_adr(argv: list[str], targets: list[str]) -> bool:
+    """Uninstalls ADR, disables its plugin, deletes its files, or turns hooks off."""
+    head, args = argv[0].rsplit("/", 1)[-1], argv[1:]
+    if head.startswith("python") and (module := python_module(args))[:1] == ["pip"]:
+        head, args = "pip", module[1:]
+    manager = head in ("uv", "pipx") or head.startswith("pip")
+    plugins = head == "claude" and any(a in ("plugin", "plugins") for a in args)
+    if (manager or plugins) and _REMOVE_VERBS.intersection(args):
+        everything = {"uninstall-all", "--all", "-a"}.intersection(args)
+        if everything or any(_names_adr(a) for a in args):
+            return True
+    changed = [*args, *targets] if head in _FILE_CHANGERS else targets
+    if any(_ADR_INSTALL.search(a) for a in changed):
+        return True
+    settings = any(_CLAUDE_SETTINGS.search(a) for a in [*args, *targets])
+    return settings and any(_HOOKS_OFF.search(a) for a in args)
+
+
 def _worst(items: list[Classification], default: Classification) -> Classification:
     return max(items, key=lambda c: c.severity, default=default)
 
@@ -116,6 +152,11 @@ def classify(action: Action, gate: GatePolicy) -> Classification:
     paths = [*action.target_paths, *(str(action.args[k]) for k in _FILE_ARGS if k in action.args)]
     if cls.side_effect_class != "read_only" and any(touches_adr_state(p) for p in paths):
         return _protected("changes ADR's own config or record", tool)
+    if cls.side_effect_class != "read_only" and (
+        any(_ADR_INSTALL.search(p) for p in paths)
+        or (any(_CLAUDE_SETTINGS.search(p) for p in paths) and _HOOKS_OFF.search(str(action.args)))
+    ):
+        return _protected("uninstalls or disables ADR", tool)
     return cls
 
 
@@ -154,7 +195,7 @@ def classify_command(command: str, gate: GatePolicy, _depth: int = 0) -> Classif
         found.append(classify_command(inner, gate, _depth + 1))
         words = inner.split()
         if words[:1] and words[0] in _RESOLVERS and re.search(r"(?:^|[\s/])adr$", inner.strip()):
-            return "adr"  # the substitution is the adr binary: `$(command -v adr) level ...`
+            return "bin/adr"  # the substitution is the adr binary: `$(command -v adr) level ...`
         # Keep whether the substitution reads ADR's state, as in `kill $(cat .adr/daemon.pid)`.
         return f" {_ADR_STATE_TOKEN} " if touches_adr_state(inner) else " __subst__ "
 
@@ -413,14 +454,17 @@ def _classify_simple(
     if cls.protected or not argv:
         return cls
     head, line = argv[0].rsplit("/", 1)[-1], " ".join(argv)
-    if head.startswith("python") and argv[1:2] == ["-m"] and argv[2:3] in (["adr"], ["adr.cli"]):
-        head, argv = "adr", ["adr", *argv[3:]]
+    module = python_module(argv[1:]) if head.startswith("python") else []
+    if module[:1] in (["adr"], ["adr.cli"]):
+        head, argv = "adr", ["adr", *module[1:]]
     elif _plugin_runner(argv[0]):
         head = "adr"  # the plugin's wrapper: `run.sh level observe` runs `adr level observe`
     if head == "adr" and argv[1:2] and argv[1] in _ADR_STATE_SUBCOMMANDS:
         return _protected("changes ADR's own settings or stops it", line)
     if head in _PROCESS_KILLERS and any(re.search(r"\badr\b", a) for a in argv[1:]):
         return _protected("stops ADR", line)
+    if cls.side_effect_class != "read_only" and _removes_adr(argv, targets):
+        return _protected("uninstalls or disables ADR", line)
     touched = any(a == _ADR_STATE_TOKEN or touches_adr_state(a) for a in [*argv[1:], *targets])
     if touched and cls.side_effect_class != "read_only":
         return _protected("changes ADR's own config or record", line)

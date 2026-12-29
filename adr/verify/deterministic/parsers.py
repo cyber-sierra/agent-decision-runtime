@@ -154,6 +154,26 @@ def command_words(seg: list[str]) -> list[str]:
 _SHELLS = ("sh", "bash", "zsh", "dash")
 
 
+def python_module(args: list[str]) -> list[str]:
+    """The module a python command runs with -m, then its arguments; empty when it
+    runs a script or -c. Interpreter flags may come first: `python -I -m pytest`,
+    `python -W error -Bm pytest`."""
+    i = 0
+    while i < len(args) and args[i].startswith("-"):
+        for n, flag in enumerate(args[i][1:], start=2):
+            if flag not in "mcWX":  # these four take a value: the rest of the word or the next
+                continue
+            attached = args[i][n:]
+            if flag == "m":
+                return [attached, *args[i + 1 :]] if attached else args[i + 1 :]
+            if flag == "c":
+                return []
+            i += 0 if attached else 1
+            break
+        i += 1
+    return []
+
+
 def segment_runner(seg: list[str]) -> tuple[Runner, list[str]] | None:
     """The test runner one command segment invokes, and its arguments."""
     words = command_words(seg)
@@ -167,8 +187,8 @@ def segment_runner(seg: list[str]) -> tuple[Runner, list[str]] | None:
             return detect_runner(inner) if inner is not None else None
     if base in ("pytest", "py.test"):
         return "pytest", rest
-    if base.startswith("python") and rest[:2] == ["-m", "pytest"]:
-        return "pytest", rest[2:]
+    if base.startswith("python") and (module := python_module(rest))[:1] == ["pytest"]:
+        return "pytest", module[1:]
     if base in ("jest", "vitest", "mocha"):  # mocha's spec output parses the same way
         return "jest", rest
     if base in ("npm", "yarn", "pnpm") and rest[:1] in (["test"], ["t"]):

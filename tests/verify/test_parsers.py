@@ -108,6 +108,9 @@ def test_go_without_verbose_counts_ok_packages() -> None:
         ("git stash && pytest -q; git stash pop", "pytest", "suite"),
         ("pytest tests/unit/payments/", "pytest", "targeted"),
         ("python3 -m pytest -q -W error::RuntimeWarning", "pytest", "suite"),
+        ("python3 -I -m pytest -q tests 2>&1 | tail -5", "pytest", "suite"),  # a live run
+        ("python -W error -X dev -Bm pytest tests/test_x.py", "pytest", "targeted"),
+        ("python -Wignore -mpytest -q", "pytest", "suite"),
         ("pytest tests", "pytest", "suite"),
         ("npx jest src/payments", "jest", "targeted"),
         ("go test ./internal/payments/...", "go", "targeted"),

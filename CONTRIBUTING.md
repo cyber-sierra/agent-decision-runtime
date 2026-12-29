@@ -15,3 +15,6 @@ never touch the core.
 
 Every contract is a Pydantic model in `adr/core/`. Change one only together with
 its round-trip test in `tests/core/`.
+
+To release, bump the version in both `adr/__init__.py` and
+`plugin/.claude-plugin/plugin.json`; a test checks that they match.

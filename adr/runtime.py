@@ -526,7 +526,8 @@ class Runtime:
             return
         turn = len(ctx.requests)
         ctx.requests.append(task.request)
-        ctx.request = _conversation(ctx.requests)
+        # Redacted here, once: every model that reads the request gets this text.
+        ctx.request = _conversation([default_redactor(r) for r in ctx.requests])
         ctx.challenged = False  # a follow-up's work gets its own challenge
         run = self._runs[event.run_id]
         if not (self.decomposer or self.critic) or not run.paid_calls_allowed:
@@ -1078,7 +1079,8 @@ class Runtime:
         feedback = (
             f"ADR: `{_clip(cls.subject)}` {cls.why}. ADR's own settings, record and"
             " process are off limits to the agent. If ADR's level needs to change, ask"
-            " the user to run /adr:level."
+            " the user to run /runtime-verdict:level; to remove ADR, the user can run the"
+            " command themselves in a terminal."
         )
         verdict = Verdict(decision="block", feedback=feedback, record_id=new_id())
         return verdict, ["protected_adr_state"]
@@ -1270,7 +1272,7 @@ class Runtime:
 
     def _summary_number(self, run: RunState, ctx: _RunContext, gap: Claim) -> int | None:
         """The number the report's Summary gives the required claim this gap belongs
-        to, which `/adr:accept` takes."""
+        to, which `/runtime-verdict:accept` takes."""
         belongs, pending = set(), [gap.id]
         while pending:
             claim = ctx.graph.get(pending.pop())
@@ -1355,7 +1357,7 @@ class Runtime:
             return _Labelling(None, sentences, "skipped: model calls are over the cost cap")
         claims = [c for c in ctx.graph.required() if c.id in ctx.templates]
         labeller = self.labeller
-        request = default_redactor(ctx.request or "")
+        request = ctx.request or ""
         digest = self._ledger_digest(ctx)
         texts = [default_redactor(s[2]) for s in sentences]
 

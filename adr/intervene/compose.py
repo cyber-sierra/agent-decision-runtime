@@ -54,11 +54,11 @@ def summarize(
 def ask_the_user(feedback: str, claim: Claim, n: int | None) -> str:
     """Tell the agent to put one question to the user, with fixed options, the first
     the default. ADR can't see the answer; option 1 is recorded when the user runs
-    `/adr:accept`."""
+    `/runtime-verdict:accept`."""
     accept = (
-        f"/adr:accept {n}"
+        f"/runtime-verdict:accept {n}"
         if n
-        else "/adr:accept <n>, n being the claim's number in the report's Summary"
+        else "/runtime-verdict:accept <n>, n being the claim's number in the report's Summary"
     )
     return (
         f"{feedback}\n"

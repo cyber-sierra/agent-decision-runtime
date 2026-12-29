@@ -306,3 +306,18 @@ def test_the_critic_sees_and_adds_failure_modes(runtime: Runtime, tmp_path: Path
     prompt = critic.calls[0]["prompt"]
     assert "failure mode regression" in prompt  # it sees which modes are covered
     assert "Failure-mode categories (labels):" in prompt
+
+
+def test_secrets_in_prompts_never_reach_a_model(runtime: Runtime, tmp_path: Path) -> None:
+    secret = "ghp_" + "a1B2" * 9
+    decomposer = FakeModel({"claims": [_claim("status", [STATUS])]}, {"claims": []})
+    critic = FakeModel(_review(), _review(), {"objections": []})
+    t2 = FakeDecisions()
+    s = CriticSession(runtime, tmp_path, decomposer=decomposer, critic=critic, t2=t2)
+    s.start(f"Fix the failing upload. Token: {secret}")
+    s.start(f"Also log it, with {secret}")
+    _done(s)
+    assert len(decomposer.calls) == 2 and len(critic.calls) == 3 and t2.packets
+    sent = str(decomposer.calls) + str(critic.calls) + str(t2.packets)
+    assert secret not in sent
+    assert "Fix the failing upload" in sent and "[REDACTED]" in sent

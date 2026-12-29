@@ -75,7 +75,9 @@ def test_observe_is_silent(runtime: Runtime) -> None:
 
 
 def test_adr_commands_are_not_tasks(runtime: Runtime) -> None:
-    command = _send(runtime, "task_start", "user_prompt_submit.json", prompt="/adr:status")
+    command = _send(
+        runtime, "task_start", "user_prompt_submit.json", prompt="/runtime-verdict:status"
+    )
     assert command.decision == "allow" and command.user_status is None
     run_id = json.loads((HOOKS / "user_prompt_submit.json").read_text())["session_id"]
     assert runtime.store.latest_claims(run_id) == []

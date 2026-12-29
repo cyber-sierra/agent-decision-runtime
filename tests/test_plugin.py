@@ -14,7 +14,8 @@ from pathlib import Path
 
 import pytest
 
-from adr.adapters.claude_code.adapter import _NATIVE_EVENTS
+from adr import __version__
+from adr.adapters.claude_code.adapter import _NATIVE_EVENTS, _OWN_COMMAND_PREFIX
 from adr.cli import build_parser
 from adr.core.events import DEFAULT_DEADLINE_MS
 from tests.conftest import FIXTURES, TRAJECTORIES
@@ -43,7 +44,17 @@ def _hooks() -> dict[str, list[dict[str, object]]]:
 
 def test_manifest() -> None:
     manifest = json.loads((PLUGIN / ".claude-plugin" / "plugin.json").read_text())
-    assert manifest["name"] == "adr"
+    assert manifest["name"] == "runtime-verdict"
+    assert manifest["version"] == __version__
+    # Claude Code names the slash commands after the plugin; the adapter must skip them.
+    assert f"/{manifest['name']}:" == _OWN_COMMAND_PREFIX
+
+
+def test_marketplace_lists_the_plugin() -> None:
+    marketplace = json.loads((PLUGIN.parent / ".claude-plugin" / "marketplace.json").read_text())
+    (entry,) = marketplace["plugins"]
+    assert entry["name"] == "runtime-verdict"
+    assert (PLUGIN.parent / entry["source"]).resolve() == PLUGIN.resolve()
 
 
 def test_hooks_point_at_real_checkpoints() -> None:
@@ -109,8 +120,13 @@ def test_scripts_without_adr_installed(tmp_path: Path) -> None:
     stdin = (HOOKS / "stop.json").read_text()
     assert _run("hook.sh", "pre_completion", adr_bin=missing, stdin=stdin) == ""
     message = json.loads(_run("session-start.sh", adr_bin=missing))["systemMessage"]
-    assert "not on PATH" in message and "uv tool install" in message
-    assert "not installed" in _run("run.sh", "claims", "s1", adr_bin=missing)
+    assert (
+        "not on PATH" in message and "uv tool install 'runtime-verdict[anthropic] @ git+" in message
+    )
+    output = _run("run.sh", "claims", "s1", adr_bin=missing)
+    assert (
+        "not installed" in output and "uv tool install 'runtime-verdict[anthropic] @ git+" in output
+    )
 
 
 @pytest.fixture
@@ -181,7 +197,7 @@ def test_level_and_setup(project: Path, adr_bin: Path) -> None:
 
 
 def test_level_change_reaches_a_running_session(project: Path, adr_bin: Path) -> None:
-    """Advise only advises on a premature stop; after `/adr:level gate` the same
+    """Advise only advises on a premature stop; after `/runtime-verdict:level gate` the same
     session's next stop is blocked, without restarting anything."""
     bin_ = str(adr_bin)
     os.environ["CLAUDE_PROJECT_DIR"] = str(project)
@@ -214,13 +230,13 @@ def test_level_change_reaches_a_running_session(project: Path, adr_bin: Path) ->
 
 def test_the_first_session_asks_for_setup(project: Path, adr_bin: Path) -> None:
     """Without a config every model role is off; the user is told, once per session
-    start, to run /adr:setup. After setup the plain message returns."""
+    start, to run /runtime-verdict:setup. After setup the plain message returns."""
     bin_ = str(adr_bin)
     os.environ["CLAUDE_PROJECT_DIR"] = str(project)
     try:
         first = json.loads(_run("session-start.sh", adr_bin=bin_))["systemMessage"]
         assert first.startswith("ADR on (level: advise), deterministic checks only")
-        assert "/adr:setup" in first and "critic" in first and "keywords" in first
+        assert "/runtime-verdict:setup" in first and "critic" in first and "keywords" in first
         # A config without a reconciler still says statements are matched by keywords.
         _run("run.sh", "setup", "--level", "advise", adr_bin=bin_, cwd=project)
         middle = json.loads(_run("session-start.sh", adr_bin=bin_))["systemMessage"]
@@ -233,7 +249,7 @@ def test_the_first_session_asks_for_setup(project: Path, adr_bin: Path) -> None:
             adr_bin=bin_, cwd=project,
         )  # fmt: skip
         later = json.loads(_run("session-start.sh", adr_bin=bin_))["systemMessage"]
-        assert later.startswith("ADR on (level: advise).") and "/adr:setup" not in later
+        assert later.startswith("ADR on (level: advise).") and "/runtime-verdict:setup" not in later
     finally:
         os.environ.pop("CLAUDE_PROJECT_DIR")
         subprocess.run([bin_, "stop", "--project", str(project)], capture_output=True)

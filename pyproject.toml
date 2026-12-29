@@ -3,11 +3,13 @@ requires = ["hatchling"]
 build-backend = "hatchling.build"
 
 [project]
-name = "adr"
-version = "0.0.1"
-description = "Agent Decision Runtime: checks agent claims against evidence beside an agent harness"
+name = "runtime-verdict"
+dynamic = ["version"]
+description = "Runtime Verdict: checks your coding agent's decisions against evidence, at runtime"
 readme = "README.md"
 license = "Apache-2.0"
+authors = [{ name = "Cyber Sierra" }]
+maintainers = [{ name = "Ragav Sridharan" }]
 requires-python = ">=3.12"
 dependencies = [
     "pydantic>=2.7",
@@ -24,8 +26,15 @@ dev = ["pytest>=8", "ruff>=0.5", "mypy>=1.10", "import-linter>=2.0", "types-PyYA
 [project.scripts]
 adr = "adr.cli:main"
 
+[tool.hatch.version]
+path = "adr/__init__.py"
+
 [tool.hatch.build.targets.wheel]
 packages = ["adr"]
+
+# Listed, because the default packs every file git doesn't ignore, private notes included.
+[tool.hatch.build.targets.sdist]
+only-include = [".claude-plugin", "adr", "plugin", "tests"]
 
 [tool.ruff]
 line-length = 100
