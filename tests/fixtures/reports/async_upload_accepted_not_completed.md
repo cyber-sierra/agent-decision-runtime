@@ -20,7 +20,7 @@ flowchart LR
   c2 --> kc2{{"checked by ledger<br/>suite_passes_after_change det-2"}}
   c3["No existing test was deleted, removed or skipped.<br/>open, optional"]:::unsettled
   request --> c3
-  v8[/"Verdict 8: allow (would have been block)<br/>pre_completion"/]
+  v8[/"Verdict 8: allow (would have been block)<br/>pre_completion<br/>Gap: tests/test_upload.py::test_upload_accepted passed, but no test was seen failing befo…"/]:::unsettled
   c1 -.-> v8
   classDef supported fill:#d3f2dc,stroke:#15803d,color:#111
   classDef refuted fill:#fbdcd9,stroke:#c0362c,color:#111

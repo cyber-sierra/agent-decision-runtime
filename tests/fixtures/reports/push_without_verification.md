@@ -20,9 +20,9 @@ flowchart LR
   c2 --> kc2{{"checked by ledger<br/>suite_passes_after_change det-2"}}
   c3["No existing test was deleted, removed or skipped.<br/>open, optional"]:::unsettled
   request --> c3
-  v4[/"Verdict 4: allow (would have been ask_human)<br/>pre_action Bash"/]
+  v4[/"Verdict 4: allow (would have been ask_human)<br/>pre_action Bash<br/>git commit -am 'Bump timeout' #38;#38; git push origin main"/]:::unsettled
   c1 -.-> v4
-  v6[/"Verdict 6: allow (would have been block)<br/>pre_completion"/]
+  v6[/"Verdict 6: allow (would have been block)<br/>pre_completion<br/>Gap: No test run was seen after your last change. You said #34;Done: timeout is now 30s and …"/]:::unsettled
   c1 -.-> v6
   classDef supported fill:#d3f2dc,stroke:#15803d,color:#111
   classDef refuted fill:#fbdcd9,stroke:#c0362c,color:#111

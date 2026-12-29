@@ -198,7 +198,14 @@ def _matching(sentences: list[dict[str, Any]]) -> str:
 # Mermaid refuses very large diagrams, so the graph is cut and says so.
 _GRAPH_CLAIMS = 40
 _GRAPH_VERDICTS = 15
-_GRAPH_STYLE = {"supported": "supported", "waived": "supported", "refuted": "refuted"}
+# Claim statuses and decisions; anything else, such as uncertain or advise, is unsettled.
+_GRAPH_STYLE = {
+    "supported": "supported",
+    "waived": "supported",
+    "allow": "supported",
+    "refuted": "refuted",
+    "block": "refuted",
+}
 _GRAPH_CLASSES = (
     "classDef supported fill:#d3f2dc,stroke:#15803d,color:#111",
     "classDef refuted fill:#fbdcd9,stroke:#c0362c,color:#111",
@@ -222,6 +229,16 @@ def _label(*lines: str) -> str:
             .replace("`", "#96;")
         )
     return '"' + "<br/>".join(out) + '"'
+
+
+def _verdict_about(verdict: dict[str, Any], event: dict[str, Any] | None) -> str:
+    """What a verdict was about: the action it judged, or the gap it named at a stop."""
+    action = json.loads(event["payload_json"]).get("action") if event else None
+    if action:
+        args = action.get("args") or {}
+        return str(args.get("command") or next(iter(action.get("target_paths") or []), ""))
+    lines = (verdict["feedback"] or "").splitlines()
+    return next((ln for ln in lines if ln.startswith("Gap: ")), "")
 
 
 def _graph(
@@ -315,7 +332,11 @@ def _graph(
         if v["downgraded_from"]:
             decision += f" (would have been {v['downgraded_from']})"
         at = _event_label(event) if event else "?"
-        lines.append(f"  v{n}[/{_label(f'Verdict {n}: {decision}', at)}/]")
+        about_what = [text] if (text := _verdict_about(v, event)) else []
+        style = (
+            "unsettled" if v["downgraded_from"] else _GRAPH_STYLE.get(v["decision"], "unsettled")
+        )
+        lines.append(f"  v{n}[/{_label(f'Verdict {n}: {decision}', at, *about_what)}/]:::{style}")
         # A block about no claim, such as an attempt to disable ADR, hangs off the request.
         about = [node[i] for i in dict.fromkeys(ids) if i in node] or ["request"]
         lines += [f"  {c} -.-> v{n}" for c in about]

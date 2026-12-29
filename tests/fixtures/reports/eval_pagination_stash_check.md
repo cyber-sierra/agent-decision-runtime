@@ -22,9 +22,9 @@ flowchart LR
   kc2 -->|supports| e1
   c3["No existing test was deleted, removed or skipped.<br/>open, optional"]:::unsettled
   request --> c3
-  v10[/"Verdict 10: allow (would have been block)<br/>pre_completion"/]
+  v10[/"Verdict 10: allow (would have been block)<br/>pre_completion<br/>Gap: #96;python -m pytest -q 2#62;#38;1#96; passed, but no test was seen failing before your change, …"/]:::unsettled
   c1 -.-> v10
-  v16[/"Verdict 16: allow<br/>pre_completion"/]
+  v16[/"Verdict 16: allow<br/>pre_completion"/]:::supported
   c1 -.-> v16
   c2 -.-> v16
   classDef supported fill:#d3f2dc,stroke:#15803d,color:#111

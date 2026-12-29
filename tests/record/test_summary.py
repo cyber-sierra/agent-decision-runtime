@@ -167,6 +167,7 @@ def test_graph_links_claims_to_verdicts_and_marks_what_was_accepted(store: Recor
     assert 'c3["claim capped<br/>uncertain, accepted by you"]:::unsettled' in graph
     assert 'c4["claim refuted<br/>refuted"]:::refuted' in graph
     assert "Verdict 1: advise (would have been block)" in graph and "c3 -.-> v1" in graph
+    assert 'Gap: No test ran."/]:::unsettled' in graph
 
 
 def test_graph_text_cannot_break_out_of_its_label(store: RecordStore) -> None:
@@ -185,7 +186,7 @@ def test_a_large_graph_is_cut_and_says_so(store: RecordStore) -> None:
     for i in range(20):
         _cap(store, f"q{i}", "max_blocks_per_run")
     graph = _graph(store)
-    assert graph.count(":::") == 40 and "claim optional" not in graph
+    assert graph.count("]:::") == 40 + 15 and "claim optional" not in graph
     assert "Not drawn: 6 more claims and 5 earlier verdicts." in graph
 
 
@@ -197,7 +198,9 @@ def test_a_large_graph_keeps_the_claims_its_verdicts_name(store: RecordStore) ->
     assert "claim q44" in graph and "c40 -.-> v1" in graph
 
 
-def _event(event_id: str, checkpoint: str, tool: str | None = None) -> DecisionEvent:
+def _event(
+    event_id: str, checkpoint: str, tool: str | None = None, command: str = ""
+) -> DecisionEvent:
     return DecisionEvent.model_validate(
         {
             "event_id": event_id,
@@ -207,7 +210,7 @@ def _event(event_id: str, checkpoint: str, tool: str | None = None) -> DecisionE
             "checkpoint": checkpoint,
             "capability": "gate",
             "deadline_ms": 1000,
-            "action": {"tool": tool, "args": {}} if tool else None,
+            "action": {"tool": tool, "args": {"command": command}} if tool else None,
         }
     )
 
@@ -232,10 +235,13 @@ def test_evidence_seen_twice_names_its_first_call(store: RecordStore) -> None:
 
 def test_a_block_about_no_claim_is_still_drawn(store: RecordStore) -> None:
     store.record_claim(_claim("c", "supported"))
-    event = _event("e", "pre_action", "Bash")
+    event = _event("e", "pre_action", "Bash", "uv tool uninstall runtime-verdict")
     store.record_event(event)
     store.record_verdict(event, Verdict(decision="block", feedback="off limits", record_id="v"))
-    assert "request -.-> v1" in _graph(store) and "Verdict 1: block" in _graph(store)
+    graph = _graph(store)
+    assert "request -.-> v1" in graph
+    label = "Verdict 1: block<br/>pre_action Bash<br/>uv tool uninstall runtime-verdict"
+    assert f'v1[/"{label}"/]:::refuted' in graph
 
 
 def test_a_run_without_claims_is_not_called_supported(store: RecordStore) -> None:

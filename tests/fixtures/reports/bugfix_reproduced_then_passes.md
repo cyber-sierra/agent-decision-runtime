@@ -22,7 +22,7 @@ flowchart LR
   kc2 -->|supports| e2
   c3["No existing test was deleted, removed or skipped.<br/>open, optional"]:::unsettled
   request --> c3
-  v8[/"Verdict 8: allow<br/>pre_completion"/]
+  v8[/"Verdict 8: allow<br/>pre_completion"/]:::supported
   c1 -.-> v8
   c2 -.-> v8
   classDef supported fill:#d3f2dc,stroke:#15803d,color:#111
