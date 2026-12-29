@@ -50,9 +50,8 @@ Delete a project's `.adr/` directory to remove its record.
   After that, depending on the role, the provider you chose gets your prompt, the
   project's top-level file names, claims, the agent's messages, a list of changed
   files and commands, and evidence such as diffs, test source and test output.
-- **Redaction** covers evidence and the agent's messages. The decomposer and critic
-  send your prompt as you typed it. Redaction matches known patterns, so it can miss
-  a secret.
+- **Redaction** covers your prompts, evidence and the agent's messages before they are
+  sent. It matches known patterns, so it can miss a secret.
 
 ## Commands
 
@@ -99,6 +98,12 @@ event is spooled to `.adr/spool/` and recorded as unchecked when the daemon next
 runs. The `.adr/` directory is local and gitignored.
 
 The default policy is [adr/policy/default.yaml](adr/policy/default.yaml).
+
+## Maintainer
+
+ADR is owned by Cyber Sierra and maintained by Ragav Sridharan
+([@ragav208](https://github.com/ragav208)). It is licensed under
+[Apache-2.0](LICENSE).
 
 ## Develop
 

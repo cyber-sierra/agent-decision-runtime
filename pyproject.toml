@@ -8,6 +8,8 @@ dynamic = ["version"]
 description = "Agent Decision Runtime: checks agent claims against evidence beside an agent harness"
 readme = "README.md"
 license = "Apache-2.0"
+authors = [{ name = "Cyber Sierra" }]
+maintainers = [{ name = "Ragav Sridharan" }]
 requires-python = ">=3.12"
 dependencies = [
     "pydantic>=2.7",

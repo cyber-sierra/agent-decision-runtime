@@ -526,7 +526,8 @@ class Runtime:
             return
         turn = len(ctx.requests)
         ctx.requests.append(task.request)
-        ctx.request = _conversation(ctx.requests)
+        # Redacted here, once: every model that reads the request gets this text.
+        ctx.request = _conversation([default_redactor(r) for r in ctx.requests])
         ctx.challenged = False  # a follow-up's work gets its own challenge
         run = self._runs[event.run_id]
         if not (self.decomposer or self.critic) or not run.paid_calls_allowed:
