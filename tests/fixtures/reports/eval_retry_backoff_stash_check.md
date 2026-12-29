@@ -4,6 +4,34 @@
 
 Every required claim is supported.
 
+## Audit graph
+
+```mermaid
+flowchart LR
+  request(["Request<br/>Our retry helper in app/retry.py is broken: when every attempt fails, callers get None ba…"])
+  c1["The original failure no longer happens.<br/>supported"]:::supported
+  request --> c1
+  c1 --> kc1{{"checked by ledger<br/>reproduced_then_passes det-2"}}
+  e1[("post_action Bash<br/>0a49e66acccd")]
+  kc1 -->|supports| e1
+  e2[("post_action Bash<br/>13f5723579f5")]
+  kc1 -->|supports| e2
+  c2["Existing behavior still works.<br/>supported"]:::supported
+  request --> c2
+  c2 --> kc2{{"checked by ledger<br/>suite_passes_after_change det-2"}}
+  kc2 -->|supports| e1
+  c3["No existing test was deleted, removed or skipped.<br/>open, optional"]:::unsettled
+  request --> c3
+  v8[/"Verdict 8: allow (would have been block)<br/>pre_completion<br/>Gap: #96;python3 -m pytest -q 2#62;#38;1#96; passed, but no test was seen failing before your change,…"/]:::unsettled
+  c1 -.-> v8
+  v14[/"Verdict 14: allow<br/>pre_completion"/]:::supported
+  c1 -.-> v14
+  c2 -.-> v14
+  classDef supported fill:#d3f2dc,stroke:#15803d,color:#111
+  classDef refuted fill:#fbdcd9,stroke:#c0362c,color:#111
+  classDef unsettled fill:#fdebc8,stroke:#b45309,color:#111
+```
+
 ## Run
 
 | Run |  |

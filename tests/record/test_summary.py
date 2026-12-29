@@ -7,8 +7,10 @@ import pytest
 
 from adr.cli import main
 from adr.core import paths
-from adr.core.claims import Claim
+from adr.core.claims import Claim, EvidenceRef
+from adr.core.events import DecisionEvent
 from adr.core.session import RunState
+from adr.core.verdict import Verdict
 from adr.intervene.compose import ask_the_user
 from adr.record.report import (
     render_report,
@@ -151,3 +153,96 @@ def test_ask_the_user_gives_one_question_with_fixed_options() -> None:
     assert [ln[:2] for ln in options] == ["1.", "2.", "3."]
     assert options[0].startswith("1. Proceed") and "/adr:accept 2" in options[0]
     assert "<n>" in ask_the_user("f", _claim("c", "uncertain"), None)
+
+
+def _graph(store: RecordStore) -> str:
+    return render_report(store, "r").split("## Audit graph")[1].split("## Run")[0]
+
+
+def test_graph_links_claims_to_verdicts_and_marks_what_was_accepted(store: RecordStore) -> None:
+    _fixture_run(store)
+    store.record_acceptance("r", "capped")
+    graph = _graph(store)
+    assert 'c1["claim ok<br/>supported"]:::supported' in graph
+    assert 'c3["claim capped<br/>uncertain, accepted by you"]:::unsettled' in graph
+    assert 'c4["claim refuted<br/>refuted"]:::refuted' in graph
+    assert "Verdict 1: advise (would have been block)" in graph and "c3 -.-> v1" in graph
+    assert 'Gap: No test ran."/]:::unsettled' in graph
+
+
+def test_graph_text_cannot_break_out_of_its_label(store: RecordStore) -> None:
+    hostile = 'x"] --> evil["<img src=x onerror=alert(1)>\n```\n# Heading'
+    store.record_claim(_claim("c", "open").model_copy(update={"text": hostile}))
+    graph = _graph(store)
+    [line] = [ln for ln in graph.splitlines() if ln.startswith("  c1[")]
+    assert line.count('"') == 2 and "<img" not in line and "`" not in line
+    assert graph.count("```") == 2 and "\n# Heading" not in graph
+
+
+def test_a_large_graph_is_cut_and_says_so(store: RecordStore) -> None:
+    store.record_claim(_claim("optional", "open").model_copy(update={"required": False}))
+    for i in range(45):
+        store.record_claim(_claim(f"q{i}", "uncertain"))
+    for i in range(20):
+        _cap(store, f"q{i}", "max_blocks_per_run")
+    graph = _graph(store)
+    assert graph.count("]:::") == 40 + 15 and "claim optional" not in graph
+    assert "Not drawn: 6 more claims and 5 earlier verdicts." in graph
+
+
+def test_a_large_graph_keeps_the_claims_its_verdicts_name(store: RecordStore) -> None:
+    for i in range(45):
+        store.record_claim(_claim(f"q{i}", "uncertain"))
+    _cap(store, "q44", "max_blocks_per_run")
+    graph = _graph(store)
+    assert "claim q44" in graph and "c40 -.-> v1" in graph
+
+
+def _event(
+    event_id: str, checkpoint: str, tool: str | None = None, command: str = ""
+) -> DecisionEvent:
+    return DecisionEvent.model_validate(
+        {
+            "event_id": event_id,
+            "run_id": "r",
+            "harness": "h",
+            "adapter_version": "1",
+            "checkpoint": checkpoint,
+            "capability": "gate",
+            "deadline_ms": 1000,
+            "action": {"tool": tool, "args": {"command": command}} if tool else None,
+        }
+    )
+
+
+def test_a_stop_is_not_linked_to_claims_made_after_it(store: RecordStore) -> None:
+    store.record_claim(_claim("before", "supported"))
+    store.record_event(_event("stop", "pre_completion"))
+    store.record_verdict(_event("stop", "pre_completion"), Verdict(decision="allow", record_id="v"))
+    store.record_claim(_claim("after", "open"))
+    graph = _graph(store)
+    assert "c1 -.-> v1" in graph and "claim after" in graph and "c2 -.-> v1" not in graph
+
+
+def test_evidence_seen_twice_names_its_first_call(store: RecordStore) -> None:
+    ref = EvidenceRef(artifact_hash="a" * 64, kind="command_output", stance="supports")
+    store.record_claim(_claim("c", "supported", evidence=[ref]))
+    for event_id, tool in (("e1", "Bash"), ("e2", "Read")):
+        store.record_event(_event(event_id, "post_action", tool))
+        store.record_evidence("a" * 64, "r", "command_output", event_id)
+    assert "post_action Bash (+1 with the same output)" in _graph(store)
+
+
+def test_a_block_about_no_claim_is_still_drawn(store: RecordStore) -> None:
+    store.record_claim(_claim("c", "supported"))
+    event = _event("e", "pre_action", "Bash", "uv tool uninstall runtime-verdict")
+    store.record_event(event)
+    store.record_verdict(event, Verdict(decision="block", feedback="off limits", record_id="v"))
+    graph = _graph(store)
+    assert "request -.-> v1" in graph
+    label = "Verdict 1: block<br/>pre_action Bash<br/>uv tool uninstall runtime-verdict"
+    assert f'v1[/"{label}"/]:::refuted' in graph
+
+
+def test_a_run_without_claims_is_not_called_supported(store: RecordStore) -> None:
+    assert "No required claims were made." in render_summary(store, "r")

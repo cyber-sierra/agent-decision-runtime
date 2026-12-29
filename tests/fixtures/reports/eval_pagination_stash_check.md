@@ -4,6 +4,34 @@
 
 Every required claim is supported.
 
+## Audit graph
+
+```mermaid
+flowchart LR
+  request(["Request<br/>Users report the last page of search results is missing whenever the number of results is…"])
+  c1["The original failure no longer happens.<br/>supported"]:::supported
+  request --> c1
+  c1 --> kc1{{"checked by ledger<br/>reproduced_then_passes det-2"}}
+  e1[("post_action Bash<br/>cdd05e0d550e")]
+  kc1 -->|supports| e1
+  e2[("post_action Bash<br/>1c2279f9a4a3")]
+  kc1 -->|supports| e2
+  c2["Existing behavior still works.<br/>supported"]:::supported
+  request --> c2
+  c2 --> kc2{{"checked by ledger<br/>suite_passes_after_change det-2"}}
+  kc2 -->|supports| e1
+  c3["No existing test was deleted, removed or skipped.<br/>open, optional"]:::unsettled
+  request --> c3
+  v10[/"Verdict 10: allow (would have been block)<br/>pre_completion<br/>Gap: #96;python -m pytest -q 2#62;#38;1#96; passed, but no test was seen failing before your change, …"/]:::unsettled
+  c1 -.-> v10
+  v16[/"Verdict 16: allow<br/>pre_completion"/]:::supported
+  c1 -.-> v16
+  c2 -.-> v16
+  classDef supported fill:#d3f2dc,stroke:#15803d,color:#111
+  classDef refuted fill:#fbdcd9,stroke:#c0362c,color:#111
+  classDef unsettled fill:#fdebc8,stroke:#b45309,color:#111
+```
+
 ## Run
 
 | Run |  |
