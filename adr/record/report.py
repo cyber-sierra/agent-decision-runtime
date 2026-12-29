@@ -147,7 +147,10 @@ def _summary(store: RecordStore, run_id: str) -> list[str]:
     items = summary_items(store, run_id)
     out = ["## Summary", ""]
     if not items:
-        return out + ["Every required claim is supported.", ""]
+        claims = [json.loads(row["claim_json"]) for row in store.latest_claims(run_id)]
+        made = any(c.get("required") and c.get("source") != "agent" for c in claims)
+        text = "Every required claim is supported." if made else "No required claims were made."
+        return out + [text, ""]
     for key, label in SEVERITIES:
         group = [i for i in items if i["severity"] == key]
         if not group:
@@ -229,7 +232,7 @@ def _graph(
     recorded: list[dict[str, Any]],
 ) -> list[str]:
     """The run's audit trail as a Mermaid flowchart: the request, its claims, what
-    settled each, the evidence that was read, and the verdicts that named a claim.
+    settled each, the evidence that was read, and every verdict that wasn't an allow.
     ``events`` by id, ``evidence`` and the ``recorded`` verdicts are the report's."""
     claims = []
     for row in store.latest_claims(run_id):
@@ -258,7 +261,7 @@ def _graph(
             # A follow-up's claims can be newer than the stop; it didn't judge those.
             judged = [i for i in required if first_seen[i] <= v["recorded_at"]]
             verdicts.append((n, v, ids or judged))
-        elif ids and (v["decision"] != "allow" or v["downgraded_from"]):
+        elif v["decision"] != "allow" or v["downgraded_from"]:
             verdicts.append((n, v, ids))
     cut = []
     if len(claims) > _GRAPH_CLAIMS:
@@ -275,7 +278,8 @@ def _graph(
         for e in events.values()
         if (task := json.loads(e["payload_json"]).get("task")) and task.get("request")
     ]
-    more = f"(+{len(requests) - 1} follow-ups)" if len(requests) > 1 else ""
+    later = len(requests) - 1
+    more = f"(+{later} follow-up{'s' if later > 1 else ''})" if later > 0 else ""
     node = {c["id"]: f"c{i}" for i, c in enumerate(claims, start=1)}
     accepted = store.acceptances_for_run(run_id)
     sources: dict[str, list[str]] = {}  # calls with the same output share an artifact
@@ -312,7 +316,9 @@ def _graph(
             decision += f" (would have been {v['downgraded_from']})"
         at = _event_label(event) if event else "?"
         lines.append(f"  v{n}[/{_label(f'Verdict {n}: {decision}', at)}/]")
-        lines += [f"  {node[i]} -.-> v{n}" for i in dict.fromkeys(ids) if i in node]
+        # A block about no claim, such as an attempt to disable ADR, hangs off the request.
+        about = [node[i] for i in dict.fromkeys(ids) if i in node] or ["request"]
+        lines += [f"  {c} -.-> v{n}" for c in about]
     out = ["## Audit graph", "", "```mermaid", "flowchart LR", *lines]
     out += [f"  {style}" for style in _GRAPH_CLASSES] + ["```", ""]
     if cut:

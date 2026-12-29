@@ -228,3 +228,15 @@ def test_evidence_seen_twice_names_its_first_call(store: RecordStore) -> None:
         store.record_event(_event(event_id, "post_action", tool))
         store.record_evidence("a" * 64, "r", "command_output", event_id)
     assert "post_action Bash (+1 with the same output)" in _graph(store)
+
+
+def test_a_block_about_no_claim_is_still_drawn(store: RecordStore) -> None:
+    store.record_claim(_claim("c", "supported"))
+    event = _event("e", "pre_action", "Bash")
+    store.record_event(event)
+    store.record_verdict(event, Verdict(decision="block", feedback="off limits", record_id="v"))
+    assert "request -.-> v1" in _graph(store) and "Verdict 1: block" in _graph(store)
+
+
+def test_a_run_without_claims_is_not_called_supported(store: RecordStore) -> None:
+    assert "No required claims were made." in render_summary(store, "r")
