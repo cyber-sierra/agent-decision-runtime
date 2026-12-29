@@ -221,10 +221,16 @@ def _label(*lines: str) -> str:
     return '"' + "<br/>".join(out) + '"'
 
 
-def _graph(store: RecordStore, run_id: str) -> list[str]:
+def _graph(
+    store: RecordStore,
+    run_id: str,
+    events: dict[str, dict[str, Any]],
+    evidence: list[dict[str, Any]],
+    recorded: list[dict[str, Any]],
+) -> list[str]:
     """The run's audit trail as a Mermaid flowchart: the request, its claims, what
-    settled each, the evidence that was read, and the verdicts that named a claim."""
-    events = {e["event_id"]: e for e in store.events_for_run(run_id)}
+    settled each, the evidence that was read, and the verdicts that named a claim.
+    ``events`` by id, ``evidence`` and the ``recorded`` verdicts are the report's."""
     claims = []
     for row in store.latest_claims(run_id):
         claim = json.loads(row["claim_json"]) | {"status": row["status"]}
@@ -235,18 +241,23 @@ def _graph(store: RecordStore, run_id: str) -> list[str]:
     claims.sort(key=lambda c: not c.get("required"))  # stable: required ones survive the cut
     # Plain allows are most of a run and name no claim, so only the last stop's is
     # drawn, from the required claims it was judged on; the tables list the others.
-    numbered = list(enumerate(store.verdicts_for_run(run_id), start=1))
+    numbered = list(enumerate(recorded, start=1))
     stops = [
         n
         for n, v in numbered
         if v["event_id"] in events and events[v["event_id"]]["checkpoint"] == "pre_completion"
     ]
     required = [c["id"] for c in claims if c.get("required")]
+    first_seen: dict[str, str] = {}
+    for row in store.claim_history(run_id):
+        first_seen.setdefault(row["claim_id"], row["recorded_at"])
     verdicts = []
     for n, v in numbered:
         ids = json.loads(v["verdict_json"]).get("claim_ids") or []
         if n in stops[-1:]:
-            verdicts.append((n, v, ids or required))
+            # A follow-up's claims can be newer than the stop; it didn't judge those.
+            judged = [i for i in required if first_seen[i] <= v["recorded_at"]]
+            verdicts.append((n, v, ids or judged))
         elif ids and (v["decision"] != "allow" or v["downgraded_from"]):
             verdicts.append((n, v, ids))
     cut = []
@@ -254,7 +265,10 @@ def _graph(store: RecordStore, run_id: str) -> list[str]:
         cut.append(f"{len(claims) - _GRAPH_CLAIMS} more claims")
     if len(verdicts) > _GRAPH_VERDICTS:
         cut.append(f"{len(verdicts) - _GRAPH_VERDICTS} earlier verdicts")
-    claims, verdicts = claims[:_GRAPH_CLAIMS], verdicts[-_GRAPH_VERDICTS:]
+    verdicts = verdicts[-_GRAPH_VERDICTS:]
+    named = {i for _, v, _ in verdicts for i in json.loads(v["verdict_json"]).get("claim_ids", [])}
+    kept = {c["id"] for c in sorted(claims, key=lambda c: c["id"] not in named)[:_GRAPH_CLAIMS]}
+    claims = [c for c in claims if c["id"] in kept]
 
     requests = [
         task["request"]
@@ -264,7 +278,9 @@ def _graph(store: RecordStore, run_id: str) -> list[str]:
     more = f"(+{len(requests) - 1} follow-ups)" if len(requests) > 1 else ""
     node = {c["id"]: f"c{i}" for i, c in enumerate(claims, start=1)}
     accepted = store.acceptances_for_run(run_id)
-    source = {e["artifact_hash"]: e["source_event_id"] for e in store.evidence_for_run(run_id)}
+    sources: dict[str, list[str]] = {}  # calls with the same output share an artifact
+    for e in evidence:
+        sources.setdefault(e["artifact_hash"], []).append(e["source_event_id"])
     artifacts: dict[str, str] = {}
     lines = [f"  request([{_label(f'Request {more}', requests[0] if requests else 'not seen')}])"]
     for claim in claims:
@@ -283,8 +299,10 @@ def _graph(store: RecordStore, run_id: str) -> list[str]:
             digest = ref["artifact_hash"]
             if digest not in artifacts:
                 artifacts[digest] = f"e{len(artifacts) + 1}"
-                event = events.get(source.get(digest) or "")
-                seen = _event_label(event) if event else ref["kind"]
+                calls = [events[i] for i in sources.get(digest, []) if i in events]
+                seen = _event_label(calls[0]) if calls else ref["kind"]
+                if len(calls) > 1:
+                    seen += f" (+{len(calls) - 1} with the same output)"
                 lines.append(f"  {artifacts[digest]}[({_label(seen, digest[:12])})]")
             lines.append(f"  {'k' + c if by else c} -->|{ref['stance']}| {artifacts[digest]}")
     for n, v, ids in verdicts:
@@ -328,7 +346,7 @@ def render_report(store: RecordStore, run_id: str) -> str:
 
     out = [f"# ADR run `{run_id}`", ""]
     out += _summary(store, run_id)
-    out += _graph(store, run_id)
+    out += _graph(store, run_id, {e["event_id"]: e for e in events}, evidence, verdicts)
     out += ["## Run", ""]
     out += _table(
         ["Run", ""],

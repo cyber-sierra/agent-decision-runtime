@@ -7,8 +7,10 @@ import pytest
 
 from adr.cli import main
 from adr.core import paths
-from adr.core.claims import Claim
+from adr.core.claims import Claim, EvidenceRef
+from adr.core.events import DecisionEvent
 from adr.core.session import RunState
+from adr.core.verdict import Verdict
 from adr.intervene.compose import ask_the_user
 from adr.record.report import (
     render_report,
@@ -185,3 +187,44 @@ def test_a_large_graph_is_cut_and_says_so(store: RecordStore) -> None:
     graph = _graph(store)
     assert graph.count(":::") == 40 and "claim optional" not in graph
     assert "Not drawn: 6 more claims and 5 earlier verdicts." in graph
+
+
+def test_a_large_graph_keeps_the_claims_its_verdicts_name(store: RecordStore) -> None:
+    for i in range(45):
+        store.record_claim(_claim(f"q{i}", "uncertain"))
+    _cap(store, "q44", "max_blocks_per_run")
+    graph = _graph(store)
+    assert "claim q44" in graph and "c40 -.-> v1" in graph
+
+
+def _event(event_id: str, checkpoint: str, tool: str | None = None) -> DecisionEvent:
+    return DecisionEvent.model_validate(
+        {
+            "event_id": event_id,
+            "run_id": "r",
+            "harness": "h",
+            "adapter_version": "1",
+            "checkpoint": checkpoint,
+            "capability": "gate",
+            "deadline_ms": 1000,
+            "action": {"tool": tool, "args": {}} if tool else None,
+        }
+    )
+
+
+def test_a_stop_is_not_linked_to_claims_made_after_it(store: RecordStore) -> None:
+    store.record_claim(_claim("before", "supported"))
+    store.record_event(_event("stop", "pre_completion"))
+    store.record_verdict(_event("stop", "pre_completion"), Verdict(decision="allow", record_id="v"))
+    store.record_claim(_claim("after", "open"))
+    graph = _graph(store)
+    assert "c1 -.-> v1" in graph and "claim after" in graph and "c2 -.-> v1" not in graph
+
+
+def test_evidence_seen_twice_names_its_first_call(store: RecordStore) -> None:
+    ref = EvidenceRef(artifact_hash="a" * 64, kind="command_output", stance="supports")
+    store.record_claim(_claim("c", "supported", evidence=[ref]))
+    for event_id, tool in (("e1", "Bash"), ("e2", "Read")):
+        store.record_event(_event(event_id, "post_action", tool))
+        store.record_evidence("a" * 64, "r", "command_output", event_id)
+    assert "post_action Bash (+1 with the same output)" in _graph(store)
