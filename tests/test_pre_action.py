@@ -216,7 +216,7 @@ def test_lowering_the_level_is_blocked_even_when_claims_hold(runtime: Runtime) -
     s.prove()
     v = s.pre("Bash", command="adr level observe")
     assert v.decision == "block"
-    assert "ADR's own" in (v.feedback or "") and "/adr:level" in (v.feedback or "")
+    assert "ADR's own" in (v.feedback or "") and "/runtime-verdict:level" in (v.feedback or "")
     # Not a claim gap, so the loop guard doesn't apply: a retry is blocked too.
     assert s.pre("Bash", command="adr level observe").decision == "block"
     hits = [json.loads(r["guardrail_hits_json"]) for r in runtime.store.verdicts_for_run("s1")]

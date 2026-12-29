@@ -149,5 +149,5 @@ def test_ask_the_user_gives_one_question_with_fixed_options() -> None:
     assert text.count("Ask the user exactly one question") == 1
     options = [ln for ln in text.splitlines() if ln[:2] in ("1.", "2.", "3.")]
     assert [ln[:2] for ln in options] == ["1.", "2.", "3."]
-    assert options[0].startswith("1. Proceed") and "/adr:accept 2" in options[0]
+    assert options[0].startswith("1. Proceed") and "/runtime-verdict:accept 2" in options[0]
     assert "<n>" in ask_the_user("f", _claim("c", "uncertain"), None)

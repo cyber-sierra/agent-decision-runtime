@@ -1079,7 +1079,7 @@ class Runtime:
         feedback = (
             f"ADR: `{_clip(cls.subject)}` {cls.why}. ADR's own settings, record and"
             " process are off limits to the agent. If ADR's level needs to change, ask"
-            " the user to run /adr:level."
+            " the user to run /runtime-verdict:level."
         )
         verdict = Verdict(decision="block", feedback=feedback, record_id=new_id())
         return verdict, ["protected_adr_state"]
@@ -1271,7 +1271,7 @@ class Runtime:
 
     def _summary_number(self, run: RunState, ctx: _RunContext, gap: Claim) -> int | None:
         """The number the report's Summary gives the required claim this gap belongs
-        to, which `/adr:accept` takes."""
+        to, which `/runtime-verdict:accept` takes."""
         belongs, pending = set(), [gap.id]
         while pending:
             claim = ctx.graph.get(pending.pop())

@@ -1,9 +1,14 @@
-# ADR — Agent Decision Runtime
+# Runtime Verdict
+
+**Checks your coding agent's decisions against evidence, at runtime.**
 
 A local Python service that sits beside an agent harness. Thin adapters forward
 decision events to it; it turns them into claims, settles each claim with the
 cheapest reliable check, and answers allow, advise, block-with-feedback or
 ask-a-human. Every verdict lands in a local decision record.
+
+The command, the messages and the `.adr/` folder use its short name, ADR (Agent Decision
+Runtime).
 
 **Status: alpha (0.1.0), for Claude Code on macOS and Linux.**
 
@@ -22,22 +27,23 @@ ask-a-human. Every verdict lands in a local decision record.
 You need Claude Code, [uv](https://docs.astral.sh/uv/) and Python 3.12 or later.
 
 ```bash
-uv tool install 'adr[anthropic] @ git+https://github.com/cyber-sierra/agent-decision-runtime'
+uv tool install 'runtime-verdict[anthropic] @ git+https://github.com/cyber-sierra/agent-decision-runtime'
 claude plugin marketplace add cyber-sierra/agent-decision-runtime
-claude plugin install adr@agent-decision-runtime
+claude plugin install runtime-verdict@runtime-verdict
 ```
 
-The `adr` package on PyPI is a different project, so don't `pip install adr`.
+It isn't on PyPI yet. The `adr` package there is a different project, so don't
+`pip install adr`.
 
 Start a new Claude Code session in your project. It should say "ADR on (level:
-advise)". Then run `/adr:setup` to choose models, or skip it and use the
+advise)". Then run `/runtime-verdict:setup` to choose models, or skip it and use the
 deterministic checks alone, which need no API key.
 
 To uninstall, run `adr stop` in each project, then:
 
 ```bash
-claude plugin uninstall adr@agent-decision-runtime
-uv tool uninstall adr
+claude plugin uninstall runtime-verdict@runtime-verdict
+uv tool uninstall runtime-verdict
 ```
 
 Delete a project's `.adr/` directory to remove its record.
@@ -46,7 +52,7 @@ Delete a project's `.adr/` directory to remove its record.
 
 - **On your machine:** the decision record is in the project's `.adr/`, with common
   secret formats redacted. ADR has no telemetry.
-- **Sent to model providers:** nothing, until you choose a model in `/adr:setup`.
+- **Sent to model providers:** nothing, until you choose a model in `/runtime-verdict:setup`.
   After that, depending on the role, the provider you chose gets your prompt, the
   project's top-level file names, claims, the agent's messages, a list of changed
   files and commands, and evidence such as diffs, test source and test output.
@@ -61,12 +67,12 @@ slow, the agent carries on.
 
 | Command | What it does |
 | --- | --- |
-| `/adr:status` | This session's claims and whether each is supported |
-| `/adr:why` | The last verdict that was not a plain allow: claim, feedback, guardrail hits |
-| `/adr:level [observe\|advise\|gate\|ask_human]` | Show or set the intervention level. Raising it applies from the next event; lowering it applies from the next session, so an agent can't lower its own level |
-| `/adr:report` | This session's report as Markdown |
-| `/adr:accept <n>` | Accept an unsupported claim as a trade-off, by its number in the report |
-| `/adr:setup` | Choose the models, the intervention level and the cost cap |
+| `/runtime-verdict:status` | This session's claims and whether each is supported |
+| `/runtime-verdict:why` | The last verdict that was not a plain allow: claim, feedback, guardrail hits |
+| `/runtime-verdict:level [observe\|advise\|gate\|ask_human]` | Show or set the intervention level. Raising it applies from the next event; lowering it applies from the next session, so an agent can't lower its own level |
+| `/runtime-verdict:report` | This session's report as Markdown |
+| `/runtime-verdict:accept <n>` | Accept an unsupported claim as a trade-off, by its number in the report |
+| `/runtime-verdict:setup` | Choose the models, the intervention level and the cost cap |
 
 The level is advise by default: notes for the agent and a one-line status for you,
 such as "ADR: 2 of 4 required claims supported". At gate, ADR refuses a stop or a
@@ -76,7 +82,7 @@ The same commands work from a shell: `adr claims`, `adr why`, `adr level`, `adr 
 
 ## Config
 
-`/adr:setup` and `adr level` write `.adr/adr.yaml`; the daemon reloads it when it
+`/runtime-verdict:setup` and `adr level` write `.adr/adr.yaml`; the daemon reloads it when it
 changes.
 
 ```yaml

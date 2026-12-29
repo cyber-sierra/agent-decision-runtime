@@ -206,7 +206,7 @@ def test_a_loop_at_ask_human_asks_one_question_and_names_the_accept_number(
     asked = s.stop("Fixed, really.")
     assert asked.decision == "ask_human" and asked.feedback is not None
     assert asked.feedback.count("Ask the user exactly one question") == 1
-    n = int(re.search(r"/adr:accept (\d+)", asked.feedback).group(1))  # type: ignore[union-attr]
+    n = int(re.search(r"/runtime-verdict:accept (\d+)", asked.feedback).group(1))  # type: ignore[union-attr]
     numbered = {i["n"]: i["claim"]["id"] for i in summary_items(s.rt.store, "s1")}
     assert numbered[n] == asked.claim_ids[0]
     # Every stop leaves the report the status line points at.

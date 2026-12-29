@@ -118,7 +118,7 @@ class AnthropicModel:
             except ImportError as exc:
                 raise ModelError(
                     "the anthropic extra is not installed; reinstall ADR with: uv tool install "
-                    "'adr[anthropic] @ git+https://github.com/cyber-sierra/agent-decision-runtime'"
+                    "'runtime-verdict[anthropic] @ git+https://github.com/cyber-sierra/agent-decision-runtime'"
                 ) from exc
             if self.api_key_env is None:
                 self._client = anthropic.Anthropic(max_retries=1)

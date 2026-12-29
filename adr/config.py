@@ -2,7 +2,7 @@
 
 What the user chose, as opposed to what the policy says: the intervention level
 per harness, a model per role (decomposer, judge, critic), the T2 decision model
-and the per-run cost cap. ``/adr setup`` and ``adr level`` write it; the daemon
+and the per-run cost cap. ``/runtime-verdict:setup`` and ``adr level`` write it; the daemon
 reads it and reloads it when it changes, so a level change reaches a running
 session. The environment still wins for the model roles and the cap
 (ADR_<ROLE>_MODEL, ADR_<ROLE>_EFFORT, ADR_COST_CAP_USD), so CI and one-off runs
@@ -160,7 +160,7 @@ def write_file(project: Path, config: Config) -> Path:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
     tmp.write_text(
-        "# ADR project config. Written by /adr setup and `adr level`; safe to edit.\n"
+        "# ADR project config. Written by /runtime-verdict:setup and `adr level`; safe to edit.\n"
         + config.to_yaml()
     )
     os.replace(tmp, path)

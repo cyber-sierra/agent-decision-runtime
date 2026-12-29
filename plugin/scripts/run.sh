@@ -5,7 +5,7 @@
 ADR="${ADR_BIN:-adr}"
 if ! command -v "$ADR" >/dev/null 2>&1; then
   echo "ADR is not installed: the adr command is not on PATH."
-  echo "Install it with: uv tool install 'adr[anthropic] @ git+https://github.com/cyber-sierra/agent-decision-runtime'"
+  echo "Install it with: uv tool install 'runtime-verdict[anthropic] @ git+https://github.com/cyber-sierra/agent-decision-runtime'"
   exit 0
 fi
 sub="$1"
@@ -19,7 +19,7 @@ case "$sub" in
     [ $# -gt 0 ] && shift
     case "$run" in '$'*) run="" ;; esac
     if [ "$sub" = report ] && ! "$ADR" report --help >/dev/null 2>&1; then
-      echo "This adr version has no \`adr report\` yet. Upgrade adr, or use /adr:status and /adr:why."
+      echo "This adr version has no \`adr report\` yet. Upgrade adr, or use /runtime-verdict:status and /runtime-verdict:why."
       exit 0
     fi
     if [ -n "$run" ]; then set -- "$run" "$@"; fi

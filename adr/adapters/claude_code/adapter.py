@@ -50,9 +50,9 @@ _SHELL_TOOLS = ("Bash", "PowerShell")
 _FILE_WRITE_TOOLS = ("Write", "Edit", "MultiEdit", "NotebookEdit")
 _EXIT_CODE = re.compile(r"\AExit code (-?\d+)")
 _TRANSCRIPT_TAIL_BYTES = 256 * 1024
-# The ADR plugin's own slash commands (/adr:status, ...) reach UserPromptSubmit
+# The ADR plugin's own slash commands (/runtime-verdict:status, ...) reach UserPromptSubmit
 # like any prompt, but they are not tasks.
-_OWN_COMMAND_PREFIX = "/adr:"
+_OWN_COMMAND_PREFIX = "/runtime-verdict:"
 
 
 def _target_paths(tool_input: dict[str, Any]) -> list[str]:

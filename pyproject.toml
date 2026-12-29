@@ -3,9 +3,9 @@ requires = ["hatchling"]
 build-backend = "hatchling.build"
 
 [project]
-name = "adr"
+name = "runtime-verdict"
 dynamic = ["version"]
-description = "Agent Decision Runtime: checks agent claims against evidence beside an agent harness"
+description = "Runtime Verdict: checks your coding agent's decisions against evidence, at runtime"
 readme = "README.md"
 license = "Apache-2.0"
 authors = [{ name = "Cyber Sierra" }]
