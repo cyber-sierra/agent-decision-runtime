@@ -5,7 +5,7 @@
 ADR="${ADR_BIN:-adr}"
 if ! command -v "$ADR" >/dev/null 2>&1; then
   echo "ADR is not installed: the adr command is not on PATH."
-  echo "Install it with: uv tool install git+https://github.com/cyber-sierra/agent-decision-runtime"
+  echo "Install it with: uv tool install 'adr[anthropic] @ git+https://github.com/cyber-sierra/agent-decision-runtime'"
   exit 0
 fi
 sub="$1"

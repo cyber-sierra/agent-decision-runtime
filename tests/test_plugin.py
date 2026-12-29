@@ -14,6 +14,7 @@ from pathlib import Path
 
 import pytest
 
+from adr import __version__
 from adr.adapters.claude_code.adapter import _NATIVE_EVENTS
 from adr.cli import build_parser
 from adr.core.events import DEFAULT_DEADLINE_MS
@@ -44,6 +45,14 @@ def _hooks() -> dict[str, list[dict[str, object]]]:
 def test_manifest() -> None:
     manifest = json.loads((PLUGIN / ".claude-plugin" / "plugin.json").read_text())
     assert manifest["name"] == "adr"
+    assert manifest["version"] == __version__
+
+
+def test_marketplace_lists_the_plugin() -> None:
+    marketplace = json.loads((PLUGIN.parent / ".claude-plugin" / "marketplace.json").read_text())
+    (entry,) = marketplace["plugins"]
+    assert entry["name"] == "adr"
+    assert (PLUGIN.parent / entry["source"]).resolve() == PLUGIN.resolve()
 
 
 def test_hooks_point_at_real_checkpoints() -> None:
@@ -109,8 +118,9 @@ def test_scripts_without_adr_installed(tmp_path: Path) -> None:
     stdin = (HOOKS / "stop.json").read_text()
     assert _run("hook.sh", "pre_completion", adr_bin=missing, stdin=stdin) == ""
     message = json.loads(_run("session-start.sh", adr_bin=missing))["systemMessage"]
-    assert "not on PATH" in message and "uv tool install" in message
-    assert "not installed" in _run("run.sh", "claims", "s1", adr_bin=missing)
+    assert "not on PATH" in message and "uv tool install 'adr[anthropic] @ git+" in message
+    output = _run("run.sh", "claims", "s1", adr_bin=missing)
+    assert "not installed" in output and "uv tool install 'adr[anthropic] @ git+" in output
 
 
 @pytest.fixture

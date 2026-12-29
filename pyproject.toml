@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "adr"
-version = "0.0.1"
+dynamic = ["version"]
 description = "Agent Decision Runtime: checks agent claims against evidence beside an agent harness"
 readme = "README.md"
 license = "Apache-2.0"
@@ -23,6 +23,9 @@ dev = ["pytest>=8", "ruff>=0.5", "mypy>=1.10", "import-linter>=2.0", "types-PyYA
 
 [project.scripts]
 adr = "adr.cli:main"
+
+[tool.hatch.version]
+path = "adr/__init__.py"
 
 [tool.hatch.build.targets.wheel]
 packages = ["adr"]

@@ -1,0 +1,12 @@
+{
+  "name": "agent-decision-runtime",
+  "owner": { "name": "Cyber Sierra" },
+  "description": "ADR: checks a coding agent's claims against evidence before it says done or takes a risky action.",
+  "plugins": [
+    {
+      "name": "adr",
+      "source": "./plugin",
+      "description": "Checks the agent's claims against evidence before it says done or takes a risky action. Needs the adr command installed."
+    }
+  ]
+}

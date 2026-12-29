@@ -3,7 +3,7 @@
 # user in one line whether ADR is on, and to run /adr:setup if no models are
 # chosen yet. Never blocks the session.
 ADR="${ADR_BIN:-adr}"
-INSTALL="uv tool install git+https://github.com/cyber-sierra/agent-decision-runtime (or pipx install the same URL)"
+INSTALL="uv tool install 'adr[anthropic] @ git+https://github.com/cyber-sierra/agent-decision-runtime' (or pipx install, with the same argument)"
 if ! command -v "$ADR" >/dev/null 2>&1; then
   printf '{"systemMessage": "ADR is off: the adr command is not on PATH. Install it with %s, then restart the session."}\n' "$INSTALL"
   exit 0
