@@ -1356,7 +1356,7 @@ class Runtime:
             return _Labelling(None, sentences, "skipped: model calls are over the cost cap")
         claims = [c for c in ctx.graph.required() if c.id in ctx.templates]
         labeller = self.labeller
-        request = default_redactor(ctx.request or "")
+        request = ctx.request or ""
         digest = self._ledger_digest(ctx)
         texts = [default_redactor(s[2]) for s in sentences]
 

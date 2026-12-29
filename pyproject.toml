@@ -32,6 +32,10 @@ path = "adr/__init__.py"
 [tool.hatch.build.targets.wheel]
 packages = ["adr"]
 
+# Listed, because the default packs every file git doesn't ignore, private notes included.
+[tool.hatch.build.targets.sdist]
+only-include = [".claude-plugin", "adr", "plugin", "tests"]
+
 [tool.ruff]
 line-length = 100
 target-version = "py312"

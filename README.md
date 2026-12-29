@@ -52,10 +52,11 @@ Delete a project's `.adr/` directory to remove its record.
 
 - **On your machine:** the decision record is in the project's `.adr/`, with common
   secret formats redacted. ADR has no telemetry.
-- **Sent to model providers:** nothing, until you choose a model in `/runtime-verdict:setup`.
-  After that, depending on the role, the provider you chose gets your prompt, the
-  project's top-level file names, claims, the agent's messages, a list of changed
-  files and commands, and evidence such as diffs, test source and test output.
+- **Sent to model providers:** nothing, until you set a model in
+  `/runtime-verdict:setup`, `.adr/adr.yaml` or an `ADR_<ROLE>_MODEL` variable. After
+  that, depending on the role, the provider you chose gets your prompt, the project's
+  top-level file names, claims, the agent's messages, a list of changed files and
+  commands, and evidence such as diffs, test source and test output.
 - **Redaction** covers your prompts, evidence and the agent's messages before they are
   sent. It matches known patterns, so it can miss a secret.
 
